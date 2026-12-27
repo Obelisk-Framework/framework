@@ -14,7 +14,7 @@ local globals = {
 local saved = {}
 for _, name in ipairs(globals) do saved[name] = _G[name] end
 
-local function boot(databaseAvailable)
+local function boot(databaseAvailable, withItems)
     local handlers, threads = {}, {}
     local files = {
         ['modules/registry.json'] = '{"modules":[]}',
@@ -32,7 +32,7 @@ local function boot(databaseAvailable)
     Citizen = {CreateThread = function(callback) threads[#threads + 1] = callback end}
     print = function() end
     Storage = {init = function() return true end}
-    ItemService = {}
+    if withItems == false then ItemService = nil else ItemService = {} end
     Database = {
         init = function() return databaseAvailable end,
         markReady = function() return true end,
@@ -71,6 +71,10 @@ assert(ready.isReady(), 'successful boot should mark the framework ready')
 assert(pending.done and pending.reason == nil, 'successful boot should accept the connection')
 local lateSuccess = connection(connect)
 assert(lateSuccess.done and lateSuccess.reason == nil, 'late connection should be accepted without a reason')
+
+local coreWithoutItems, _, runCoreWithoutItems = boot(true, false)
+runCoreWithoutItems()
+assert(coreWithoutItems.isReady(), 'core startup should succeed without the items module')
 
 local failed, failedConnect, runFailedBoot = boot(false)
 local waitingFailure = connection(failedConnect)

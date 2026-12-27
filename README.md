@@ -140,6 +140,8 @@ On the server, `playerConnecting` is deferred until required startup work finish
 
 `obelisk make:plugin` creates a `plugin.json` descriptor. `frameworkMajor` is read from the resource's `fxmanifest.lua`; hard dependencies must name installed modules or plugins, while missing optional dependencies are allowed. Installed plugin dependencies are validated for cycles and returned in dependency-first order. Existing plugins without a descriptor remain loadable.
 
+Core does not require the `oblsk_items` module to start. Plugins that need it should declare it in `dependencies.modules`; the items module gathers their binding requirements during its lifecycle register phase and checks assigned bindings after migrations.
+
 ```json
 {
   "name": "ExamplePlugin",

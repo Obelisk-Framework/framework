@@ -1,4 +1,4 @@
---- Missing required ItemService must stop bootstrap before it mutates schema.
+--- Core bootstrap must reach database startup without the optional items module.
 --- Run from the repository root: lua5.4 tests/bootstrap_preflight_spec.lua
 
 local scriptDir = arg[0]:match('(.*/)') or './'
@@ -23,9 +23,9 @@ IsDuplicityVersion = function() return true end
 dofile(ROOT .. '/core/shared/Obelisk.lua')
 AddEventHandler = function(name, callback) handlers[name] = callback end
 Wait = function() end
-Database = {init = function() databaseInitCalled = true end}
+Database = {init = function() databaseInitCalled = true; return false end}
 MigrationService = {runPackages = function() migrationRunCalled = true end}
-Storage = {init = function() error('storage must not initialize before the required module check') end}
+Storage = {init = function() return true end}
 ItemService = nil
 print = function(message) output[#output + 1] = tostring(message) end
 
@@ -47,13 +47,12 @@ Wait = originalWait
 IsDuplicityVersion = originalIsDuplicityVersion
 
 assert(ok, tostring(err))
-assert(not databaseInitCalled, 'database must not be initialized when ItemService is missing')
-assert(not migrationRunCalled, 'migrations must not run when ItemService is missing')
+assert(databaseInitCalled, 'core should attempt database startup when ItemService is missing')
+assert(not migrationRunCalled, 'migrations should not run when the database is unavailable')
 local message = table.concat(output, '\n')
-assert(message:find('oblsk_items', 1, true), 'startup failure should name the required module')
-assert(message:find('modules/*?/server/**/*.lua', 1, true), 'startup failure should name the manifest glob to inspect')
-assert(message:find('modules tree mount', 1, true), 'startup failure should name the resource mount to inspect')
-assert(deferred.calls == 1, 'playerConnecting should defer before checking readiness')
+assert(message:find('no database connector available', 1, true), 'database failure should determine startup failure')
+assert(not message:find('ItemService', 1, true), 'core startup should not depend on the items module')
+assert(deferred.calls == 1, 'playerConnecting should defer while startup is pending')
 assert(deferred.done, 'failed startup should complete the deferral')
 assert(deferred.reason:find('failed to start', 1, true), 'failed startup should reject the connection')
 
