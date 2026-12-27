@@ -28,6 +28,12 @@ async function makePlugin(name) {
     console.log(chalk.red(`✗ Plugin ${pluginName} already exists`));
     return;
   }
+
+  const frameworkMajor = await getFrameworkMajor();
+  if (frameworkMajor === null) {
+    console.log(chalk.red('✗ Could not read a semantic version from fxmanifest.lua'));
+    return;
+  }
   
   // Ask for plugin details
   const details = await inquirer.prompt([
@@ -82,6 +88,12 @@ return Config
 `;
   
   await fs.writeFile(path.join(pluginDir, 'shared', 'config.lua'), configContent);
+  await fs.writeJson(path.join(pluginDir, 'plugin.json'), {
+    name: pluginName,
+    frameworkMajor,
+    dependencies: { modules: [], plugins: [] },
+    optionalDependencies: { modules: [], plugins: [] }
+  }, { spaces: 2 });
   
   // Generate selected features
   if (details.features.includes('database')) {
@@ -124,6 +136,9 @@ This plugin loads as part of the \`core\` resource. Place it in the \`plugins/\`
 ## Configuration
 Edit \`shared/config.lua\` to configure the plugin.
 
+## Dependencies
+Declare hard and optional module/plugin dependencies in \`plugin.json\`.
+
 ## Usage
 Add usage instructions here.
 `;
@@ -137,6 +152,20 @@ Add usage instructions here.
     console.log(chalk.yellow(`  Note: Run 'npm install' in the web/ directory to set up Vue`));
   }
   console.log(chalk.yellow(`  Run \`obelisk registry:generate\` before starting the server so core picks it up.\n`));
+}
+
+async function getFrameworkMajor() {
+  for (const file of [path.join(process.cwd(), 'fxmanifest.lua'), path.join(__dirname, '..', '..', 'fxmanifest.lua')]) {
+    let manifest;
+    try {
+      manifest = await fs.readFile(file, 'utf8');
+    } catch (_) {
+      continue;
+    }
+    const match = manifest.match(/^\s*version\s+['"](\d+)\.\d+\.\d+['"]/m);
+    return match ? Number(match[1]) : null;
+  }
+  return null;
 }
 
 function buildMigrationTimestamp() {

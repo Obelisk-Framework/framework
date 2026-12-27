@@ -136,6 +136,19 @@ end)
 
 On the server, `playerConnecting` is deferred until required startup work finishes. Success accepts the connection without a rejection reason; failure rejects it with a general message while detailed errors stay in server logs. The client settles readiness after its bootstrap setup. Application code should use `ready()` and `isReady()`; the bootstrap-only `_markReady()` and `_markFailed(reason)` hooks settle the internal state.
 
+### Plugin descriptors
+
+`obelisk make:plugin` creates a `plugin.json` descriptor. `frameworkMajor` is read from the resource's `fxmanifest.lua`; hard dependencies must name installed modules or plugins, while missing optional dependencies are allowed. Installed plugin dependencies are validated for cycles and returned in dependency-first order. Existing plugins without a descriptor remain loadable.
+
+```json
+{
+  "name": "ExamplePlugin",
+  "frameworkMajor": 1,
+  "dependencies": { "modules": ["oblsk_items"], "plugins": [] },
+  "optionalDependencies": { "modules": [], "plugins": ["oblsk_garage"] }
+}
+```
+
 ### ORM
 
 Models, relationships, query building, schemas, migrations, and transactions share one Lua API. The configured `db_driver` selects the SQL dialect, while `oblsk_connector` performs the database I/O outside FXServer's Lua sandbox.
