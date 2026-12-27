@@ -59,10 +59,12 @@ revision. The framework package list comes from the provisioned
 `feat/weather-service` tree at `78592d2`. For each selected package, the test
 reads that package root's own `server/migrations.json` and its migration files.
 The validation overrides used for affected packages are organizations
-`origin/master` `53b2b23`, garage `origin/main` `b25cc109`, and shop
-`origin/master` `54b74eb`; cardealer uses a provisional migration-fix snapshot
-based on local `origin/master` `e193d2c`, which is behind the verified current
-upstream `master` SHA. The safe, billard, and globalmarket snapshots carry only
+`origin/master` `53b2b23`, garage clean main snapshot `b25cc109`, and shop
+`origin/master` `54b74eb`; the garage snapshot's `server/migrations.json` and
+migration files match available `origin/main` `ce02430`. Cardealer uses a
+provisional migration-fix snapshot based on local `origin/master` `e193d2c`,
+which is behind verified current upstream `master` `f2a3ba7`. The safe, billard,
+and globalmarket snapshots carry only
 the migration-order fixes and start from the provisioned `feat/state-bags`
 package heads (`d2211ec`, `012a269`, and `f3b7b5f`). Their clean upstream
 `origin/master` package registries do not contain the corresponding migrations,
