@@ -10,26 +10,43 @@ print([[
   
 ]])
 
+-- Gate connections on the full server boot result. This handler is installed
+-- before any required-module check or asynchronous database initialization.
+Obelisk.on('playerConnecting', function(_, _, deferrals)
+    deferrals.defer()
+    Wait(0)
+    Obelisk.ready(function(ready)
+        if ready then
+            deferrals.done()
+        else
+            deferrals.done('Obelisk framework failed to start. Please try again later.')
+        end
+    end)
+end)
+
 -- ItemService is a required module dependency: bootstrap reads its binding
 -- registry after migrations and modules/plugins register item-dependent
 -- features against it. Fail before any DB schema change if Cfx did not expand
 -- the module glob or the modules tree is not mounted in this resource.
 if type(ItemService) ~= 'table' then
-    print('[Obelisk] Startup aborted: required module oblsk_items did not load ItemService. Check modules/registry.json, the modules/*?/server/**/*.lua manifest pattern, and the modules tree mount.')
+    local reason = 'required module oblsk_items did not load ItemService. Check modules/registry.json, the modules/*?/server/**/*.lua manifest pattern, and the modules tree mount.'
+    print('[Obelisk] Startup aborted: ' .. reason)
+    Obelisk._markFailed(reason)
     return
 end
 
 -- Initialize Storage (no DB dependency, so this doesn't need to wait on the
 -- Database.init() thread below).
-if not Storage.init() then
+local storageCallOk, storageReady = pcall(function() return Storage.init() end)
+if not storageCallOk or not storageReady then
     print('[Obelisk] WARNING: storage service failed to initialize. See the [Storage] FATAL message above. Continuing without file storage.')
 end
 
--- Initialize Database
-Citizen.CreateThread(function()
+local function initializeServer()
+    -- Initialize Database
     if not Database.init() then
         print('[Obelisk] Startup aborted: no database connector available. See the [Database] FATAL message above.')
-        return
+        return false, 'no database connector available'
     end
 
     print('[Obelisk] Database initialized')
@@ -110,7 +127,7 @@ Citizen.CreateThread(function()
     end)
     if not prepared then
         print('[Obelisk] Startup aborted: ' .. tostring(moduleNames))
-        return
+        return false, moduleNames
     end
 
     if not Schema.hasTable('migrations') then
@@ -126,7 +143,7 @@ Citizen.CreateThread(function()
     if not migrationsSucceeded then
         print('[Obelisk] Startup aborted: migrations did not complete. The schema may be partially applied; assess it before retrying.')
         print('[Obelisk] Migration error: ' .. tostring(migrationError))
-        return
+        return false, migrationError
     end
 
     print('[Obelisk] Migrations complete')
@@ -214,12 +231,12 @@ Citizen.CreateThread(function()
     local streamerReady, streamerError = pcall(EntityStreamerService.init)
     if not streamerReady then
         print('[Obelisk] Startup aborted: entity streamer initialization failed: ' .. tostring(streamerError))
-        return
+        return false, streamerError
     end
 
     if not Database.markReady() then
         print('[Obelisk] Startup aborted: database connector became unavailable before bootstrap completed.')
-        return
+        return false, 'database connector became unavailable before bootstrap completed'
     end
 
     -- Start the scheduler's poll loop last, once every other boot step
@@ -239,17 +256,21 @@ Citizen.CreateThread(function()
   ╚═══════════════════════════════════════╝
 
 ]])
-end)
+    return true
+end
 
--- Player connection handler
-Obelisk.on('playerConnecting', function(name, setKickReason, deferrals)
-    deferrals.defer()
-
-    Wait(0)
-    deferrals.update('Loading Obelisk Framework...')
-
-    Wait(100)
-    deferrals.done()
+Citizen.CreateThread(function()
+    local callOk, ready, reason = pcall(initializeServer)
+    if not callOk then
+        reason = ready
+        ready = false
+        print('[Obelisk] Startup exception: ' .. tostring(reason))
+    end
+    if ready then
+        Obelisk._markReady()
+    else
+        Obelisk._markFailed(reason)
+    end
 end)
 
 -- Player disconnection handler - cleanup injury state
