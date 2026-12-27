@@ -123,6 +123,67 @@ test('unregister: plain (non-DB) registrations are unaffected by byDbId bookkeep
     end)
 end)
 
+local function withUseEnvironment(fn)
+    local names = {'GetPlayerPed', 'GetEntityCoords', 'vector3', 'PolicyService', 'ActionService', 'Hooks'}
+    local saved = {}
+    for _, name in ipairs(names) do saved[name] = _G[name] end
+
+    local function vector(x, y, z)
+        return setmetatable({x = x, y = y, z = z}, {
+            __sub = function(left, right)
+                local dx, dy, dz = left.x - right.x, left.y - right.y, left.z - right.z
+                local distance = math.sqrt(dx * dx + dy * dy + dz * dz)
+                return setmetatable({distance = distance}, {
+                    __len = function(value) return value.distance end
+                })
+            end
+        })
+    end
+
+    _G.GetPlayerPed = function(source) eq(source, 12); return 101 end
+    _G.GetEntityCoords = function(ped) eq(ped, 101); return {x = 0, y = 0, z = 0} end
+    _G.vector3 = vector
+    _G.PolicyService = {check = function(_player, _type, _id, callback) callback(true) end}
+    _G.ActionService = {execute = function() return false, 'error' end}
+
+    local hookCalls = 0
+    _G.Hooks = {runHook = function(name, callback)
+        if name == 'interaction:use' then hookCalls = hookCalls + 1 end
+        callback({})
+    end}
+
+    local ok, err = pcall(fn, function() return hookCalls end)
+    for _, name in ipairs(names) do _G[name] = saved[name] end
+    if not ok then error(err, 2) end
+end
+
+test('use: interaction:use runs only after a successful associated action', function()
+    withUseEnvironment(function(getHookCalls)
+        withFreshState(function()
+            local player = {getSource = function() return 12 end}
+            local interactionId = InteractionService.register({x = 0, y = 0, z = 0, action = 'test:open'})
+
+            InteractionService.use(player, interactionId)
+            eq(getHookCalls(), 0)
+
+            ActionService.execute = function() return true, 'ok' end
+            InteractionService.use(player, interactionId)
+            eq(getHookCalls(), 1)
+        end)
+    end)
+end)
+
+test('use: interaction without an action still runs interaction:use', function()
+    withUseEnvironment(function(getHookCalls)
+        withFreshState(function()
+            local player = {getSource = function() return 12 end}
+            local interactionId = InteractionService.register({x = 0, y = 0, z = 0})
+            InteractionService.use(player, interactionId)
+            eq(getHookCalls(), 1)
+        end)
+    end)
+end)
+
 for _, t in ipairs(tests) do
     local ok, err = pcall(t.fn)
     if ok then
