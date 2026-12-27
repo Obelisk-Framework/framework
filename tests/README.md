@@ -61,14 +61,18 @@ reads that package root's own `server/migrations.json` and its migration files.
 The validation overrides used for affected packages are organizations
 `origin/master` `53b2b23`, garage clean main snapshot `b25cc109`, and shop
 `origin/master` `54b74eb`; the garage snapshot's `server/migrations.json` and
-migration files match available `origin/main` `ce02430`. Cardealer uses a
-provisional migration-fix snapshot based on local `origin/master` `e193d2c`,
-which is behind verified current upstream `master` `f2a3ba7`. The safe, billard,
-and globalmarket snapshots carry only
-the migration-order fixes and start from the provisioned `feat/state-bags`
-package heads (`d2211ec`, `012a269`, and `f3b7b5f`). Their clean upstream
-`origin/master` package registries do not contain the corresponding migrations,
-so those migrations are covered only by the local-composition run.
+migration files match available `origin/main` `ce02430`. The cardealer
+override applies the FK-order fix on current `feat/state-bags` `f75a86d`;
+default `master` `f2a3ba7` does not schedule that migration. Safe and billard
+overrides apply the fix on their current `feat/state-bags` heads (`d2211ec`
+and `012a269`). The globalmarket override applies it on current
+`feat/state-bags` `72e99b3`. The corresponding default `master` registries do
+not contain those migrations, so the validation deliberately targets the
+provisioned feature composition. The cardealer, safe, billard, and
+globalmarket companion PRs are linked from framework PR #39.
+
+The separate medic WeatherBridge unit test validates SQL local timestamps and
+mysql2 ISO UTC timestamps under both UTC and a non-UTC timezone.
 
 The runner exits non-zero if any test fails, so it works in CI.
 
