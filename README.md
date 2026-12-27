@@ -135,6 +135,22 @@ end
 return execute
 ```
 
+Action options may include `default_key`. Server keybind resolution uses that
+default when no preference adapter is installed. A module can register identity
+lookups and persistence with `KeybindService.registerPreferenceAdapter`:
+
+```lua
+KeybindService.registerPreferenceAdapter({
+    resolveIds = function(player) return accountId, characterId end,
+    get = getPreference,
+    set = setPreference,
+    clear = clearPreference,
+})
+```
+
+Without an adapter, keybind sync still works with action defaults, while
+`setOverride` and `clearOverride` return `false` with a reason.
+
 ### Policies
 
 Policies are reusable checks evaluated before an action or interaction runs. They can enforce distance, permissions, cooldowns, inventory requirements, or project-specific rules.
