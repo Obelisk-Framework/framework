@@ -4,6 +4,7 @@
 local scriptDir = arg[0]:match('(.*/)') or './'
 local ROOT = scriptDir .. '..'
 dofile(scriptDir .. 'support/fivem_stubs.lua')
+dofile(ROOT .. '/core/server/Services/PluginService.lua')
 
 local originalLoad = LoadResourceFile
 local originalPrint = print
@@ -62,6 +63,51 @@ for _, case in ipairs(invalidRegistries) do
         case.name .. ' startup failure should identify the core registry')
     assert(message:find('Startup aborted', 1, true), case.name .. ' should report a fail-fast registry error')
 end
+
+files['plugins/registry.json'] = '{"plugins":["dependent"]}'
+files['plugins/dependent/plugin.json'] =
+    '{"name":"dependent","dependencies":{"modules":["missing_module"]}}'
+schemaTouched = false
+migrationRunnerCalled = false
+output = {}
+local dependencyOk, dependencyErr = pcall(dofile, ROOT .. '/core/server/bootstrap.lua')
+assert(dependencyOk, tostring(dependencyErr))
+assert(not schemaTouched, 'missing plugin dependencies must be rejected before schema mutations')
+assert(not migrationRunnerCalled, 'missing plugin dependencies must stop before migration execution')
+local dependencyOutput = table.concat(output, '\n')
+assert(dependencyOutput:find('requires missing module missing_module', 1, true),
+    'dependency error should name the unavailable module: ' .. dependencyOutput)
+
+local function validatePlugins(modules, plugins, descriptors)
+    return PluginService.validate(modules, plugins, function(path)
+        if path == 'fxmanifest.lua' then return "version '1.7.3'" end
+        return descriptors[path]
+    end)
+end
+
+local order, descriptorMap = validatePlugins({'items'}, {'app', 'optional', 'base'}, {
+    ['plugins/app/plugin.json'] =
+        '{"name":"app","frameworkMajor":1,"dependencies":{"modules":["items"],"plugins":["base"]},"optionalDependencies":{"modules":["absent"],"plugins":["optional"]}}',
+    ['plugins/base/plugin.json'] = '{"name":"base","frameworkMajor":1}',
+    ['plugins/optional/plugin.json'] = '{"name":"optional","frameworkMajor":1}',
+})
+assert(order and order[1] == 'base' and order[2] == 'optional' and order[3] == 'app',
+    'installed required and optional plugins should precede their dependent')
+assert(descriptorMap.app.dependencies.modules[1] == 'items')
+
+local optionalOrder = validatePlugins({}, {'legacy'}, {})
+assert(optionalOrder and optionalOrder[1] == 'legacy', 'missing descriptors and optional deps must remain compatible')
+assert(not validatePlugins({}, {'app'}, {
+    ['plugins/app/plugin.json'] = '{"name":"app","dependencies":{"plugins":["missing"]}}',
+}), 'missing hard plugin dependencies must fail validation')
+assert(not validatePlugins({}, {'app', 'app'}, {}), 'duplicate registry plugin names must fail validation')
+assert(not validatePlugins({}, {'first', 'second'}, {
+    ['plugins/first/plugin.json'] = '{"name":"first","dependencies":{"plugins":["second"]}}',
+    ['plugins/second/plugin.json'] = '{"name":"second","dependencies":{"plugins":["first"]}}',
+}), 'plugin dependency cycles must fail validation')
+assert(not validatePlugins({}, {'app'}, {
+    ['plugins/app/plugin.json'] = '{"name":"app","frameworkMajor":2}',
+}), 'framework major must match the resource manifest')
 
 LoadResourceFile = originalLoad
 print = originalPrint
