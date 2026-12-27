@@ -67,9 +67,10 @@ The runner exits non-zero if any test fails, so it works in CI.
 - `Schema.create` — generated `CREATE TABLE` DDL
 - `BaseModel:createSync` — `created_at` / `updated_at` are written as
   `DATETIME`-formatted strings
-- `Database.transaction` — statements are collected in order, a callback error
-  aborts before commit, and the manual fallback wraps them in
-  `START TRANSACTION` / `COMMIT` (or `ROLLBACK` on failure)
+- `Database.transaction` — statements are collected in order, callback errors
+  return `not_started`, confirmed native commit/rollback outcomes are preserved,
+  and unknown outcomes throw without replaying statements. The non-atomic
+  pooled-query fallback is disabled.
 
 The migration and startup regression specs verify that all tracked core
 migrations are registered, plugin streams merge chronologically, migration

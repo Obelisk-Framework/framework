@@ -1828,19 +1828,22 @@ end)
 test('transaction: queues statements in order and commits them', function()
     local committed
     local original = Database.commitTransaction
-    Database.commitTransaction = function(queries) committed = queries return true end
+    Database.commitTransaction = function(queries) committed = queries return true, 'committed' end
 
-    local ok = Database.transaction(function(tx)
-        tx:add('UPDATE accounts SET balance = balance - ? WHERE id = ?', {100, 1})
+    local ok, outcome = Database.transaction(function(tx)
+        tx:add('UPDATE accounts SET balance = balance - ? WHERE id = ?', {100, 1}, { expectedAffectedRows = 1 })
         tx:add('UPDATE accounts SET balance = balance + ? WHERE id = ?', {100, 2})
     end)
 
     Database.commitTransaction = original
 
     eq(ok, true)
+    eq(outcome, 'committed')
     eq(#committed, 2)
     eq(committed[1].query, 'UPDATE accounts SET balance = balance - ? WHERE id = ?')
     eqList(committed[1].params, {100, 1})
+    eq(committed[1].expectedAffectedRows, 1)
+    eq(committed[2].expectedAffectedRows, nil)
     eqList(committed[2].params, {100, 2})
 end)
 
@@ -1849,7 +1852,7 @@ test('transaction: a callback error aborts without committing', function()
     local original = Database.commitTransaction
     Database.commitTransaction = function() called = true return true end
 
-    local ok = Database.transaction(function(tx)
+    local ok, outcome = Database.transaction(function(tx)
         tx:add('INSERT INTO t (a) VALUES (?)', {1})
         error('boom')
     end)
@@ -1857,6 +1860,7 @@ test('transaction: a callback error aborts without committing', function()
     Database.commitTransaction = original
 
     eq(ok, false)
+    eq(outcome, 'not_started')
     eq(called, false, 'commit must not run when the callback errors')
 end)
 
@@ -1865,59 +1869,107 @@ test('transaction: an empty transaction commits nothing and succeeds', function(
     local original = Database.commitTransaction
     Database.commitTransaction = function() called = true return true end
 
-    local ok = Database.transaction(function() end)
+    local ok, outcome = Database.transaction(function() end)
 
     Database.commitTransaction = original
 
     eq(ok, true)
+    eq(outcome, 'committed')
     eq(called, false)
 end)
 
-test('commitTransactionFallback: wraps statements in BEGIN/COMMIT', function()
-    local calls = {}
-    local original = Database.executeQuery
-    Database.executeQuery = function(query) calls[#calls + 1] = query return {} end
+test('commitTransaction: preserves committed native outcome', function()
+    local savedConnector = Database.connector
+    Database.connector = 'oblsk_connector'
+    exports.oblsk_connector = { transactionSync = function() return true, 'committed' end }
 
-    local ok = Database.commitTransactionFallback({
-        {query = 'INSERT INTO t (a) VALUES (?)', params = {1}},
-        {query = 'UPDATE t SET a = ? WHERE id = ?', params = {2, 1}},
-    })
+    local ok, outcome = Database.commitTransaction({ { query = 'UPDATE balances SET amount = 0', params = {} } })
 
-    Database.executeQuery = original
-
+    exports.oblsk_connector = nil
+    Database.connector = savedConnector
     eq(ok, true)
-    eqList(calls, {
-        'START TRANSACTION',
-        'INSERT INTO t (a) VALUES (?)',
-        'UPDATE t SET a = ? WHERE id = ?',
-        'COMMIT',
-    })
+    eq(outcome, 'committed')
 end)
 
-test('commitTransactionFallback: rolls back and stops on a failing statement', function()
-    local calls = {}
-    local original = Database.executeQuery
-    Database.executeQuery = function(query)
-        calls[#calls + 1] = query
-        if query == 'BOOM' then error('statement failed') end
-        return {}
-    end
+test('commitTransaction: preserves confirmed rollback without replay', function()
+    local savedConnector = Database.connector
+    local originalFallback = Database.commitTransactionFallback
+    local replayed = false
+    Database.connector = 'oblsk_connector'
+    exports.oblsk_connector = { transactionSync = function() return false, 'rolled_back' end }
+    Database.commitTransactionFallback = function() replayed = true return true end
 
-    local ok = Database.commitTransactionFallback({
+    local ok, outcome = Database.commitTransaction({ { query = 'UPDATE balances SET amount = 0', params = {} } })
+
+    Database.commitTransactionFallback = originalFallback
+    exports.oblsk_connector = nil
+    Database.connector = savedConnector
+    eq(ok, false)
+    eq(outcome, 'rolled_back')
+    eq(replayed, false)
+end)
+
+test('commitTransaction: preserves a confirmed not-started outcome', function()
+    local savedConnector = Database.connector
+    Database.connector = 'oblsk_connector'
+    exports.oblsk_connector = { transactionSync = function() return false, 'not_started' end }
+
+    local ok, outcome = Database.commitTransaction({ { query = 'UPDATE balances SET amount = 0', params = {} } })
+
+    exports.oblsk_connector = nil
+    Database.connector = savedConnector
+    eq(ok, false)
+    eq(outcome, 'not_started')
+end)
+
+test('commitTransaction: rejects unsupported connector without fallback', function()
+    local savedConnector = Database.connector
+    local originalFallback = Database.commitTransactionFallback
+    local replayed = false
+    Database.connector = 'mysql-async'
+    Database.commitTransactionFallback = function() replayed = true return true end
+
+    local ok, outcome = Database.commitTransaction({ { query = 'UPDATE balances SET amount = 0', params = {} } })
+
+    Database.commitTransactionFallback = originalFallback
+    Database.connector = savedConnector
+    eq(ok, false)
+    eq(outcome, 'unsupported')
+    eq(replayed, false)
+end)
+
+test('commitTransaction: unknown native outcome throws and is never replayed', function()
+    local savedConnector = Database.connector
+    local originalFallback = Database.commitTransactionFallback
+    local replayed = false
+    Database.connector = 'oblsk_connector'
+    exports.oblsk_connector = { transactionSync = function() error('transport failed after dispatch') end }
+    Database.commitTransactionFallback = function() replayed = true return true end
+
+    local callOk, transactionError = pcall(Database.commitTransaction,
+        { { query = 'UPDATE balances SET amount = 0', params = {} } })
+
+    Database.commitTransactionFallback = originalFallback
+    exports.oblsk_connector = nil
+    Database.connector = savedConnector
+    eq(callOk, false)
+    truthy(tostring(transactionError):find('outcome unknown', 1, true))
+    eq(replayed, false)
+end)
+
+test('commitTransactionFallback: is disabled', function()
+    local called = false
+    local original = Database.executeQuery
+    Database.executeQuery = function() called = true return {} end
+
+    local ok, outcome = Database.commitTransactionFallback({
         {query = 'INSERT INTO t (a) VALUES (?)', params = {1}},
-        {query = 'BOOM', params = {}},
-        {query = 'SHOULD NOT RUN', params = {}},
     })
 
     Database.executeQuery = original
-
     eq(ok, false)
-    eqList(calls, {
-        'START TRANSACTION',
-        'INSERT INTO t (a) VALUES (?)',
-        'BOOM',
-        'ROLLBACK',
-    })
+    eq(outcome, 'unsupported')
+    eq(called, false)
 end)
 
 test('MySQLDialect.introspectColumn: queries information_schema and parses the row', function()

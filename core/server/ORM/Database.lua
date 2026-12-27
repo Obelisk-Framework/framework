@@ -335,8 +335,12 @@ function Database.newTransaction()
     --- @param query string
     --- @param params table|nil
     --- @return table tx (chainable)
-    function tx:add(query, params)
-        table.insert(self.queries, { query = query, params = params or {} })
+    function tx:add(query, params, options)
+        table.insert(self.queries, {
+            query = query,
+            params = params or {},
+            expectedAffectedRows = options and options.expectedAffectedRows or nil,
+        })
         return self
     end
 
@@ -348,10 +352,9 @@ end
 --- FiveM MySQL connectors pool connections, so issuing START TRANSACTION and
 --- COMMIT as separate executeSync() calls can land on different connections and
 --- would NOT be atomic. Statements are therefore collected and submitted
---- together to the connector's native transaction API (oxmysql / ghmattimysql),
---- which wraps them in a single START TRANSACTION ... COMMIT, rolling back on
---- any error. Because the whole batch is sent at once, the callback cannot
---- branch on the result of an earlier statement in the same transaction.
+--- together to oblsk_connector's native transaction API, which wraps them in a
+--- single transaction and enforces optional affected-row invariants before
+--- commit. The callback cannot branch on statement results.
 ---
 --- Usage:
 ---   Database.transaction(function(tx)
@@ -361,9 +364,10 @@ end
 ---
 --- @param callback function Receives the transaction accumulator (tx)
 --- @return boolean success True on commit (or when nothing was queued)
+--- @return 'committed'|'rolled_back'|'not_started'|'unsupported' outcome (unknown outcomes throw)
 function Database.transaction(callback)
     if type(callback) ~= 'function' then
-        return false
+        return false, 'not_started'
     end
 
     local tx = Database.newTransaction()
@@ -372,83 +376,80 @@ function Database.transaction(callback)
     local ok, err = pcall(callback, tx)
     if not ok then
         print('[Database] Transaction aborted before commit: ' .. tostring(err))
-        return false
+        return false, 'not_started'
     end
 
     if #tx.queries == 0 then
-        return true
+        return true, 'committed'
     end
 
     return Database.commitTransaction(tx.queries)
 end
 
 --- Commit a list of { query, params } statements atomically.
---- Prefers the connector's native batch-transaction API; otherwise falls back
---- to a manual START TRANSACTION / COMMIT wrapper (see caveat below).
+--- A native connector transaction is mandatory. Once invoked, statements are
+--- never replayed: a transport or commit-phase error has an unknown outcome.
 --- @param queries table Array of { query = string, params = table }
 --- @return boolean success
+--- @return 'committed'|'rolled_back'|'not_started'|'unsupported' outcome (unknown outcomes throw)
 function Database.commitTransaction(queries)
-    local success, result = pcall(function()
-        -- Any connector that exports transactionSync gets the native atomic
-        -- path. oblsk_connector is listed here so it wires up automatically
-        -- once it gains a transaction endpoint.
-        local resName = Database.connector
-        if resName == 'oxmysql' or resName == 'ghmattimysql' or resName == 'oblsk_connector' then
-            local connector = exports[resName]
-            if connector and connector.transactionSync then
-                -- Connectors take an array of { query = , values = }.
-                local batch = {}
-                for _, q in ipairs(queries) do
-                    batch[#batch + 1] = { query = q.query, values = q.params }
-                end
-                return connector:transactionSync(batch)
-            end
-        end
-
-        return nil
-    end)
-
-    if success and result ~= nil then
-        return result and true or false
+    local resName = Database.connector
+    if resName ~= 'oblsk_connector' then
+        print('[Database] Transaction rejected: connector "' .. tostring(resName) .. '" has no supported native atomic transaction adapter.')
+        return false, 'unsupported'
     end
 
-    -- Fallback: connectors without a batch-transaction API (oblsk_connector /
-    -- mysql-async) and the in-memory store. Best effort only — with a
-    -- connection-pooling connector this is NOT guaranteed atomic, which is why
-    -- the native path above is strongly preferred.
-    return Database.commitTransactionFallback(queries)
+    local lookupOk, connector, transactionSync = pcall(function()
+        local resolved = exports[resName]
+        return resolved, resolved and resolved.transactionSync or nil
+    end)
+    if not lookupOk then
+        print('[Database] Transaction could not start: ' .. tostring(connector))
+        return false, 'not_started'
+    end
+    if type(transactionSync) ~= 'function' then
+        print('[Database] Transaction rejected: connector "' .. tostring(resName) .. '" has no native atomic transaction API.')
+        return false, 'unsupported'
+    end
+
+    local batch = {}
+    for _, q in ipairs(queries) do
+        batch[#batch + 1] = {
+            query = q.query,
+            values = q.params,
+            expectedAffectedRows = q.expectedAffectedRows,
+        }
+    end
+
+    local invoked, result, outcome = pcall(function()
+        return transactionSync(connector, batch)
+    end)
+    if not invoked then
+        error('[Database] Native transaction outcome unknown; do not retry automatically: ' .. tostring(result), 2)
+    end
+    if result == true then
+        if outcome == nil or outcome == 'committed' then
+            return true, 'committed'
+        end
+        error('[Database] Native transaction returned contradictory success; outcome unknown; do not retry automatically.', 2)
+    end
+    if result == false then
+        if outcome == 'rolled_back' or outcome == 'not_started' then
+            return false, outcome
+        end
+        error('[Database] Native transaction outcome unknown; do not retry automatically.', 2)
+    end
+
+    error('[Database] Native transaction returned no definitive outcome; do not retry automatically.', 2)
 end
 
---- Manual START TRANSACTION / COMMIT / ROLLBACK fallback.
---- @param queries table
+--- Compatibility entry point for the former pooled-query fallback.
+--- @param _queries table
 --- @return boolean success
-Database._warnedNonAtomic = Database._warnedNonAtomic or {}
-
-function Database.commitTransactionFallback(queries)
-    -- Warn once per connector: the manual wrapper is NOT guaranteed atomic on a
-    -- connection-pooling connector (each statement may run on a different
-    -- connection). Surfaced loudly rather than failing silently.
-    local key = Database.connector or 'none'
-    if not Database._warnedNonAtomic[key] then
-        print('[Database] WARNING: connector "' .. tostring(Database.connector) ..
-              '" has no native transaction API; using a manual START TRANSACTION/COMMIT ' ..
-              'wrapper that is NOT guaranteed atomic on a pooling connector.')
-        Database._warnedNonAtomic[key] = true
-    end
-
-    Database.executeQuery('START TRANSACTION', {})
-
-    for _, q in ipairs(queries) do
-        local ok = pcall(Database.executeQuery, q.query, q.params)
-        if not ok then
-            pcall(Database.executeQuery, 'ROLLBACK', {})
-            print('[Database] Transaction rolled back')
-            return false
-        end
-    end
-
-    Database.executeQuery('COMMIT', {})
-    return true
+--- @return 'unsupported' outcome
+function Database.commitTransactionFallback(_queries)
+    print('[Database] Transaction rejected: non-atomic fallback is disabled.')
+    return false, 'unsupported'
 end
 
 --- Escape value for SQL
