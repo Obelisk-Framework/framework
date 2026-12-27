@@ -36,7 +36,11 @@ MigrationService = {
 }
 Storage = {init = function() return true end}
 ItemService = {registerRequirements = function() end, hasBinding = function() return true end}
-Obelisk = {on = function() end}
+Obelisk = {
+    on = function() end,
+    _markReady = function() end,
+    _markFailed = function() end,
+}
 
 local invalidRegistries = {
     {name = 'invalid JSON', content = '{invalid JSON'},

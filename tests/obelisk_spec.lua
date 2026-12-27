@@ -54,6 +54,57 @@ test('on: AddEventHandler locally, works on either side', function()
     eq(handlerName, 'foo:bar')
 end)
 
+test('ready: callbacks queue while pending and run immediately after success', function()
+    local Obelisk = loadObeliskAs(true)
+    local calls = {}
+
+    eq(Obelisk.isReady(), false)
+    Obelisk.ready(function(ready, reason) calls[#calls + 1] = {ready, reason} end)
+    eq(#calls, 0, 'pending callback must wait')
+    truthy(Obelisk._markReady(), 'first ready transition succeeds')
+    eq(Obelisk.isReady(), true)
+    eq(calls[1][1], true)
+    eq(calls[1][2], nil)
+
+    Obelisk.ready(function(ready, reason) calls[#calls + 1] = {ready, reason} end)
+    eq(#calls, 2, 'late callback runs immediately')
+    eq(calls[2][1], true)
+    eq(calls[2][2], nil)
+    eq(Obelisk._markFailed('late failure'), false, 'readiness can settle only once')
+end)
+
+test('ready: failure is final and late callbacks receive its reason', function()
+    local Obelisk = loadObeliskAs(true)
+    local calls = {}
+
+    Obelisk.ready(function(ready, reason) calls[#calls + 1] = {ready, reason} end)
+    truthy(Obelisk._markFailed('database unavailable'))
+    eq(Obelisk.isReady(), false)
+    eq(calls[1][1], false)
+    eq(calls[1][2], 'database unavailable')
+
+    Obelisk.ready(function(ready, reason) calls[#calls + 1] = {ready, reason} end)
+    eq(#calls, 2, 'late callback runs immediately after failure')
+    eq(calls[2][1], false)
+    eq(calls[2][2], 'database unavailable')
+    eq(Obelisk._markReady(), false, 'failed readiness cannot be reversed')
+end)
+
+test('ready: a callback error is logged without blocking later callbacks', function()
+    local Obelisk = loadObeliskAs(true)
+    local originalPrint, messages, laterCallbackRan = print, {}, false
+    print = function(message) messages[#messages + 1] = tostring(message) end
+
+    Obelisk.ready(function() error('consumer callback failed') end)
+    Obelisk.ready(function(ready) laterCallbackRan = ready end)
+    Obelisk._markReady()
+
+    print = originalPrint
+    truthy(laterCallbackRan, 'later callback should still run')
+    truthy(table.concat(messages, '\n'):find('readiness callback failed', 1, true),
+        'callback error should be logged')
+end)
+
 test('server: emitClient calls TriggerClientEvent with player:getSource()', function()
     local captured
     _G.TriggerClientEvent = function(name, target, ...) captured = {name, target, ...} end
