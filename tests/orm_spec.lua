@@ -517,7 +517,13 @@ end)
 test('Schema.table: an unmarked column still uses ADD COLUMN (existing behavior)', function()
     local captured = {}
     local original = Database.query
-    Database.query = function(query) table.insert(captured, query) return {} end
+    Database.query = function(query)
+        if query:find('SELECT DATA_TYPE', 1, true) then
+            return {}
+        end
+        table.insert(captured, query)
+        return {}
+    end
 
     Schema.table('widgets', function(t)
         t:string('bio', 255)
@@ -1656,6 +1662,7 @@ test('init: succeeds and records the connector when one is present', function()
     _G.GetResourceState, Database.connector = originalGRS, savedConnector
     eq(ok, true)
     eq(detected, 'ghmattimysql')
+    eq(Database.isReady(), false, 'connector initialization must not release application work before migrations')
 end)
 
 test('executeQuery: errors instead of silently falling back when no connector', function()
@@ -1769,6 +1776,7 @@ test('Database.init: postgres driver with oblsk_connector succeeds', function()
         return default
     end
     _G.GetResourceState = function(name) return name == 'oblsk_connector' and 'started' or 'stopped' end
+    exports.oblsk_connector = {isReady = function() return true end}
 
     local ok = Database.init()
     _G.GetConvar = originalConvar

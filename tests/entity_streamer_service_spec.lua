@@ -9,13 +9,21 @@ local makeFakeQueryBuilderModule = dofile(scriptDir .. 'support/fake_query_build
 
 -- EntityStreamerService.lua registers net event handlers via Obelisk.onServer
 -- and broadcasts via Obelisk.emitClient at module load time (and from
--- register(), which init() calls immediately via Citizen.CreateThread's
--- synchronous stub -- see fivem_stubs.lua). A minimal stub is enough since
+-- register()). Initialization must wait for Database.onReady; a minimal
+-- callback queue below lets tests verify that load order without a live DB.
+-- A minimal stub is enough since
 -- these tests never assert on network traffic.
 -- A spy that records emitClient calls, so group-entity broadcast tests can
 -- assert on them. Existing tests never inspect these calls, so this is a
 -- behavior-preserving upgrade, not a breaking change.
 local emitClientCalls = {}
+local readyCallbacks = {}
+_G.Database = {
+    onReady = function(callback)
+        readyCallbacks[#readyCallbacks + 1] = callback
+        return true
+    end,
+}
 _G.Obelisk = _G.Obelisk or {
     on = function(eventName, callback) AddEventHandler(eventName, callback) end,
     onClient = function() end,
@@ -60,12 +68,26 @@ local function assert_(cond, msg)
     if not cond then error(msg or 'assertion failed') end
 end
 
-local function freshService(tables)
+local function freshService(tables, deferInit)
     _G.QueryBuilder = makeFakeQueryBuilderModule(tables or {})
     dofile(ROOT .. '/core/server/ORM/BaseModel.lua')
     dofile(ROOT .. '/core/server/Models/Entity.lua')
-    return dofile(ROOT .. '/core/server/Services/EntityStreamerService.lua')
+    local service = dofile(ROOT .. '/core/server/Services/EntityStreamerService.lua')
+    if not deferInit then readyCallbacks[#readyCallbacks]() end
+    return service
 end
+
+test('resource load defers the first database query until Database.onReady fires', function()
+    local before = #readyCallbacks
+    local Streamer = freshService({ entities = {
+        { id = 1, entity_type = 'ped', model = 'a_m_y_business_01', x = 10, y = 20, z = 30,
+          heading = 0, networked = false, enabled = true },
+    } }, true)
+    eq(#readyCallbacks, before + 1, 'service load should register one readiness callback')
+    eq(Streamer.entities.ped, nil, 'service load must not query or initialize entities before readiness')
+    readyCallbacks[#readyCallbacks]()
+    assert_(Streamer.entities.ped['ped_1'] ~= nil, 'ready callback should initialize persisted entities')
+end)
 
 test('init() loads enabled entities from the Entity model and registers each one', function()
     local tables = {

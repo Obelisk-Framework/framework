@@ -10,6 +10,15 @@ print([[
   
 ]])
 
+-- ItemService is a required module dependency: bootstrap reads its binding
+-- registry after migrations and modules/plugins register item-dependent
+-- features against it. Fail before any DB schema change if Cfx did not expand
+-- the module glob or the modules tree is not mounted in this resource.
+if type(ItemService) ~= 'table' then
+    print('[Obelisk] Startup aborted: required module oblsk_items did not load ItemService. Check modules/registry.json, the modules/*?/server/**/*.lua manifest pattern, and the modules tree mount.')
+    return
+end
+
 -- Initialize Storage (no DB dependency, so this doesn't need to wait on the
 -- Database.init() thread below).
 if not Storage.init() then
@@ -28,6 +37,83 @@ Citizen.CreateThread(function()
     -- Run migrations
     print('[Obelisk] Running migrations...')
 
+    local function loadRegistry(path, key, required)
+        local content = LoadResourceFile(GetCurrentResourceName(), path)
+        if not content then
+            if required then
+                error('required registry is missing: ' .. path)
+            end
+            return {}
+        end
+        local ok, decoded = pcall(json.decode, content)
+        if not ok or type(decoded) ~= 'table' then
+            error('could not parse registry ' .. path .. ': ' .. tostring(decoded))
+        end
+        local entries = decoded[key]
+        if type(entries) ~= 'table' then
+            error('registry ' .. path .. ' must contain an array named "' .. key .. '"')
+        end
+        local entryCount, maxIndex = 0, 0
+        for index in pairs(entries) do
+            if type(index) ~= 'number' or index < 1 or index % 1 ~= 0 then
+                error('registry ' .. path .. ' field "' .. key .. '" must be an array')
+            end
+            entryCount = entryCount + 1
+            if index > maxIndex then maxIndex = index end
+        end
+        if entryCount ~= maxIndex then
+            error('registry ' .. path .. ' field "' .. key .. '" has a missing array entry')
+        end
+        for index = 1, maxIndex do
+            local name = entries[index]
+            if type(name) ~= 'string' or name == '' then
+                error('registry ' .. path .. ' has an invalid ' .. key .. ' entry at index ' .. index)
+            end
+        end
+        return entries
+    end
+
+    -- Validate every provisioned registry before making schema changes. A
+    -- malformed core registry must fail startup, not masquerade as an empty
+    -- migration set. Per-package migration registries remain optional because
+    -- modules and plugins without migrations legitimately omit them.
+    local prepared, moduleNames, pluginNames, migrationPackages = pcall(function()
+        local modules = loadRegistry('modules/registry.json', 'modules', true)
+        local plugins = loadRegistry('plugins/registry.json', 'plugins', true)
+        local packages = {
+            {
+                label = 'core',
+                basePath = 'core/server/database/',
+                tier = 1,
+                migrations = loadRegistry('core/server/database/migrations.json', 'migrations', true),
+            },
+        }
+
+        for _, name in ipairs(modules) do
+            packages[#packages + 1] = {
+                label = name,
+                basePath = 'modules/' .. name .. '/server/',
+                tier = 2,
+                migrations = loadRegistry('modules/' .. name .. '/server/migrations.json', 'migrations', false),
+            }
+        end
+
+        for _, name in ipairs(plugins) do
+            packages[#packages + 1] = {
+                label = name,
+                basePath = 'plugins/' .. name .. '/server/',
+                tier = 3,
+                migrations = loadRegistry('plugins/' .. name .. '/server/migrations.json', 'migrations', false),
+            }
+        end
+        return modules, plugins, packages
+    end)
+    if not prepared then
+        Database.markNotReady()
+        print('[Obelisk] Startup aborted: ' .. tostring(moduleNames))
+        return
+    end
+
     if not Schema.hasTable('migrations') then
         Schema.create('migrations', function(table)
             table:id()
@@ -37,61 +123,11 @@ Citizen.CreateThread(function()
         end)
     end
 
-    local function runMigrationsAt(basePath, label)
-        local migrationsJsonContent = LoadResourceFile(GetCurrentResourceName(), basePath .. 'migrations.json')
-        local ok, migrationsData = pcall(json.decode, migrationsJsonContent or '')
-        if not ok or not migrationsData then
-            migrationsData = { migrations = {} }
-        end
-        local migrations = migrationsData.migrations or {}
-
-        for _, migration in ipairs(migrations) do
-            local result = Database.query('SELECT * FROM migrations WHERE migration = ?', {migration})
-            if not result or #result == 0 then
-                print('[Obelisk] Running migration (' .. label .. '): ' .. migration)
-                local migrationModule = LoadResourceFile(GetCurrentResourceName(), basePath .. 'migrations/' .. migration .. '.lua')
-                if migrationModule then
-                    local migrationFunc = load(migrationModule)
-                    if migrationFunc then
-                        local migrationTable = migrationFunc()
-                        if migrationTable and migrationTable.up then
-                            local success, err = pcall(migrationTable.up)
-                            if success then
-                                local res = Database.insert('INSERT INTO migrations (migration, batch, created_at) VALUES (?, ?, ?)',
-                                                  {migration, 1, Database.now()})
-                                print("Result: " .. tostring(res))
-                                print('[Obelisk] Migration completed (' .. label .. '): ' .. migration)
-                            else
-                                print('[Obelisk] Migration failed (' .. label .. '): ' .. migration .. ' - ' .. tostring(err))
-                            end
-                        end
-                    end
-                end
-            end
-        end
-    end
-
-    local function loadRegistry(path, key)
-        local content = LoadResourceFile(GetCurrentResourceName(), path)
-        if not content then
-            return {}
-        end
-        local ok, decoded = pcall(json.decode, content)
-        if not ok or not decoded then
-            print('[Obelisk] WARNING: could not parse ' .. path)
-            return {}
-        end
-        return decoded[key] or {}
-    end
-
-    runMigrationsAt('core/server/database/', 'core')
-
-    for _, name in ipairs(loadRegistry('modules/registry.json', 'modules')) do
-        runMigrationsAt('modules/' .. name .. '/server/', name)
-    end
-
-    for _, name in ipairs(loadRegistry('plugins/registry.json', 'plugins')) do
-        runMigrationsAt('plugins/' .. name .. '/server/', name)
+    local migrationsSucceeded, migrationError = MigrationService.runPackages(migrationPackages)
+    if not migrationsSucceeded then
+        print('[Obelisk] Startup aborted: migrations did not complete. The schema may be partially applied; assess it before retrying.')
+        print('[Obelisk] Migration error: ' .. tostring(migrationError))
+        return
     end
 
     print('[Obelisk] Migrations complete')
@@ -99,7 +135,6 @@ Citizen.CreateThread(function()
     -- Load each plugin's Config.Requires.bindings and register with ItemService,
     -- then report anything unbound (setup checklist) or stale (assigned but no
     -- loaded plugin needs it) — see docs/superpowers/specs/2026-08-12-banking-plugin-design.md §3.6.
-    local pluginNames = loadRegistry('plugins/registry.json', 'plugins')
     for _, pluginName in ipairs(pluginNames) do
         local configPath = 'plugins/' .. pluginName .. '/shared/config.lua'
         local configContent = LoadResourceFile(GetCurrentResourceName(), configPath)
@@ -167,8 +202,19 @@ Citizen.CreateThread(function()
         -- This is handled by InteractionService
         print('[Action] use_interaction called by player ' .. player:getSource())
     end, { label = 'Interact', default_key = 'E' })
+
+    -- This action is registered after the initial migration-time flush while
+    -- Database.isReady() is still false. Persist it before releasing plugin
+    -- readiness callbacks below.
+    ActionService.flushPendingRegistrations()
     
     print('[Obelisk] Core actions registered')
+
+    if not Database.markReady() then
+        Database.markNotReady()
+        print('[Obelisk] Startup aborted: database connector became unavailable before bootstrap completed.')
+        return
+    end
 
     -- Start the scheduler's poll loop last, once every other boot step
     -- (migrations, seeders, core actions) has completed -- scheduled jobs
