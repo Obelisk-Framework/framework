@@ -68,53 +68,39 @@ async function makeAction(name) {
   await fs.ensureDir(actionDir);
   
   const filePath = path.join(actionDir, `${actionName}.lua`);
+  if (await fs.pathExists(filePath)) {
+    console.log(chalk.red(`✗ Action file already exists: ${filePath}`));
+    return;
+  }
   
   const actionContent = `--- ${actionName} Action
 --- Action ID: ${details.actionId}
 --- Triggered by: keybinds, interactions, or manual calls
 
-return function(source, data)
-    print('[${actionName}] Triggered by player ' .. source)
+ActionService.register('${details.actionId}', function(player, data)
+    if not player or type(player.getSource) ~= 'function' then
+        return false, 'Player not found'
+    end
+
+    local source = player:getSource()
+    print('[${actionName}] Triggered by player ' .. tostring(source))
     
     -- Validate player exists
     if not source or source == 0 then
         print('[${actionName}] Invalid player source')
-        return
+        return false, 'Invalid player source'
     end
     
-    -- Get player data
-    local playerPed = GetPlayerPed(source)
-    if not DoesEntityExist(playerPed) then
-        print('[${actionName}] Player entity does not exist')
-        return
-    end
-    
-    -- Your action logic here
-    -- Example: Check conditions
-    local canPerformAction = true
-    
-    if not canPerformAction then
-        NotificationService.error(source, '${actionName}', 'Cannot perform this action')
-        return
-    end
-    
-    -- Execute action
-    -- Add your logic here
-    
-    -- Send success notification
-    NotificationService.success(source, '${actionName}', 'Action completed successfully')
-    
-    -- Trigger client-side effects if needed
-    -- TriggerClientEvent('obelisk:${details.actionId}:execute', source, data)
-end
+    -- Add your action logic here.
+    return true
+end, { label = '${actionName}' })
 `;
   
   await fs.writeFile(filePath, actionContent);
   
   console.log(chalk.green(`\n✓ Action created successfully!`));
   console.log(chalk.gray(`\n  Location: ${filePath}`));
-  console.log(chalk.gray(`\n  Remember to register this action in your initialization code:`));
-  console.log(chalk.cyan(`  ActionService.register('${details.actionId}', require('${filePath}'))\n`));
+  console.log(chalk.gray(`\n  This action registers itself when the resource loads. Restart core to use it.\n`));
 }
 
 async function getDirectories(source) {

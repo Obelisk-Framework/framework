@@ -101,7 +101,7 @@ return Config
   }
   
   // Create main server file
-  await generatePluginServer(pluginDir, pluginName, details.features);
+  await generatePluginServer(pluginDir, pluginName);
   
   // Create main client file
   await generatePluginClient(pluginDir, pluginName, details.features);
@@ -202,12 +202,14 @@ async function generatePluginActions(pluginDir, pluginName) {
   await fs.ensureDir(path.join(pluginDir, 'server', 'actions'));
   
   const actionContent = `-- Example action for ${pluginName}
-return function(source, data)
-    print('[${pluginName}] Example action triggered by player ' .. source)
+ActionService.register('${pluginName.toLowerCase()}_example', function(player, data)
+    if not player or type(player.getSource) ~= 'function' then return false, 'Player not found' end
+    local source = player:getSource()
+    print('[${pluginName}] Example action triggered by player ' .. tostring(source))
     
     -- Add your action logic here
-    NotificationService.success(source, '${pluginName}', 'Action executed successfully!')
-end
+    return true
+end, { label = 'Example' })
 `;
   
   await fs.writeFile(path.join(pluginDir, 'server', 'actions', 'ExampleAction.lua'), actionContent);
@@ -280,7 +282,7 @@ import { ref } from 'vue'
   console.log(chalk.gray(`  ✓ Created Vue UI structure`));
 }
 
-async function generatePluginServer(pluginDir, pluginName, features) {
+async function generatePluginServer(pluginDir, pluginName) {
   await fs.ensureDir(path.join(pluginDir, 'server'));
   
   const serverContent = `--- ${pluginName} Plugin - Server Main
@@ -291,10 +293,6 @@ Citizen.CreateThread(function()
     print('[${pluginName}] Loaded successfully!')
 end)
 
--- Register actions
-${features.includes('actions') ? `ActionService.register('${pluginName.toLowerCase()}_example', function(source, data)
-    print('[${pluginName}] Action triggered')
-end)` : ''}
 `;
   
   await fs.writeFile(path.join(pluginDir, 'server', 'main.lua'), serverContent);

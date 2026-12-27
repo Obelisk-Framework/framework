@@ -80,12 +80,21 @@ async function makePolicy(name) {
 --- Policy ID: ${details.policyId}
 
 --- Policy validator function
---- @param source number Player server ID
+--- @param player Player Framework player object
 --- @param resource table Resource being accessed {type, id}
 --- @param config table Configuration from pivot data
 --- @return boolean allowed
 --- @return string reason Optional denial reason
-local function ${details.policyId}Validator(source, resource, config)
+local function ${details.policyId}Validator(player, resource, config)
+    if not player or type(player.getSource) ~= 'function' then
+        return false, 'Player not found'
+    end
+
+    local source = player:getSource()
+    if not source or source == 0 then
+        return false, 'Player not found'
+    end
+
     -- Get player information
     local playerPed = GetPlayerPed(source)
     
