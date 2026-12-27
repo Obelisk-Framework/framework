@@ -13,7 +13,6 @@ Database.NULL = setmetatable({}, { __tostring = function() return 'NULL' end })
 
 Database.ready = false
 Database.connector = nil -- name of the detected connector resource
-Database._readyCallbacks = Database._readyCallbacks or {}
 Database.config = {
     host = 'mariadb',
     port = 3306,
@@ -157,15 +156,6 @@ function Database.init()
     return true
 end
 
-local function runReadyCallback(callback)
-    Citizen.CreateThread(function()
-        local ok, err = pcall(callback)
-        if not ok then
-            print('[Database] onReady callback failed: ' .. tostring(err))
-        end
-    end)
-end
-
 --- Release application work after migrations and core boot setup succeed.
 --- The connector remains usable by migrations before this point.
 --- @return boolean
@@ -178,32 +168,6 @@ function Database.markReady()
     end
 
     Database.ready = true
-    local callbacks = Database._readyCallbacks
-    Database._readyCallbacks = {}
-    for _, callback in ipairs(callbacks) do
-        runReadyCallback(callback)
-    end
-    return true
-end
-
---- Keep dependent plugin/module initialization blocked after a startup failure.
-function Database.markNotReady()
-    Database.ready = false
-end
-
---- Run a callback after migration/bootstrap readiness. Callbacks registered
---- before startup are queued; callers registered later run on a new thread.
---- @param callback function
---- @return boolean
-function Database.onReady(callback)
-    if type(callback) ~= 'function' then
-        return false
-    end
-    if Database.ready then
-        runReadyCallback(callback)
-    else
-        table.insert(Database._readyCallbacks, callback)
-    end
     return true
 end
 

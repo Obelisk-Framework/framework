@@ -815,17 +815,6 @@ indexMatches = function(metadata, index)
     return true
 end
 
---- Check for an index with an exact name on a table in the active schema.
-function Schema.hasIndex(tableName, indexNameValue)
-    return indexMetadata(tableName, indexNameValue) ~= nil
-end
-
---- Check whether an exact-name index is unique. Returns false if it is absent.
-function Schema.hasUniqueIndex(tableName, indexNameValue)
-    local metadata = indexMetadata(tableName, indexNameValue)
-    return metadata ~= nil and metadata.unique
-end
-
 foreignKeyMetadata = function(tableName, columnName)
     local rows
     if isPostgres() then

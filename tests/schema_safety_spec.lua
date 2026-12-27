@@ -111,6 +111,8 @@ end
 
 do
     local statements = {}
+    local indexIsUnique = true
+    local indexColumn = 'sku'
     Database.query = function(sql, params)
         if sql:find('SELECT DATA_TYPE', 1, true) then
             if params[2] == 'sku' then
@@ -120,7 +122,8 @@ do
         elseif sql:find('information_schema.COLUMNS', 1, true) then
             return {{count = 1}}
         elseif sql:find('information_schema.STATISTICS', 1, true) then
-            return {{INDEX_NAME = 'shop_stock_sku_unique', NON_UNIQUE = 0, COLUMN_NAME = 'sku'}}
+            return {{INDEX_NAME = 'shop_stock_sku_unique', NON_UNIQUE = indexIsUnique and 0 or 1,
+                COLUMN_NAME = indexColumn}}
         elseif sql:find('information_schema.KEY_COLUMN_USAGE', 1, true) then
             return {}
         end
@@ -149,7 +152,78 @@ do
     assert(not ok and tostring(err):find('does not match', 1, true),
         'retry must fail safely when an existing same-named column has a different definition')
 
+    Database.query = function(sql, params)
+        if sql:find('SELECT DATA_TYPE', 1, true) then
+            if params[2] == 'sku' then
+                return {{DATA_TYPE = 'varchar', COLUMN_TYPE = 'varchar(100)', IS_NULLABLE = 'NO', COLUMN_DEFAULT = nil}}
+            end
+            return {{DATA_TYPE = 'int', COLUMN_TYPE = 'int(11)', IS_NULLABLE = 'NO', COLUMN_DEFAULT = nil}}
+        elseif sql:find('information_schema.COLUMNS', 1, true) then
+            return {{count = 1}}
+        elseif sql:find('information_schema.STATISTICS', 1, true) then
+            return {{INDEX_NAME = 'shop_stock_sku_unique', NON_UNIQUE = 1, COLUMN_NAME = 'sku'}}
+        end
+        statements[#statements + 1] = sql
+        return {}
+    end
+    ok, err = pcall(function()
+        Schema.table('shop_stock', function(table)
+            table:string('sku', 100)
+            table:unique('sku')
+        end)
+    end)
+    assert(not ok and tostring(err):find('existing index', 1, true),
+        'retry must fail safely when an existing same-named index is not unique')
+
     Database.query = originalQuery
+end
+
+do
+    local originalTable = Schema.table
+    local originalHasColumn = Schema.hasColumn
+    local originalHasUniqueIndex = Schema.hasUniqueIndex
+    local declarations = {columns = {}, unique = nil}
+    Schema.hasColumn = function() return true end
+    Schema.hasUniqueIndex = function() return true end
+    Schema.table = function(tableName, callback)
+        assert(tableName == 'interactions')
+        local blueprint = {}
+        local lastColumn
+        function blueprint:string(name, length)
+            lastColumn = {kind = 'string', length = length}
+            declarations.columns[name] = lastColumn
+            return self
+        end
+        function blueprint:integer(name)
+            lastColumn = {kind = 'integer'}
+            declarations.columns[name] = lastColumn
+            return self
+        end
+        function blueprint:nullable()
+            lastColumn.nullable = true
+            return self
+        end
+        function blueprint:unique(columns)
+            declarations.unique = columns
+            return self
+        end
+        callback(blueprint)
+    end
+
+    local migration = dofile(ROOT .. '/core/server/database/migrations/2026_08_17_180000_add_owner_to_interactions_table.lua')
+    migration.up()
+    Schema.table = originalTable
+    Schema.hasColumn = originalHasColumn
+    Schema.hasUniqueIndex = originalHasUniqueIndex
+
+    assert(declarations.columns.owner_type and declarations.columns.owner_type.kind == 'string' and
+           declarations.columns.owner_type.length == 50 and declarations.columns.owner_type.nullable,
+        'owner migration must declare owner_type for Schema.table drift validation')
+    assert(declarations.columns.owner_id and declarations.columns.owner_id.kind == 'integer' and
+           declarations.columns.owner_id.nullable,
+        'owner migration must declare owner_id for Schema.table drift validation')
+    assert(declarations.unique and declarations.unique[1] == 'owner_type' and declarations.unique[2] == 'owner_id',
+        'owner migration must declare the owner pair unique index for drift validation')
 end
 
 do

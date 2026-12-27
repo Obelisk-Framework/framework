@@ -31,20 +31,8 @@ assert(not Database.isReady(), 'connector detection must not release application
 Database.query('CREATE TABLE migration_probe (id INT)', {})
 assert(capturedQuery and capturedQuery.sql == 'CREATE TABLE migration_probe (id INT)',
     'migrations must be able to query while Database.isReady() is false')
-
-local callbackOrder = {}
-assert(Database.onReady(function() callbackOrder[#callbackOrder + 1] = 'queued' end))
-assert(#callbackOrder == 0, 'onReady callback must wait until migrations finish')
 assert(Database.markReady(), 'markReady should succeed with a connector')
 assert(Database.isReady(), 'markReady should release application work')
-assert(table.concat(callbackOrder, ',') == 'queued', 'queued callbacks should run once after readiness')
-
-Database.markNotReady()
-assert(not Database.isReady(), 'startup failure must keep application readiness false')
-Database.onReady(function() callbackOrder[#callbackOrder + 1] = 'after-retry' end)
-assert(#callbackOrder == 1, 'callback registered while not-ready must remain queued')
-assert(Database.markReady())
-assert(table.concat(callbackOrder, ',') == 'queued,after-retry', 'queued callback should run after a successful retry')
 
 exports.oblsk_connector = {isReady = function() return false end}
 GetResourceState = function(name) return name == 'oblsk_connector' and 'started' or 'stopped' end

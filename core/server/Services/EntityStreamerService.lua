@@ -815,11 +815,4 @@ end)
 -- ever emitted it, so it was removed rather than retrofitted. Any future
 -- client-driven chunk request must go through updatePlayerChunks.
 
--- Entity loading reads the database. This service is loaded before bootstrap,
--- so defer the initial query until migrations and core bootstrap have marked
--- the database ready.
-Database.onReady(function()
-    EntityStreamerService.init()
-end)
-
 return EntityStreamerService

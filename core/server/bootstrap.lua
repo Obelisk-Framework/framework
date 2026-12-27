@@ -109,7 +109,6 @@ Citizen.CreateThread(function()
         return modules, plugins, packages
     end)
     if not prepared then
-        Database.markNotReady()
         print('[Obelisk] Startup aborted: ' .. tostring(moduleNames))
         return
     end
@@ -204,14 +203,21 @@ Citizen.CreateThread(function()
     end, { label = 'Interact', default_key = 'E' })
 
     -- This action is registered after the initial migration-time flush while
-    -- Database.isReady() is still false. Persist it before releasing plugin
-    -- readiness callbacks below.
+    -- Database.isReady() is still false. Persist it before plugins proceed.
     ActionService.flushPendingRegistrations()
     
     print('[Obelisk] Core actions registered')
 
+    -- EntityStreamerService is loaded before bootstrap and reads persisted
+    -- entities during init. Load that state after migrations, before releasing
+    -- module/plugin threads that wait on Database.isReady().
+    local streamerReady, streamerError = pcall(EntityStreamerService.init)
+    if not streamerReady then
+        print('[Obelisk] Startup aborted: entity streamer initialization failed: ' .. tostring(streamerError))
+        return
+    end
+
     if not Database.markReady() then
-        Database.markNotReady()
         print('[Obelisk] Startup aborted: database connector became unavailable before bootstrap completed.')
         return
     end
