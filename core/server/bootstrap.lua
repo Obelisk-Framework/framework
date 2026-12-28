@@ -135,6 +135,13 @@ local function initializeServer()
         return false, moduleNames
     end
 
+    local lifecycleOrder = {}
+    for _, name in ipairs(moduleNames) do lifecycleOrder[#lifecycleOrder + 1] = {kind = 'module', name = name} end
+    for _, name in ipairs(pluginNames) do lifecycleOrder[#lifecycleOrder + 1] = {kind = 'plugin', name = name} end
+    local lifecycleContext = {modules = moduleNames, plugins = pluginNames}
+    local registered, registerError = LifecycleService.run('register', lifecycleOrder, lifecycleContext)
+    if not registered then return false, registerError end
+
     if not Schema.hasTable('migrations') then
         Schema.create('migrations', function(table)
             table:id()
@@ -244,6 +251,9 @@ local function initializeServer()
         return false, 'database connector became unavailable before bootstrap completed'
     end
 
+    local booted, bootError = LifecycleService.run('boot')
+    if not booted then return false, bootError end
+
     -- Start the scheduler's poll loop last, once every other boot step
     -- (migrations, seeders, core actions) has completed -- scheduled jobs
     -- may reference actions that were only just registered above.
@@ -253,6 +263,9 @@ local function initializeServer()
     WeatherService.boot(os.time())
     WeatherService.startTick()
     WeatherService.startExposureTick()
+
+    local started, startError = LifecycleService.run('start')
+    if not started then return false, startError end
 
     print([[
 
@@ -286,6 +299,7 @@ end)
 -- Resource stop handler
 Obelisk.on('onResourceStop', function(resourceName)
     if resourceName == GetCurrentResourceName() then
+        LifecycleService.run('stop')
         print('[Obelisk] Framework stopping...')
     end
 end)

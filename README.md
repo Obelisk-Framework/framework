@@ -149,6 +149,21 @@ On the server, `playerConnecting` is deferred until required startup work finish
 }
 ```
 
+### Module and plugin lifecycle
+
+Server modules and plugins can register ordered lifecycle callbacks with `LifecycleService.register(kind, name, hooks)`. Registration callbacks run before migrations, boot callbacks after the database becomes ready, and start callbacks after core scheduler/weather startup. Resource stop callbacks run in reverse module/plugin dependency order. A startup hook that throws or returns `false, reason` fails framework startup and rejects new connections.
+
+```lua
+LifecycleService.register('plugin', 'ExamplePlugin', {
+    register = function(context) end,
+    boot = function(context) end,
+    start = function(context) end,
+    stop = function(context) end,
+})
+```
+
+Each hook receives a shared context with the ordered `modules` and `plugins` registry names, followed by its own component name and kind. Lifecycle hooks are separate from `Obelisk.ready(callback)`, which remains the consumer notification for completed startup.
+
 ### ORM
 
 Models, relationships, query building, schemas, migrations, and transactions share one Lua API. The configured `db_driver` selects the SQL dialect, while `oblsk_connector` performs the database I/O outside FXServer's Lua sandbox.
