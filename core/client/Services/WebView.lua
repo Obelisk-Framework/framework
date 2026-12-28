@@ -42,8 +42,14 @@ function WebView.destroy()
     setFocus(false, false)
 end
 
-function WebView.openPage(page)
+--- Navigates without changing the current focus/cursor state.
+function WebView.openWithoutFocus(page)
     SendNUIMessage({ eventname = 'core:client:webview-openPage', args = { page } })
+end
+
+-- Keep the original client method for existing callers and server relays.
+function WebView.openPage(page)
+    WebView.openWithoutFocus(page)
 end
 
 function WebView.toggleGlobalElement(name)
@@ -78,10 +84,14 @@ function WebView.on(eventName, handler)
 end
 
 --- Opens a page and grants focus in one call.
---- Client-side parallel of the server's WebView.openFor.
-function WebView.openFor(page)
-    WebView.openPage(page)
+function WebView.open(page)
+    WebView.openWithoutFocus(page)
     WebView.focus()
+end
+
+-- Backward-compatible client alias. The server's openFor still takes a Player.
+function WebView.openFor(page)
+    WebView.open(page)
 end
 
 --- Bridges a NUI callback straight to an Obelisk server event.
@@ -133,7 +143,7 @@ Citizen.CreateThread(function()
 end)
 
 exports('OpenNUI', function(page)
-    WebView.openFor(page)
+    WebView.open(page)
 end)
 exports('CloseNUI', WebView.hide)
 
