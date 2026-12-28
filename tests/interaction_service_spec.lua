@@ -15,6 +15,18 @@ _G.Obelisk = _G.Obelisk or {}
 _G.Obelisk.emitClient = function() end
 _G.Obelisk.onClient = function() end
 
+local activePlayers, positionsByPed = {}, {}
+_G.GetPlayerPed = function(source) return source + 1000 end
+_G.GetEntityCoords = function(ped) return positionsByPed[ped] end
+_G.PlayerService = { get = function(source) return activePlayers[source] end }
+_G.PolicyService = {
+    checkSync = function() return true end,
+    check = function(_, _, _, callback) callback(true) end,
+}
+_G.ActionService = { execute = function() end }
+_G.NotificationService = { notify = function() end }
+_G.Hooks = { runHook = function() end }
+
 dofile(ROOT .. '/core/server/Services/InteractionService.lua')
 
 local tests, failures, passed = {}, {}, 0
@@ -31,7 +43,22 @@ local function withFreshState(fn)
     InteractionService.registry = {}
     InteractionService.byDbId = {}
     InteractionService.nextId = 1
+    activePlayers, positionsByPed = {}, {}
+    PolicyService = {
+        checkSync = function() return true end,
+        check = function(_, _, _, callback) callback(true) end,
+    }
+    ActionService = { execute = function() end }
+    NotificationService = { notify = function() end }
+    Hooks = { runHook = function() end }
     fn()
+end
+
+local function playerAt(source, x, y, z)
+    local player = { getSource = function() return source end }
+    activePlayers[source] = player
+    positionsByPed[source + 1000] = { x = x, y = y, z = z }
+    return player
 end
 
 test('registerFromDb: tracks the mapping and tags the registry entry', function()
@@ -120,6 +147,139 @@ test('unregister: plain (non-DB) registrations are unaffected by byDbId bookkeep
         local liveId = InteractionService.register({ x = 1, y = 1, z = 1 })
         InteractionService.unregister(liveId)
         eq(InteractionService.registry[liveId], nil)
+    end)
+end)
+
+test('authorize: matches a nearby live action and numeric target ids canonically', function()
+    withFreshState(function()
+        local player = playerAt(7, 0, 0, 0)
+        local liveId = InteractionService.registerFromDb(42, {
+            x = 1, y = 0, z = 0, action = 'shop:open', options = { shopId = 12 },
+        })
+        local checks = {}
+        PolicyService.checkSync = function(_, resourceType, resourceId, recheck)
+            checks[#checks + 1] = { resourceType, resourceId, recheck }
+            return true
+        end
+
+        local allowed, interaction = InteractionService.authorize(player, 'shop:open', 'shopId', '12')
+        eq(allowed, true)
+        eq(interaction, InteractionService.registry[liveId])
+        eq(#checks, 2)
+        eq(checks[1][1], 'action')
+        eq(checks[1][2], 'shop:open')
+        eq(checks[1][3], true)
+        eq(checks[2][1], 'interaction')
+        eq(checks[2][2], 42)
+        eq(checks[2][3], true)
+    end)
+end)
+
+test('authorize: chooses the nearest matching interaction and can narrow by live id', function()
+    withFreshState(function()
+        local player = playerAt(8, 0, 0, 0)
+        local farther = InteractionService.register({ x = 2, y = 0, z = 0, action = 'shop:open' })
+        local nearer = InteractionService.register({ x = 1, y = 0, z = 0, action = 'shop:open' })
+
+        local allowed, interaction = InteractionService.authorize(player, 'shop:open')
+        eq(allowed, true)
+        eq(interaction.id, nearer)
+
+        allowed, interaction = InteractionService.authorize(player, 'shop:open', nil, nil, tostring(farther))
+        eq(allowed, true)
+        eq(interaction.id, farther)
+    end)
+end)
+
+test('authorize: rejects invalid target values, mismatches, disabled and distant entries', function()
+    withFreshState(function()
+        local player = playerAt(9, 0, 0, 0)
+        local liveId = InteractionService.register({
+            x = 1, y = 0, z = 0, action = 'shop:open', options = { shopId = 12 },
+        })
+
+        local allowed = InteractionService.authorize(player, 'shop:open', 'shopId', { id = 12 })
+        eq(allowed, false)
+        allowed = InteractionService.authorize(player, 'shop:open', 'shopId', 13)
+        eq(allowed, false)
+        allowed = InteractionService.authorize(player, 'shop:open', nil, nil, {})
+        eq(allowed, false)
+
+        InteractionService.setEnabled(liveId, false)
+        allowed = InteractionService.authorize(player, 'shop:open')
+        eq(allowed, false)
+
+        InteractionService.setEnabled(liveId, true)
+        positionsByPed[1009] = { x = 20, y = 0, z = 0 }
+        allowed = InteractionService.authorize(player, 'shop:open')
+        eq(allowed, false)
+    end)
+end)
+
+test('authorize: requires the active player and rechecks the live entry after policies', function()
+    withFreshState(function()
+        local player = playerAt(10, 0, 0, 0)
+        local liveId = InteractionService.register({ x = 1, y = 0, z = 0, action = 'shop:open' })
+
+        activePlayers[10] = nil
+        local allowed = InteractionService.authorize(player, 'shop:open')
+        eq(allowed, false)
+
+        activePlayers[10] = player
+        PolicyService.checkSync = function(_, resourceType)
+            if resourceType == 'action' then InteractionService.unregister(liveId) end
+            return true
+        end
+        allowed = InteractionService.authorize(player, 'shop:open')
+        eq(allowed, false)
+    end)
+end)
+
+test('authorize: denies action and persisted interaction policy failures', function()
+    withFreshState(function()
+        local player = playerAt(12, 0, 0, 0)
+        InteractionService.registerFromDb(42, {
+            x = 1, y = 0, z = 0, action = 'shop:open',
+        })
+        PolicyService.checkSync = function(_, resourceType)
+            if resourceType == 'action' then return false, 'action denied' end
+            return true
+        end
+        local allowed, reason = InteractionService.authorize(player, 'shop:open')
+        eq(allowed, false)
+        eq(reason, 'action denied')
+
+        PolicyService.checkSync = function(_, resourceType)
+            if resourceType == 'interaction' then return false, 'interaction denied' end
+            return true
+        end
+        allowed, reason = InteractionService.authorize(player, 'shop:open')
+        eq(allowed, false)
+        eq(reason, 'interaction denied')
+    end)
+end)
+
+test('use: checks the persisted interaction id once before handing action to ActionService', function()
+    withFreshState(function()
+        local player = playerAt(11, 0, 0, 0)
+        local liveId = InteractionService.registerFromDb(42, {
+            x = 1, y = 0, z = 0, action = 'shop:open',
+        })
+        local checkedId, syncChecks, actionCount, hookCount = nil, 0, 0, 0
+        PolicyService.check = function(_, resourceType, resourceId, callback)
+            eq(resourceType, 'interaction')
+            checkedId = resourceId
+            callback(true)
+        end
+        PolicyService.checkSync = function() syncChecks = syncChecks + 1; return true end
+        ActionService.execute = function() actionCount = actionCount + 1 end
+        Hooks.runHook = function() hookCount = hookCount + 1 end
+
+        InteractionService.use(player, liveId)
+        eq(checkedId, 42)
+        eq(syncChecks, 0)
+        eq(actionCount, 1)
+        eq(hookCount, 1)
     end)
 end)
 
