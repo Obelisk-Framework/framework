@@ -182,7 +182,7 @@ Item:findAsync(itemId, function(found)
 end)
 
 Database.runAsync(function()
-    return Item:newQuery():where('id', itemId):count()
+    return Item:where('id', itemId):count()
 end, function(matches)
     print(('Matching items: %d'):format(matches))
 end)
