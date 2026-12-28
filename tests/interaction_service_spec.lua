@@ -314,6 +314,72 @@ test('use: checks the persisted interaction id once before handing action to Act
     end)
 end)
 
+test('use: denies a failed interaction policy without executing the action or hook', function()
+    withFreshState(function()
+        local player = playerAt(14, 0, 0, 0)
+        local liveId = InteractionService.registerFromDb(43, {
+            x = 1, y = 0, z = 0, action = 'shop:open',
+        })
+        local notification, actionCount, hookCount = nil, 0, 0
+        PolicyService.check = function(_, resourceType, resourceId, callback)
+            eq(resourceType, 'interaction')
+            eq(resourceId, 43)
+            callback(false, 'permission denied')
+        end
+        NotificationService.notify = function(notifiedPlayer, data)
+            eq(notifiedPlayer, player)
+            notification = data
+        end
+        ActionService.execute = function() actionCount = actionCount + 1 end
+        Hooks.runHook = function() hookCount = hookCount + 1 end
+
+        InteractionService.use(player, liveId)
+        eq(notification.type, 'error')
+        eq(notification.description, 'permission denied')
+        eq(actionCount, 0)
+        eq(hookCount, 0)
+    end)
+end)
+
+test('use: rejects an interaction changed while policy check is pending', function()
+    local cases = {
+        {
+            name = 'unregistered',
+            mutate = function(liveId) InteractionService.unregister(liveId) end,
+        },
+        {
+            name = 'disabled',
+            mutate = function(liveId) InteractionService.setEnabled(liveId, false) end,
+        },
+        {
+            name = 'player moved out of range',
+            mutate = function() positionsByPed[1015] = { x = 20, y = 0, z = 0 } end,
+        },
+    }
+
+    for _, case in ipairs(cases) do
+        withFreshState(function()
+            local player = playerAt(15, 0, 0, 0)
+            local liveId = InteractionService.registerFromDb(44, {
+                x = 1, y = 0, z = 0, action = 'shop:open',
+            })
+            local finishUse, actionCount, hookCount = nil, 0, 0
+            PolicyService.check = function(_, _, _, callback) finishUse = callback end
+            ActionService.execute = function() actionCount = actionCount + 1 end
+            Hooks.runHook = function() hookCount = hookCount + 1 end
+
+            InteractionService.use(player, liveId)
+            eq(actionCount, 0, case.name .. ': action ran before policy callback')
+            eq(hookCount, 0, case.name .. ': hook ran before policy callback')
+
+            case.mutate(liveId)
+            finishUse(true)
+            eq(actionCount, 0, case.name .. ': stale interaction dispatched action')
+            eq(hookCount, 0, case.name .. ': stale interaction dispatched hook')
+        end)
+    end
+end)
+
 for _, t in ipairs(tests) do
     local ok, err = pcall(t.fn)
     if ok then

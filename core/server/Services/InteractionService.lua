@@ -264,7 +264,7 @@ end
 --- @param player Player
 --- @param actionId string Registered physical interaction action
 --- @param optionKey string|nil Optional key in the server interaction options
---- @param optionValue any|nil Expected value for optionKey
+--- @param optionValue number|string|nil Expected value for optionKey
 --- @param liveId number|string|nil Optional live registry id
 --- @return boolean allowed
 --- @return table|string interaction or denial reason
