@@ -23,3 +23,6 @@ jobs:
 
       - name: Run client interaction index tests
         run: lua5.4 tests/client_interaction_service_spec.lua
+
+      - name: Run WebView focus tests
+        run: lua5.4 tests/webview_spec.lua
