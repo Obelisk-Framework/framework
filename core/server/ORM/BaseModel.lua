@@ -661,6 +661,7 @@ local LOAD_STRATEGIES = {
     belongsToMany = function(self, relationName, relation)
         local localId = self.attributes[self.primaryKey]
         local query = relation.relatedModel:newQuery()
+            :select({relation.relatedModel.table .. '.*'})
             :join(relation.pivotTable,
                   relation.relatedModel.table .. '.' .. relation.relatedModel.primaryKey,
                   '=',
