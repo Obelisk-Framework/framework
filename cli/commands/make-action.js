@@ -74,18 +74,8 @@ async function makeAction(name) {
 --- Triggered by: keybinds, interactions, or manual calls
 
 return function(player, data)
-    if not player or type(player.getSource) ~= 'function' then
-        return
-    end
-
     local source = player:getSource()
-    print('[${actionName}] Triggered by player ' .. tostring(source))
-    
-    -- Validate player exists
-    if not source or source == 0 then
-        print('[${actionName}] Invalid player source')
-        return
-    end
+    print('[${actionName}] Triggered by player ' .. source)
     
     -- Get player data
     local playerPed = GetPlayerPed(source)

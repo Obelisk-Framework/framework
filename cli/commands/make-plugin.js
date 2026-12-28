@@ -232,9 +232,7 @@ async function generatePluginActions(pluginDir, pluginName) {
   
   const actionContent = `-- Example action for ${pluginName}
 return function(player, data)
-    if not player or type(player.getSource) ~= 'function' then return end
-    local source = player:getSource()
-    print('[${pluginName}] Example action triggered by player ' .. tostring(source))
+    print('[${pluginName}] Example action triggered by player ' .. player:getSource())
     
     -- Add your action logic here
     NotificationService.success(player, '${pluginName}', 'Action executed successfully!')
@@ -325,9 +323,7 @@ end)
 
 -- Register actions
 ${features.includes('actions') ? `ActionService.register('${pluginName.toLowerCase()}_example', function(player, data)
-    if not player or type(player.getSource) ~= 'function' then return end
-    local source = player:getSource()
-    print('[${pluginName}] Action triggered by player ' .. tostring(source))
+    print('[${pluginName}] Action triggered by player ' .. player:getSource())
 end)` : ''}
 `;
   

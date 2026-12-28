@@ -46,7 +46,7 @@ async function main() {
     assert.match(action, /return function\(player, data\)/);
     assert.match(action, /local source = player:getSource\(\)/);
     assert.match(action, /NotificationService\.success\(player,/);
-    assert.match(action, /then\s+return\s+end/);
+    assert.match(action, /if not DoesEntityExist\(playerPed\) then[\s\S]*?\n\s+return\n/);
     assert.doesNotMatch(action, /return false/);
 
     const policy = await read('core/server/Policies/CanEnterPolicy.lua');
