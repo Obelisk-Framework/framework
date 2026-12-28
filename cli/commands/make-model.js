@@ -89,34 +89,14 @@ async function makeModel(name) {
   }
   
   const modelContent = `--- ${modelName} Model
-${modelName} = {}
-setmetatable(${modelName}, { __index = BaseModel })
+${modelName} = BaseModel:extend('${details.table}')
 
 -- Table configuration
-${modelName}.table = '${details.table}'
 ${modelName}.primaryKey = 'id'
 ${modelName}.timestamps = true
 ${modelName}.fillable = {'name', 'description'}
 ${modelName}.hidden = {}
 ${modelName}.casts = {}
-
---- Create a new ${modelName} instance
---- @param attributes table
---- @return ${modelName}
-function ${modelName}.new(attributes)
-    local instance = BaseModel.new(attributes)
-    setmetatable(instance, { __index = ${modelName} })
-    
-    -- Copy class properties
-    instance.table = ${modelName}.table
-    instance.primaryKey = ${modelName}.primaryKey
-    instance.timestamps = ${modelName}.timestamps
-    instance.fillable = ${modelName}.fillable
-    instance.hidden = ${modelName}.hidden
-    instance.casts = ${modelName}.casts
-    
-    return instance
-end
 
 --- Define relationships here
 --- Example: hasOne relationship

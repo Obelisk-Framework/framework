@@ -114,8 +114,7 @@ async function generateModel(moduleDir, moduleName) {
   await fs.ensureDir(path.join(moduleDir, 'server', 'models'));
   
   const modelContent = `--- ${moduleName} Model
-${moduleName} = BaseModel:new()
-${moduleName}.table = '${moduleName.toLowerCase()}s'
+${moduleName} = BaseModel:extend('${moduleName.toLowerCase()}s')
 ${moduleName}.primaryKey = 'id'
 ${moduleName}.timestamps = true
 ${moduleName}.fillable = {'data'}
