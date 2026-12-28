@@ -202,7 +202,14 @@ local function playerPosition(player)
     if not PlayerService or PlayerService.get(source) ~= player then return nil end
     local ped = GetPlayerPed(source)
     if not ped or ped == 0 then return nil end
-    return GetEntityCoords(ped)
+    return GetEntityCoords(ped), ped, source
+end
+
+local function activeCharacterId(source)
+    if CharacterService and type(CharacterService.getActiveCharacterId) == 'function' then
+        return CharacterService.getActiveCharacterId(source)
+    end
+    return nil
 end
 
 local function inRange(coords, interaction)
@@ -269,8 +276,9 @@ function InteractionService.authorize(player, actionId, optionKey, optionValue, 
     end
     if optionKey == nil and optionValue ~= nil then return false, 'Invalid interaction target' end
 
-    local coords = playerPosition(player)
+    local coords, initialPed, source = playerPosition(player)
     if not coords then return false, 'Player is unavailable' end
+    local initialCharacterId = activeCharacterId(source)
     local interaction = findNearbyInteraction(coords, actionId, optionKey, optionValue, liveId)
     if not interaction then return false, 'No matching interaction is nearby' end
 
@@ -284,11 +292,14 @@ function InteractionService.authorize(player, actionId, optionKey, optionValue, 
         if not allowed then return false, policyReason or 'Interaction access denied' end
     end
 
-    coords = playerPosition(player)
+    local finalPed
+    coords, finalPed = playerPosition(player)
     if InteractionService.registry[interaction.id] ~= interaction
         or interaction.action ~= actionId
         or not matchesOption(interaction, optionKey, optionValue)
-        or not coords or not inRange(coords, interaction) then
+        or not coords or finalPed ~= initialPed
+        or activeCharacterId(source) ~= initialCharacterId
+        or not inRange(coords, interaction) then
         return false, 'Interaction access changed'
     end
     return true, interaction
