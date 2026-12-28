@@ -517,7 +517,13 @@ end)
 test('Schema.table: an unmarked column still uses ADD COLUMN (existing behavior)', function()
     local captured = {}
     local original = Database.query
-    Database.query = function(query) table.insert(captured, query) return {} end
+    Database.query = function(query)
+        if query:find('SELECT DATA_TYPE', 1, true) then
+            return {}
+        end
+        table.insert(captured, query)
+        return {}
+    end
 
     Schema.table('widgets', function(t)
         t:string('bio', 255)
