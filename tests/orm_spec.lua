@@ -1313,6 +1313,24 @@ test('BaseModel.with: single-level eager load batches into one query per relatio
     eq(orders[2].customer.name, 'Bob', 'with: relation attached and .field-readable')
 end)
 
+test('BaseModel.load: belongsTo uses the configured owner key', function()
+    local Customer = BaseModel:extend('customers')
+    local Order = BaseModel:extend('orders')
+    function Order:customer() return self:belongsTo(Customer, 'customer_code', 'code') end
+
+    local original = Database.query
+    Database.query = function(sql, params)
+        truthy(sql:find('WHERE `code` = ?', 1, true), 'belongsTo queries the owner key')
+        eqList(params, {'cust-1'}, 'belongsTo binds the local foreign key')
+        return {{id = 10, code = 'cust-1'}}
+    end
+
+    local customer = Order.new({customer_code = 'cust-1'}):load('customer')
+    Database.query = original
+
+    eq(customer.id, 10, 'belongsTo returns the matching model')
+end)
+
 test('BaseModel.with: nested dot-path batches one query per segment', function()
     local Address = BaseModel:extend('addresses')
     local Customer = BaseModel:extend('customers')
