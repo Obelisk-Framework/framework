@@ -4,11 +4,27 @@
 --- the column is renamed for consistency in case it's read from directly.
 return {
     up = function()
-        Schema.renameColumn('policies', 'policy_id', 'name')
+        local hasLegacyName = Schema.hasColumn('policies', 'policy_id')
+        local hasCurrentName = Schema.hasColumn('policies', 'name')
+        if hasLegacyName and hasCurrentName then
+            error('policies has both policy_id and name; inspect the table before migration')
+        elseif hasLegacyName then
+            Schema.renameColumn('policies', 'policy_id', 'name')
+        elseif not hasCurrentName then
+            error('policies has neither policy_id nor name; inspect the table before migration')
+        end
         print('[Migration] Renamed policies.policy_id to policies.name')
     end,
 
     down = function()
-        Schema.renameColumn('policies', 'name', 'policy_id')
+        local hasLegacyName = Schema.hasColumn('policies', 'policy_id')
+        local hasCurrentName = Schema.hasColumn('policies', 'name')
+        if hasLegacyName and hasCurrentName then
+            error('policies has both policy_id and name; inspect the table before rollback')
+        elseif hasCurrentName then
+            Schema.renameColumn('policies', 'name', 'policy_id')
+        elseif not hasLegacyName then
+            error('policies has neither policy_id nor name; inspect the table before rollback')
+        end
     end
 }
