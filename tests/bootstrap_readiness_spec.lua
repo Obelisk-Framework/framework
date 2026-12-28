@@ -40,7 +40,11 @@ local function boot(databaseAvailable, withItems)
     LoadResourceFile = function(_, path) return files[path] end
     Schema = {hasTable = function() return true end}
     MigrationService = {runPackages = function() return true end}
-    ActionService = {flushPendingRegistrations = function() end, register = function() end}
+    ActionService = {
+        flushPendingRegistrations = function() end,
+        register = function() end,
+        warnDuplicateDefaultKeys = function() end,
+    }
     EntityStreamerService = {init = function() end}
     SchedulerService = {startTickLoop = function() end}
     WeatherService = {

@@ -160,32 +160,23 @@ end
 --- Warn about startup actions that share a default key. Sharing remains
 --- allowed because some servers intentionally expose multiple actions on
 --- one key for their own dispatch setup.
---- @return number number of keys used by multiple actions
 function ActionService.warnDuplicateDefaultKeys()
     local actionIdsByKey = {}
     for actionId, action in pairs(ActionService.registry) do
         local key = action.options and action.options.default_key
         if type(key) == 'string' and key:match('%S') then
-            local normalized = key:upper()
-            actionIdsByKey[normalized] = actionIdsByKey[normalized] or {}
-            table.insert(actionIdsByKey[normalized], actionId)
+            actionIdsByKey[key] = actionIdsByKey[key] or {}
+            table.insert(actionIdsByKey[key], actionId)
         end
     end
 
-    local duplicateKeys = {}
     for key, actionIds in pairs(actionIdsByKey) do
         if #actionIds > 1 then
             table.sort(actionIds)
-            table.insert(duplicateKeys, key)
+            print('[ActionService] Warning: default key "' .. key .. '" is shared by actions: ' ..
+                table.concat(actionIds, ', '))
         end
     end
-    table.sort(duplicateKeys)
-
-    for _, key in ipairs(duplicateKeys) do
-        print('[ActionService] Warning: default key "' .. key .. '" is shared by actions: ' ..
-            table.concat(actionIdsByKey[key], ', '))
-    end
-    return #duplicateKeys
 end
 
 --- Check if action exists
