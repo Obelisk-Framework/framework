@@ -170,6 +170,24 @@ Each hook receives a shared context with the ordered `modules` and `plugins` reg
 
 Models, relationships, query building, schemas, migrations, and transactions share one Lua API. The configured `db_driver` selects the SQL dialect, while `oblsk_connector` performs the database I/O outside FXServer's Lua sandbox.
 
+Model lookups have separate synchronous and callback forms. `find()` returns a model or `nil`; `findAsync()` schedules the same lookup and passes its result to a callback. Use `Database.runAsync()` to schedule a custom synchronous operation:
+
+```lua
+local item = Item:find(itemId)
+
+Item:findAsync(itemId, function(found)
+    if found then
+        print(('Found item %s'):format(found.id))
+    end
+end)
+
+Database.runAsync(function()
+    return Item:newQuery():where('id', itemId):count()
+end, function(matches)
+    print(('Matching items: %d'):format(matches))
+end)
+```
+
 ### Actions and interactions
 
 An **action** can be invoked from UI, a keybind, or another script. An **interaction** associates behavior with a position or entity in the game world. Both use a small execution contract:
