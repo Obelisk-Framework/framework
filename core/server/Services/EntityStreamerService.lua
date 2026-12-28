@@ -516,6 +516,53 @@ function EntityStreamerService.releaseChunkRef(chunkKey)
     end
 end
 
+local function selectTierWithHysteresis(playerData, currentChunk, facingChunk, source)
+    local candidateChunks, candidateTier = EntityStreamerService.selectTier(
+        currentChunk, facingChunk, source)
+
+    -- Tier hysteresis: only commit a tier change after 2 consecutive ticks agree.
+    if playerData.pendingTier == candidateTier then
+        playerData.pendingTierTicks = playerData.pendingTierTicks + 1
+    else
+        playerData.pendingTier = candidateTier
+        playerData.pendingTierTicks = 1
+    end
+
+    local committedTier = playerData.committedTier
+    if committedTier == nil or playerData.pendingTierTicks >= 2 then
+        committedTier = candidateTier
+        playerData.committedTier = candidateTier
+    end
+    return committedTier == candidateTier and candidateChunks
+        or select(1, EntityStreamerService.selectTierChunksForTier(currentChunk, facingChunk, committedTier))
+end
+
+local function getChunkDeltas(oldActiveChunks, newActiveChunks, x, y)
+    -- Chunks to load: in the new set, not already active.
+    local chunksToLoad = {}
+    for _, chunk in ipairs(newActiveChunks) do
+        local alreadyActive = false
+        for _, oldChunk in ipairs(oldActiveChunks) do
+            if oldChunk == chunk then alreadyActive = true break end
+        end
+        if not alreadyActive then table.insert(chunksToLoad, chunk) end
+    end
+
+    -- Chunks to unload: in the old set, not in the new set, AND the player
+    -- is more than 15 units past that chunk's boundary (boundary hysteresis).
+    local chunksToUnload = {}
+    for _, oldChunk in ipairs(oldActiveChunks) do
+        local stillActive = false
+        for _, chunk in ipairs(newActiveChunks) do
+            if chunk == oldChunk then stillActive = true break end
+        end
+        if not stillActive and EntityStreamerService.distancePastBoundary(x, y, oldChunk) > 15 then
+            table.insert(chunksToUnload, oldChunk)
+        end
+    end
+    return chunksToLoad, chunksToUnload
+end
+
 --- Update player's active chunks, applying tier selection, boundary
 --- hysteresis, and tier hysteresis.
 --- @param player Player
@@ -545,49 +592,10 @@ function EntityStreamerService.updatePlayerChunks(player, x, y, facingChunk)
     end
     local playerData = EntityStreamerService.playerChunks[player:getSource()]
 
-    local candidateChunks, candidateTier = EntityStreamerService.selectTier(
-        currentChunk, facingChunk, player:getSource())
-
-    -- Tier hysteresis: only commit a tier change after 2 consecutive ticks agree.
-    if playerData.pendingTier == candidateTier then
-        playerData.pendingTierTicks = playerData.pendingTierTicks + 1
-    else
-        playerData.pendingTier = candidateTier
-        playerData.pendingTierTicks = 1
-    end
-
-    local committedTier = playerData.committedTier
-    if committedTier == nil or playerData.pendingTierTicks >= 2 then
-        committedTier = candidateTier
-        playerData.committedTier = candidateTier
-    end
-    local newActiveChunks = committedTier == candidateTier and candidateChunks
-        or select(1, EntityStreamerService.selectTierChunksForTier(currentChunk, facingChunk, committedTier))
-
     local oldActiveChunks = playerData.activeChunks
-
-    -- Chunks to load: in the new set, not already active.
-    local chunksToLoad = {}
-    for _, chunk in ipairs(newActiveChunks) do
-        local alreadyActive = false
-        for _, oldChunk in ipairs(oldActiveChunks) do
-            if oldChunk == chunk then alreadyActive = true break end
-        end
-        if not alreadyActive then table.insert(chunksToLoad, chunk) end
-    end
-
-    -- Chunks to unload: in the old set, not in the new set, AND the player
-    -- is more than 15 units past that chunk's boundary (boundary hysteresis).
-    local chunksToUnload = {}
-    for _, oldChunk in ipairs(oldActiveChunks) do
-        local stillActive = false
-        for _, chunk in ipairs(newActiveChunks) do
-            if chunk == oldChunk then stillActive = true break end
-        end
-        if not stillActive and EntityStreamerService.distancePastBoundary(x, y, oldChunk) > 15 then
-            table.insert(chunksToUnload, oldChunk)
-        end
-    end
+    local newActiveChunks = selectTierWithHysteresis(
+        playerData, currentChunk, facingChunk, player:getSource())
+    local chunksToLoad, chunksToUnload = getChunkDeltas(oldActiveChunks, newActiveChunks, x, y)
 
     for _, chunk in ipairs(chunksToLoad) do
         EntityStreamerService.chunkPlayerRefs[chunk] = (EntityStreamerService.chunkPlayerRefs[chunk] or 0) + 1
