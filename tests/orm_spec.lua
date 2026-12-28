@@ -1913,6 +1913,56 @@ test('transaction: queues statements in order and commits them', function()
     eqList(committed[2].params, {100, 2})
 end)
 
+test('model where queries queue compiled updates and deletes with ordered bindings', function()
+    local Item = BaseModel:extend('items')
+    local update = Item:where('id', 42):where('owner_id', 7)
+    local committed, directWrites = nil, 0
+    local originalCommit, originalUpdate = Database.commitTransaction, Database.update
+    Database.commitTransaction = function(queries)
+        committed = queries
+        return true, 'committed'
+    end
+    Database.update = function()
+        directWrites = directWrites + 1
+        return 1
+    end
+
+    local ok, outcome = Database.transaction(function(tx)
+        update:queueUpdate(tx, { weight = 13 }, { expectedAffectedRows = 1 })
+        update:queueDelete(tx, { expectedAffectedRows = 1 })
+    end)
+
+    Database.commitTransaction, Database.update = originalCommit, originalUpdate
+
+    eq(ok, true)
+    eq(outcome, 'committed')
+    eq(directWrites, 0, 'queue helpers do not execute immediate writes')
+    eq(#committed, 2)
+    eq(committed[1].query,
+        'UPDATE `items` SET `weight` = ? WHERE `id` = ? AND `owner_id` = ?')
+    eqList(committed[1].params, {13, 42, 7})
+    eq(committed[1].expectedAffectedRows, 1)
+    eq(committed[2].query,
+        'DELETE FROM `items` WHERE `id` = ? AND `owner_id` = ?')
+    eqList(committed[2].params, {42, 7})
+    eq(committed[2].expectedAffectedRows, 1)
+end)
+
+test('queued delete surfaces unsupported transaction adapters without executing', function()
+    local Item = BaseModel:extend('items')
+    local originalConnector = Database.connector
+    Database.connector = 'mysql-async'
+
+    local ok, outcome = Database.transaction(function(tx)
+        Item:where('id', 42):queueDelete(tx, { expectedAffectedRows = 1 })
+    end)
+
+    Database.connector = originalConnector
+
+    eq(ok, false)
+    eq(outcome, 'unsupported')
+end)
+
 test('transaction: a callback error aborts without committing', function()
     local called = false
     local original = Database.commitTransaction

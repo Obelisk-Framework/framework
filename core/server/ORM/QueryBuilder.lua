@@ -684,6 +684,19 @@ function QueryBuilder:updateAsync(data, callback)
     Database.runAsync(function() return self:update(data) end, callback)
 end
 
+--- Queue this UPDATE in an existing Database transaction.
+--- The query is compiled here and runs only when the transaction commits.
+--- @param tx table Transaction accumulator from Database.transaction
+--- @param data table Key-value pairs
+--- @param options table|nil Transaction options, including expectedAffectedRows when supported
+--- @return table Transaction accumulator
+function QueryBuilder:queueUpdate(tx, data, options)
+    -- The builder can be reused; compile this queued statement from fresh WHERE bindings.
+    self.params = {}
+    local sql, params = self:buildUpdateSql(data)
+    return tx:add(sql, params, options)
+end
+
 --- Build the UPDATE SQL + values, shared by update()/updateAsync()
 --- @param data table
 --- @return string sql, table values
@@ -724,6 +737,21 @@ end
 --- @param callback function
 function QueryBuilder:deleteAsync(callback)
     Database.runAsync(function() return self:delete() end, callback)
+end
+
+--- Queue this DELETE in an existing Database transaction.
+--- @param tx table Transaction accumulator from Database.transaction
+--- @param options table|nil Transaction options, including expectedAffectedRows when supported
+--- @return table Transaction accumulator
+function QueryBuilder:queueDelete(tx, options)
+    -- Keep each queued statement's bindings independent when this builder is reused.
+    self.params = {}
+    local sql = self:buildDeleteSql()
+    local params = {}
+    for index, value in ipairs(self.params) do
+        params[index] = value
+    end
+    return tx:add(sql, params, options)
 end
 
 --- Build the DELETE SQL, shared by delete()/deleteAsync()
