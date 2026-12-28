@@ -2,6 +2,7 @@ const inquirer = require('inquirer');
 const fs = require('fs-extra');
 const path = require('path');
 const chalk = require('chalk');
+const { getDirectories } = require('../utils');
 
 async function makeAction(name) {
   console.log(chalk.blue('\n⚡ Obelisk Action Generator\n'));
@@ -115,15 +116,6 @@ end
   console.log(chalk.gray(`\n  Location: ${filePath}`));
   console.log(chalk.gray(`\n  Remember to register this action in your initialization code:`));
   console.log(chalk.cyan(`  ActionService.register('${details.actionId}', require('${filePath}'))\n`));
-}
-
-async function getDirectories(source) {
-  try {
-    const items = await fs.readdir(source, { withFileTypes: true });
-    return items.filter(item => item.isDirectory()).map(item => item.name);
-  } catch (error) {
-    return [];
-  }
 }
 
 module.exports = makeAction;
