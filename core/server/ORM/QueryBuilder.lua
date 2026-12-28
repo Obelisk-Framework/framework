@@ -747,10 +747,8 @@ function QueryBuilder:queueDelete(tx, options)
     -- Keep each queued statement's bindings independent when this builder is reused.
     self.params = {}
     local sql = self:buildDeleteSql()
-    local params = {}
-    for index, value in ipairs(self.params) do
-        params[index] = value
-    end
+    local params = self.params
+    self.params = {}
     return tx:add(sql, params, options)
 end
 
