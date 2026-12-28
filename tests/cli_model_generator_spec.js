@@ -1,4 +1,5 @@
 const assert = require('assert');
+const { spawnSync } = require('child_process');
 const fs = require('fs-extra');
 const inquirer = require('inquirer');
 const os = require('os');
@@ -27,6 +28,16 @@ async function main() {
     const moduleModel = await fs.readFile(path.join(projectRoot, 'modules/Vehicle/server/models/Vehicle.lua'), 'utf8');
     assert.match(moduleModel, /Vehicle = BaseModel:extend\('vehicles'\)/);
     assert.doesNotMatch(moduleModel, /BaseModel:new\(\)|function Vehicle\.new/);
+
+    const baseModelPath = path.resolve(__dirname, '../core/server/ORM/BaseModel.lua');
+    const luaCheck = `dofile(${JSON.stringify(baseModelPath)})
+local Thing = dofile(${JSON.stringify(path.join(projectRoot, 'core/server/Models/Thing.lua'))})
+local Vehicle = dofile(${JSON.stringify(path.join(projectRoot, 'modules/Vehicle/server/models/Vehicle.lua'))})
+assert(Thing.new({ id = 42 }).id == 42)
+assert(Vehicle.new({ id = 84 }).id == 84)
+`;
+    const runtime = spawnSync('lua5.4', ['-e', luaCheck], { encoding: 'utf8' });
+    assert.strictEqual(runtime.status, 0, runtime.stderr || runtime.stdout);
   } finally {
     inquirer.prompt = originalPrompt;
     console.log = originalLog;
