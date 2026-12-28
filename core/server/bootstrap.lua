@@ -81,6 +81,95 @@ local function runSeeders()
     print('[Obelisk] Seeders complete')
 end
 
+local function loadRegistry(path, key, required)
+    local content = LoadResourceFile(GetCurrentResourceName(), path)
+    if not content then
+        if required then
+            error('required registry is missing: ' .. path)
+        end
+        return {}
+    end
+    local ok, decoded = pcall(json.decode, content)
+    if not ok or type(decoded) ~= 'table' then
+        error('could not parse registry ' .. path .. ': ' .. tostring(decoded))
+    end
+    local entries = decoded[key]
+    if type(entries) ~= 'table' then
+        error('registry ' .. path .. ' must contain an array named "' .. key .. '"')
+    end
+    local entryCount, maxIndex = 0, 0
+    for index in pairs(entries) do
+        if type(index) ~= 'number' or index < 1 or index % 1 ~= 0 then
+            error('registry ' .. path .. ' field "' .. key .. '" must be an array')
+        end
+        entryCount = entryCount + 1
+        if index > maxIndex then maxIndex = index end
+    end
+    if entryCount ~= maxIndex then
+        error('registry ' .. path .. ' field "' .. key .. '" has a missing array entry')
+    end
+    for index = 1, maxIndex do
+        local name = entries[index]
+        if type(name) ~= 'string' or name == '' then
+            error('registry ' .. path .. ' has an invalid ' .. key .. ' entry at index ' .. index)
+        end
+    end
+    return entries
+end
+
+local function appendMigrationPackages(packages, names, root, tier)
+    for _, name in ipairs(names) do
+        local basePath = root .. '/' .. name .. '/server/'
+        packages[#packages + 1] = {
+            label = name,
+            basePath = basePath,
+            tier = tier,
+            migrations = loadRegistry(basePath .. 'migrations.json', 'migrations', false),
+        }
+    end
+end
+
+local function prepareStartup()
+    -- Validate every provisioned registry before making schema changes. A
+    -- malformed core registry must fail startup, not masquerade as an empty
+    -- migration set. Per-package migration registries remain optional because
+    -- modules and plugins without migrations legitimately omit them.
+    local modules = loadRegistry('modules/registry.json', 'modules', true)
+    local plugins = loadRegistry('plugins/registry.json', 'plugins', true)
+    local orderedPlugins, _, pluginError = PluginService.validate(modules, plugins, function(path)
+        return LoadResourceFile(GetCurrentResourceName(), path)
+    end)
+    if not orderedPlugins then error(pluginError) end
+
+    local packages = {
+        {
+            label = 'core',
+            basePath = 'core/server/database/',
+            tier = 1,
+            migrations = loadRegistry('core/server/database/migrations.json', 'migrations', true),
+        },
+    }
+    appendMigrationPackages(packages, modules, 'modules', 2)
+    appendMigrationPackages(packages, orderedPlugins, 'plugins', 3)
+
+    return modules, orderedPlugins, packages
+end
+
+local function registerCoreActions()
+    print('[Obelisk] Registering core actions...')
+
+    ActionService.register('use_interaction', function(player, data)
+        -- This is handled by InteractionService
+        print('[Action] use_interaction called by player ' .. player:getSource())
+    end, { label = 'Interact', default_key = 'E' })
+
+    -- This action is registered after the initial migration-time flush while
+    -- Database.isReady() is still false. Persist it before plugins proceed.
+    ActionService.flushPendingRegistrations()
+
+    print('[Obelisk] Core actions registered')
+end
+
 local function initializeServer()
     -- Initialize Database
     if not Database.init() then
@@ -89,86 +178,11 @@ local function initializeServer()
     end
 
     print('[Obelisk] Database initialized')
-    
+
     -- Run migrations
     print('[Obelisk] Running migrations...')
 
-    local function loadRegistry(path, key, required)
-        local content = LoadResourceFile(GetCurrentResourceName(), path)
-        if not content then
-            if required then
-                error('required registry is missing: ' .. path)
-            end
-            return {}
-        end
-        local ok, decoded = pcall(json.decode, content)
-        if not ok or type(decoded) ~= 'table' then
-            error('could not parse registry ' .. path .. ': ' .. tostring(decoded))
-        end
-        local entries = decoded[key]
-        if type(entries) ~= 'table' then
-            error('registry ' .. path .. ' must contain an array named "' .. key .. '"')
-        end
-        local entryCount, maxIndex = 0, 0
-        for index in pairs(entries) do
-            if type(index) ~= 'number' or index < 1 or index % 1 ~= 0 then
-                error('registry ' .. path .. ' field "' .. key .. '" must be an array')
-            end
-            entryCount = entryCount + 1
-            if index > maxIndex then maxIndex = index end
-        end
-        if entryCount ~= maxIndex then
-            error('registry ' .. path .. ' field "' .. key .. '" has a missing array entry')
-        end
-        for index = 1, maxIndex do
-            local name = entries[index]
-            if type(name) ~= 'string' or name == '' then
-                error('registry ' .. path .. ' has an invalid ' .. key .. ' entry at index ' .. index)
-            end
-        end
-        return entries
-    end
-
-    -- Validate every provisioned registry before making schema changes. A
-    -- malformed core registry must fail startup, not masquerade as an empty
-    -- migration set. Per-package migration registries remain optional because
-    -- modules and plugins without migrations legitimately omit them.
-    local prepared, moduleNames, pluginNames, migrationPackages = pcall(function()
-        local modules = loadRegistry('modules/registry.json', 'modules', true)
-        local plugins = loadRegistry('plugins/registry.json', 'plugins', true)
-        local orderedPlugins, _, pluginError = PluginService.validate(modules, plugins, function(path)
-            return LoadResourceFile(GetCurrentResourceName(), path)
-        end)
-        if not orderedPlugins then error(pluginError) end
-        plugins = orderedPlugins
-        local packages = {
-            {
-                label = 'core',
-                basePath = 'core/server/database/',
-                tier = 1,
-                migrations = loadRegistry('core/server/database/migrations.json', 'migrations', true),
-            },
-        }
-
-        for _, name in ipairs(modules) do
-            packages[#packages + 1] = {
-                label = name,
-                basePath = 'modules/' .. name .. '/server/',
-                tier = 2,
-                migrations = loadRegistry('modules/' .. name .. '/server/migrations.json', 'migrations', false),
-            }
-        end
-
-        for _, name in ipairs(plugins) do
-            packages[#packages + 1] = {
-                label = name,
-                basePath = 'plugins/' .. name .. '/server/',
-                tier = 3,
-                migrations = loadRegistry('plugins/' .. name .. '/server/migrations.json', 'migrations', false),
-            }
-        end
-        return modules, plugins, packages
-    end)
+    local prepared, moduleNames, pluginNames, migrationPackages = pcall(prepareStartup)
     if not prepared then
         print('[Obelisk] Startup aborted: ' .. tostring(moduleNames))
         return false, moduleNames
@@ -186,31 +200,14 @@ local function initializeServer()
         return false, migrationError
     end
 
-    -- Flush any actions that were registered by modules/plugins during the
-    -- synchronous script-load pass, before Database.init() had run. Must
-    -- happen before seeders, since a seeder may need to resolve an action
-    -- string to its db id.
+    -- Flush module/plugin actions before seeders need their database ids.
     ActionService.flushPendingRegistrations()
 
     runSeeders()
-    
-    -- Register core actions
-    print('[Obelisk] Registering core actions...')
-    
-    ActionService.register('use_interaction', function(player, data)
-        -- This is handled by InteractionService
-        print('[Action] use_interaction called by player ' .. player:getSource())
-    end, { label = 'Interact', default_key = 'E' })
 
-    -- This action is registered after the initial migration-time flush while
-    -- Database.isReady() is still false. Persist it before plugins proceed.
-    ActionService.flushPendingRegistrations()
-    
-    print('[Obelisk] Core actions registered')
+    registerCoreActions()
 
-    -- EntityStreamerService is loaded before bootstrap and reads persisted
-    -- entities during init. Load that state after migrations, before releasing
-    -- module/plugin threads that wait on Database.isReady().
+    -- Restore persisted entities before Database.markReady releases consumers.
     local streamerReady, streamerError = pcall(EntityStreamerService.init)
     if not streamerReady then
         print('[Obelisk] Startup aborted: entity streamer initialization failed: ' .. tostring(streamerError))
@@ -225,9 +222,7 @@ local function initializeServer()
     local booted, bootError = LifecycleService.run('boot')
     if not booted then return false, bootError end
 
-    -- Start the scheduler's poll loop last, once every other boot step
-    -- (migrations, seeders, core actions) has completed -- scheduled jobs
-    -- may reference actions that were only just registered above.
+    -- Start scheduled jobs after the actions they may call have been registered.
     SchedulerService.startTickLoop()
 
     -- Weather
