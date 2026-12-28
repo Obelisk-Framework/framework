@@ -18,8 +18,5 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y lua5.4
 
-      - name: Run unit tests
+      - name: Run all tests
         run: npm test
-
-      - name: Run client interaction index tests
-        run: lua5.4 tests/client_interaction_service_spec.lua
