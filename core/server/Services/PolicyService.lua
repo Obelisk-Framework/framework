@@ -178,13 +178,24 @@ end
 --- @param player Player
 --- @param resourceType string
 --- @param resourceId any
+--- @param recheck boolean When true, skip only the cooldown policy. Use
+---   this when revalidating access after the initial action has already
+---   passed its cooldown check.
 --- @return boolean allowed
 --- @return string reason
-function PolicyService.checkSync(player, resourceType, resourceId)
+function PolicyService.checkSync(player, resourceType, resourceId, recheck)
     local policies = PolicyService.getPolicies(resourceType, resourceId)
 
     if #policies == 0 then
         return true
+    end
+
+    if recheck then
+        local checkedPolicies = {}
+        for _, attachment in ipairs(policies) do
+            if attachment.policyId ~= 'cooldown' then checkedPolicies[#checkedPolicies + 1] = attachment end
+        end
+        policies = checkedPolicies
     end
 
     for _, attachment in ipairs(policies) do

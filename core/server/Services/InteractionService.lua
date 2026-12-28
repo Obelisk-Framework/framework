@@ -196,6 +196,104 @@ function InteractionService.setEnabledByDbId(dbId, enabled)
     end
 end
 
+local function playerPosition(player)
+    if not player or type(player.getSource) ~= 'function' then return nil end
+    local source = player:getSource()
+    if not PlayerService or PlayerService.get(source) ~= player then return nil end
+    local ped = GetPlayerPed(source)
+    if not ped or ped == 0 then return nil end
+    return GetEntityCoords(ped)
+end
+
+local function inRange(coords, interaction)
+    if not coords or not interaction or not interaction.enabled then return false end
+    local range = interaction.range or 2.0
+    local dx, dy, dz = coords.x - interaction.x, coords.y - interaction.y, coords.z - interaction.z
+    return dx * dx + dy * dy + dz * dz <= (range + 1.0) ^ 2
+end
+
+local function matchesOption(interaction, key, value)
+    if not key then return true end
+    local actual = type(interaction.options) == 'table' and interaction.options[key]
+    if type(actual) == 'number' and type(value) == 'string' then return actual == tonumber(value) end
+    if type(actual) == 'string' and type(value) == 'number' then return tonumber(actual) == value end
+    if type(actual) == 'string' and type(value) == 'string' then
+        local actualNumber, valueNumber = tonumber(actual), tonumber(value)
+        if actualNumber and valueNumber then return actualNumber == valueNumber end
+    end
+    return actual == value
+end
+
+local function findNearbyInteraction(coords, actionId, optionKey, optionValue, liveId)
+    if liveId ~= nil then
+        if type(liveId) ~= 'number' and type(liveId) ~= 'string' then return nil end
+        liveId = tonumber(liveId)
+        if not liveId or liveId < 1 or liveId % 1 ~= 0 then return nil end
+        local interaction = InteractionService.registry[liveId]
+        if interaction and interaction.id == liveId and interaction.action == actionId
+            and matchesOption(interaction, optionKey, optionValue) and inRange(coords, interaction) then
+            return interaction
+        end
+        return nil
+    end
+    local best, bestDistance
+    for id, interaction in pairs(InteractionService.registry) do
+        if interaction.id == id and interaction.action == actionId and matchesOption(interaction, optionKey, optionValue)
+            and inRange(coords, interaction) then
+            local dx, dy, dz = coords.x - interaction.x, coords.y - interaction.y, coords.z - interaction.z
+            local distanceSquared = dx * dx + dy * dy + dz * dz
+            if not bestDistance or distanceSquared < bestDistance or (distanceSquared == bestDistance and id < best.id) then
+                best, bestDistance = interaction, distanceSquared
+            end
+        end
+    end
+    return best
+end
+
+--- Authorize a server-side operation against a live, nearby interaction.
+--- A caller-provided live id only narrows the server registry lookup; no
+--- client-supplied interaction record is accepted. Recheck mode preserves
+--- access policies while avoiding a second cooldown charge.
+--- @param player Player
+--- @param actionId string Registered physical interaction action
+--- @param optionKey string|nil Optional key in the server interaction options
+--- @param optionValue any|nil Expected value for optionKey
+--- @param liveId number|string|nil Optional live registry id
+--- @return boolean allowed
+--- @return table|string interaction or denial reason
+function InteractionService.authorize(player, actionId, optionKey, optionValue, liveId)
+    if type(actionId) ~= 'string' or actionId == '' then return false, 'Invalid interaction action' end
+    if optionKey ~= nil and (type(optionKey) ~= 'string' or optionKey == '' or optionValue == nil
+        or (type(optionValue) ~= 'number' and type(optionValue) ~= 'string')) then
+        return false, 'Invalid interaction target'
+    end
+    if optionKey == nil and optionValue ~= nil then return false, 'Invalid interaction target' end
+
+    local coords = playerPosition(player)
+    if not coords then return false, 'Player is unavailable' end
+    local interaction = findNearbyInteraction(coords, actionId, optionKey, optionValue, liveId)
+    if not interaction then return false, 'No matching interaction is nearby' end
+
+    if not PolicyService or type(PolicyService.checkSync) ~= 'function' then
+        return false, 'Access checks are unavailable'
+    end
+    local allowed, policyReason = PolicyService.checkSync(player, 'action', actionId, true)
+    if not allowed then return false, policyReason or 'Action access denied' end
+    if interaction.dbInteractionId then
+        allowed, policyReason = PolicyService.checkSync(player, 'interaction', interaction.dbInteractionId, true)
+        if not allowed then return false, policyReason or 'Interaction access denied' end
+    end
+
+    coords = playerPosition(player)
+    if InteractionService.registry[interaction.id] ~= interaction
+        or interaction.action ~= actionId
+        or not matchesOption(interaction, optionKey, optionValue)
+        or not coords or not inRange(coords, interaction) then
+        return false, 'Interaction access changed'
+    end
+    return true, interaction
+end
+
 --- Handle interaction use (triggered from client)
 --- @param player Player
 --- @param interactionId number
@@ -212,25 +310,24 @@ function InteractionService.use(player, interactionId)
         return
     end
 
-    -- Verify player is in range
-    local playerPed = GetPlayerPed(player:getSource())
-    local playerCoords = GetEntityCoords(playerPed)
-    local dist = #(vector3(playerCoords.x, playerCoords.y, playerCoords.z) -
-                   vector3(interaction.x, interaction.y, interaction.z))
-
-    if dist > interaction.range + 1.0 then -- +1.0 tolerance for latency
+    if not inRange(playerPosition(player), interaction) then
         print('[InteractionService] Player too far from interaction: ' .. interactionId)
         return
     end
 
     -- Check policies
-    PolicyService.check(player, 'interaction', interactionId, function(allowed, reason)
+    local function finishUse(allowed, reason)
         if not allowed then
             NotificationService.notify(player, {
                 type = 'error',
                 title = player:_('core.access_denied_title'),
                 description = reason or player:_('core.interaction_denied')
             })
+            return
+        end
+
+        if InteractionService.registry[interactionId] ~= interaction or not inRange(playerPosition(player), interaction) then
+            print('[InteractionService] Interaction changed before use: ' .. tostring(interactionId))
             return
         end
 
@@ -246,7 +343,13 @@ function InteractionService.use(player, interactionId)
 
         -- Interactions without an action still reach this extension point.
         Hooks.runHook('interaction:use', function() end, player, interaction)
-    end)
+    end
+
+    if interaction.dbInteractionId and PolicyService then
+        PolicyService.check(player, 'interaction', interaction.dbInteractionId, finishUse)
+    else
+        finishUse(true)
+    end
 end
 
 --- Net event handlers

@@ -225,6 +225,34 @@ test('check and checkSync: translate policy defaults and preserve custom reasons
     end
 end)
 
+test('checkSync: recheck skips only cooldown and still runs access policies', function()
+    withFakeDb(function()
+        local accessCalls, cooldownCalls = 0, 0
+        PolicyService.register('access', function()
+            accessCalls = accessCalls + 1
+            return true
+        end)
+        PolicyService.register('cooldown', function()
+            cooldownCalls = cooldownCalls + 1
+            return false, 'cooldown active'
+        end)
+        PolicyService.attach('action', 'shop:open', 'access', {})
+        PolicyService.attach('action', 'shop:open', 'cooldown', {})
+
+        local allowed, reason = PolicyService.checkSync({ getSource = function() return 1 end }, 'action', 'shop:open', true)
+        eq(allowed, true)
+        eq(reason, nil)
+        eq(accessCalls, 1)
+        eq(cooldownCalls, 0)
+
+        allowed, reason = PolicyService.checkSync({ getSource = function() return 1 end }, 'action', 'shop:open')
+        eq(allowed, false)
+        eq(reason, 'cooldown active')
+        eq(accessCalls, 2)
+        eq(cooldownCalls, 1)
+    end)
+end)
+
 --------------------------------------------------------------------------------
 -- Runner
 --------------------------------------------------------------------------------
