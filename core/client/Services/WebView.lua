@@ -47,11 +47,6 @@ function WebView.openWithoutFocus(page)
     SendNUIMessage({ eventname = 'core:client:webview-openPage', args = { page } })
 end
 
--- Keep the original client method for existing callers and server relays.
-function WebView.openPage(page)
-    WebView.openWithoutFocus(page)
-end
-
 function WebView.toggleGlobalElement(name)
     SendNUIMessage({ eventname = 'core:client:webview-toggleGlobalElement', args = { name } })
 end
