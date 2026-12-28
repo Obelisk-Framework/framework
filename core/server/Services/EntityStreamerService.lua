@@ -815,9 +815,4 @@ end)
 -- ever emitted it, so it was removed rather than retrofitted. Any future
 -- client-driven chunk request must go through updatePlayerChunks.
 
--- Initialize on resource start
-Citizen.CreateThread(function()
-    EntityStreamerService.init()
-end)
-
 return EntityStreamerService

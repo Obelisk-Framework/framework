@@ -21,8 +21,11 @@ files {
 -- Shared scripts (load order matters)
 shared_scripts {
     'core/shared/**/*.lua',
-    'modules/*/shared/**/*.lua',
-    'plugins/*/shared/**/*.lua'
+    -- Cfx's MatchFiles strips the character immediately before a slash when
+    -- it enters the recursive wildcard path. The trailing ? keeps the * in
+    -- the directory prefix, so every provisioned module/plugin is expanded.
+    'modules/*?/shared/**/*.lua',
+    'plugins/*?/shared/**/*.lua'
 }
 
 -- Server scripts
@@ -59,10 +62,13 @@ server_scripts {
     -- Traits
     'core/server/Traits/**/*.lua',
 
-    -- Bootstrap
-    'core/server/bootstrap.lua',
-    'modules/*/server/**/*.lua',
-    'plugins/*/server/**/*.lua'
+    -- Modules/plugins define services and register deferred actions before
+    -- bootstrap starts migrations and inspects their globals.
+    'modules/*?/server/**/*.lua',
+    'plugins/*?/server/**/*.lua',
+
+    -- Bootstrap must run after all server scripts have registered globals.
+    'core/server/bootstrap.lua'
 }
 
 -- Client scripts
@@ -78,8 +84,9 @@ client_scripts {
     -- Client Actions
     'core/client/actions/**/*.lua',
     
-    -- Bootstrap
-    'core/client/bootstrap.lua',
-    'modules/*/client/**/*.lua',
-    'plugins/*/client/**/*.lua'
+    -- Load bundled client scripts before client bootstrap consumes globals.
+    'modules/*?/client/**/*.lua',
+    'plugins/*?/client/**/*.lua',
+
+    'core/client/bootstrap.lua'
 }
