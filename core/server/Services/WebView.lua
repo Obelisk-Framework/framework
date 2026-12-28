@@ -12,7 +12,7 @@ end
 
 --- Opens a page and grants focus for the given player in one call.
 function WebView.openFor(player, page)
-    WebView.openWithoutFocus(player, page)
+    WebView.navigate(player, page)
     WebView.focus(player)
 end
 

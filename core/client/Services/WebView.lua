@@ -43,7 +43,7 @@ function WebView.destroy()
 end
 
 --- Navigates without changing the current focus/cursor state.
-function WebView.openWithoutFocus(page)
+function WebView.navigate(page)
     SendNUIMessage({ eventname = 'core:client:webview-openPage', args = { page } })
 end
 
@@ -80,7 +80,7 @@ end
 
 --- Opens a page and grants focus in one call.
 function WebView.open(page)
-    WebView.openWithoutFocus(page)
+    WebView.navigate(page)
     WebView.focus()
 end
 
