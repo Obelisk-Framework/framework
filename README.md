@@ -172,25 +172,23 @@ Models, relationships, query building, schemas, migrations, and transactions sha
 
 `Database.transaction` batches writes through the connector's native transaction API:
 
-The guarded transfer example requires `oblsk_connector`. Select it explicitly with `set db_connector "oblsk_connector"` when another connector is also installed.
+The guarded item move example requires `oblsk_connector`. Select it explicitly with `set db_connector "oblsk_connector"` when another connector is also installed.
 
 ```lua
-local function transfer(amount, fromId, toId)
-    local ok, outcome = Database.transaction(function(tx)
-        tx:add(
-            'UPDATE accounts SET balance = balance - ? WHERE id = ? AND balance >= ?',
-            {amount, fromId, amount},
-            { expectedAffectedRows = 1 }
-        )
-        tx:add(
-            'UPDATE accounts SET balance = balance + ? WHERE id = ?',
-            {amount, toId},
-            { expectedAffectedRows = 1 }
-        )
+local function moveItem(childId, oldOwnerId, newOwnerId, removedItemId)
+    local ok, outcome = Database.transaction(function()
+        Item:where('id', childId):where('owner_id', oldOwnerId)
+            :update({ owner_id = newOwnerId }, { expectedAffectedRows = 1 })
+        Item:where('id', removedItemId):where('owner_id', oldOwnerId)
+            :delete({ expectedAffectedRows = 1 })
     end)
     return ok, outcome
 end
 ```
+
+Synchronous QueryBuilder `:update()` and `:delete()` calls made in the callback are staged in call order, alongside any `tx:add()` statements. They return `nil, 'deferred'`; only the outer transaction result reports commit status. Returning `false` from the callback aborts before dispatch. `Database.inTransaction()` reports whether the current coroutine is in the callback, and nested transactions abort the outer batch.
+
+Reads and other immediate I/O must happen before the callback. `Database.query()` and `executeQuery()` are rejected while it runs; INSERTs are also rejected because their generated ID is unavailable until commit. Async operations and `BaseModel:save()`, `:update()`, and `:delete()` are rejected because they move work to another coroutine or change model state and fire hooks before commit. Use QueryBuilder update/delete inside the callback; use `tx:add()` for raw statements when no generated ID or statement result is needed.
 
 The framework adapts native batch keys: `oxmysql` receives `{ query, values }`, `ghmattimysql` receives `{ query, parameters }`, and `oblsk_connector` receives `{ query, values, expectedAffectedRows }`. `expectedAffectedRows` is supported only by `oblsk_connector`; guarded batches on other connectors return `false, 'unsupported'` before dispatch. Omit the guard option for unguarded transactions on oxmysql, ghmattimysql, or a custom connector. A successful boolean-only native call maps to `committed`; a false result without a definitive rollback status throws because the transaction outcome may be unknown. Do not retry such an error automatically.
 

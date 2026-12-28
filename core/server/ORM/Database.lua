@@ -23,6 +23,25 @@ Database.config = {
 }
 Database.debug = false
 
+-- Transaction context belongs to the current coroutine. FiveM server threads
+-- can yield while another thread performs unrelated database work, so a single
+-- global `currentTransaction` would let one transaction capture another's SQL.
+local activeTransactions = setmetatable({}, { __mode = 'k' })
+
+local function coroutineKey()
+    return coroutine.running()
+end
+
+local function currentTransaction()
+    return activeTransactions[coroutineKey()]
+end
+
+--- Whether this coroutine is currently building a Database.transaction batch.
+--- Writes made inside the callback are deferred until its callback returns.
+function Database.inTransaction()
+    return currentTransaction() ~= nil
+end
+
 -- Default dialect: MySQL, matching Database.config's default host/port. Real
 -- driver selection (from db_driver convar or connection-string scheme)
 -- happens in Database.init(); this default lets QueryBuilder/Schema build
@@ -202,6 +221,9 @@ end
 --- @param operation function
 --- @param callback function|nil Receives the operation's result
 function Database.runAsync(operation, callback)
+    if currentTransaction() then
+        error('[Database] Asynchronous operations are not supported inside Database.transaction.', 2)
+    end
     Citizen.CreateThread(function()
         local result = operation()
         if callback then
@@ -223,6 +245,9 @@ end
 --- @param params table Parameters
 --- @return number insertId
 function Database.insert(query, params)
+    if currentTransaction() then
+        error('[Database] INSERT is not supported inside Database.transaction; stage a raw statement with tx:add if no insert id is needed.', 2)
+    end
     params = params or {}
     local result = Database.executeQuery(query, params)
     return result and result.insertId or 0
@@ -239,9 +264,24 @@ end
 --- Update query sync
 --- @param query string SQL query
 --- @param params table Parameters
---- @return number affectedRows
-function Database.update(query, params)
+--- @param options table|nil Transaction options, including expectedAffectedRows
+--- @return number|nil affectedRows; nil, 'deferred' inside Database.transaction
+--- @return string|nil 'deferred' when the write is staged
+function Database.update(query, params, options)
     params = params or {}
+
+    local context = currentTransaction()
+    if context then
+        local capturedParams = {}
+        for i = 1, #params do capturedParams[i] = params[i] end
+        context.tx:add(query, capturedParams, options)
+        return nil, 'deferred'
+    end
+
+    if options and options.expectedAffectedRows ~= nil then
+        error('[Database] expectedAffectedRows requires an active Database.transaction.', 2)
+    end
+
     local result = Database.executeQuery(query, params)
     return result and result.affectedRows or 0
 end
@@ -255,8 +295,13 @@ function Database.updateAsync(query, params, callback)
 end
 
 --- Delete query sync (alias for update)
-function Database.delete(query, params)
-    return Database.update(query, params)
+--- @param query string SQL query
+--- @param params table Parameters
+--- @param options table|nil Transaction options, including expectedAffectedRows
+--- @return number|nil affectedRows; nil, 'deferred' inside Database.transaction
+--- @return string|nil 'deferred' when the write is staged
+function Database.delete(query, params, options)
+    return Database.update(query, params, options)
 end
 
 --- Delete query async (alias for update)
@@ -314,6 +359,9 @@ end
 --- @param params table Parameters
 --- @return table result
 function Database.executeQuery(query, params)
+    if currentTransaction() then
+        error('[Database] Immediate database I/O is not supported inside Database.transaction.', 2)
+    end
     params = params or {}
 
     if Database.debug then
@@ -384,12 +432,29 @@ function Database.transaction(callback)
         return false, 'not_started'
     end
 
+    local key = coroutineKey()
+    local parent = activeTransactions[key]
+    if parent then
+        parent.abortReason = parent.abortReason or 'nested Database.transaction is not supported'
+        return false, 'not_started'
+    end
+
     local tx = Database.newTransaction()
+    local context = { tx = tx }
+    activeTransactions[key] = context
 
     -- If the callback errors, nothing is committed (rollback-before-commit).
-    local ok, err = pcall(callback, tx)
+    local ok, callbackResult = pcall(callback, tx)
+    activeTransactions[key] = nil
     if not ok then
-        print('[Database] Transaction aborted before commit: ' .. tostring(err))
+        print('[Database] Transaction aborted before commit: ' .. tostring(callbackResult))
+        return false, 'not_started'
+    end
+    if context.abortReason then
+        print('[Database] Transaction aborted before commit: ' .. context.abortReason)
+        return false, 'not_started'
+    end
+    if callbackResult == false then
         return false, 'not_started'
     end
 
@@ -407,6 +472,12 @@ end
 --- @return boolean success
 --- @return 'committed'|'rolled_back'|'not_started'|'unsupported' outcome (unknown outcomes throw)
 function Database.commitTransaction(queries)
+    local context = currentTransaction()
+    if context then
+        context.abortReason = context.abortReason or 'manual commit inside Database.transaction is not supported'
+        return false, 'not_started'
+    end
+
     local resName = Database.connector
     if not resName or resName == 'mysql-async' then
         print('[Database] Transaction rejected: connector "' .. tostring(resName) .. '" has no native atomic transaction adapter.')

@@ -1913,52 +1913,275 @@ test('transaction: queues statements in order and commits them', function()
     eqList(committed[2].params, {100, 2})
 end)
 
-test('model where queries queue compiled updates and deletes with ordered bindings', function()
+test('model where queries defer updates and deletes with ordered bindings', function()
     local Item = BaseModel:extend('items')
     local update = Item:where('id', 42):where('owner_id', 7)
     local committed, directWrites = nil, 0
-    local originalCommit, originalUpdate = Database.commitTransaction, Database.update
+    local originalCommit, originalExecuteQuery = Database.commitTransaction, Database.executeQuery
     Database.commitTransaction = function(queries)
         committed = queries
         return true, 'committed'
     end
-    Database.update = function()
+    Database.executeQuery = function()
         directWrites = directWrites + 1
-        return 1
+        return { affectedRows = 1 }
     end
 
     local ok, outcome = Database.transaction(function(tx)
-        update:queueUpdate(tx, { weight = 13 }, { expectedAffectedRows = 1 })
-        update:queueDelete(tx, { expectedAffectedRows = 1 })
+        truthy(Database.inTransaction())
+        local affected, status = update:update({ weight = 13 }, { expectedAffectedRows = 1 })
+        eq(affected, nil)
+        eq(status, 'deferred')
+        tx:add('UPDATE `items` SET `owner_id` = ? WHERE `id` = ?', {8, 42})
+        local deleted, deleteStatus = update:delete({ expectedAffectedRows = 1 })
+        eq(deleted, nil)
+        eq(deleteStatus, 'deferred')
     end)
 
-    Database.commitTransaction, Database.update = originalCommit, originalUpdate
+    Database.commitTransaction, Database.executeQuery = originalCommit, originalExecuteQuery
 
     eq(ok, true)
     eq(outcome, 'committed')
-    eq(directWrites, 0, 'queue helpers do not execute immediate writes')
-    eq(#committed, 2)
+    falsy(Database.inTransaction())
+    eq(directWrites, 0, 'transaction writes do not execute immediately')
+    eq(#committed, 3)
     eq(committed[1].query,
         'UPDATE `items` SET `weight` = ? WHERE `id` = ? AND `owner_id` = ?')
     eqList(committed[1].params, {13, 42, 7})
     eq(committed[1].expectedAffectedRows, 1)
     eq(committed[2].query,
+        'UPDATE `items` SET `owner_id` = ? WHERE `id` = ?')
+    eqList(committed[2].params, {8, 42})
+    eq(committed[2].expectedAffectedRows, nil)
+    eq(committed[3].query,
         'DELETE FROM `items` WHERE `id` = ? AND `owner_id` = ?')
-    eqList(committed[2].params, {42, 7})
-    eq(committed[2].expectedAffectedRows, 1)
+    eqList(committed[3].params, {42, 7})
+    eq(committed[3].expectedAffectedRows, 1)
 end)
 
-test('queued delete surfaces unsupported transaction adapters without executing', function()
+test('builder writes keep immediate results outside a transaction', function()
+    local Item = BaseModel:extend('items')
+    local original, queries = Database.executeQuery, {}
+    Database.executeQuery = function(query, params)
+        queries[#queries + 1] = { query = query, params = params }
+        return { affectedRows = 2 }
+    end
+
+    local updated = Item:where('id', 42):update({ weight = 5 })
+    local deleted = Item:where('id', 42):delete()
+
+    Database.executeQuery = original
+
+    eq(updated, 2)
+    eq(deleted, 2)
+    eq(#queries, 2)
+    eq(queries[1].query, 'UPDATE `items` SET `weight` = ? WHERE `id` = ?')
+    eqList(queries[1].params, {5, 42})
+    eq(queries[2].query, 'DELETE FROM `items` WHERE `id` = ?')
+    eqList(queries[2].params, {42})
+end)
+
+test('expectedAffectedRows cannot be silently ignored outside a transaction', function()
+    local original, calls = Database.executeQuery, 0
+    Database.executeQuery = function() calls = calls + 1 return { affectedRows = 1 } end
+
+    throws(function()
+        BaseModel:extend('items'):where('id', 42):update({ weight = 5 }, { expectedAffectedRows = 1 })
+    end)
+
+    Database.executeQuery = original
+    eq(calls, 0)
+end)
+
+test('transaction callback false aborts without committing queued writes', function()
+    local called = false
+    local original = Database.commitTransaction
+    Database.commitTransaction = function() called = true return true end
+
+    local ok, outcome = Database.transaction(function(tx)
+        tx:add('UPDATE items SET weight = ?', {5})
+        return false, 'plan failed'
+    end)
+
+    Database.commitTransaction = original
+    eq(ok, false)
+    eq(outcome, 'not_started')
+    eq(called, false)
+end)
+
+test('nested transaction aborts the outer transaction without running its callback', function()
+    local committed, nestedRan = false, false
+    local original = Database.commitTransaction
+    Database.commitTransaction = function() committed = true return true, 'committed' end
+
+    local ok, outcome = Database.transaction(function(tx)
+        tx:add('UPDATE items SET weight = ?', {5})
+        local nestedOk, nestedOutcome = Database.transaction(function()
+            nestedRan = true
+        end)
+        eq(nestedOk, false)
+        eq(nestedOutcome, 'not_started')
+    end)
+
+    Database.commitTransaction = original
+    eq(ok, false)
+    eq(outcome, 'not_started')
+    eq(committed, false)
+    eq(nestedRan, false)
+end)
+
+test('transaction context is coroutine-local across yields and errors', function()
+    local Item = BaseModel:extend('items')
+    local originalCommit, originalExecuteQuery = Database.commitTransaction, Database.executeQuery
+    local committed, immediateWrites = {}, 0
+    Database.commitTransaction = function(queries)
+        committed[#committed + 1] = queries
+        return true, 'committed'
+    end
+    Database.executeQuery = function() immediateWrites = immediateWrites + 1 return { affectedRows = 3 } end
+
+    local transactionThread = coroutine.create(function()
+        return Database.transaction(function()
+            truthy(Database.inTransaction())
+            Item:where('id', 1):update({ weight = 10 })
+            coroutine.yield('staged')
+            truthy(Database.inTransaction())
+            Item:where('id', 1):delete()
+        end)
+    end)
+    local resumed, yielded = coroutine.resume(transactionThread)
+    truthy(resumed)
+    eq(yielded, 'staged')
+    falsy(Database.inTransaction(), 'the main coroutine must not inherit a child transaction')
+
+    local otherThread = coroutine.create(function()
+        eq(Item:where('id', 2):update({ weight = 11 }), 3)
+        falsy(Database.inTransaction())
+    end)
+    local otherResumed, otherErr = coroutine.resume(otherThread)
+    truthy(otherResumed, tostring(otherErr))
+    eq(immediateWrites, 1, 'another coroutine writes immediately outside the transaction')
+    eq(#committed, 0)
+
+    local completed, txOk, txOutcome = coroutine.resume(transactionThread)
+    truthy(completed, tostring(txOk))
+    eq(txOk, true)
+    eq(txOutcome, 'committed')
+    eq(#committed, 1)
+    eq(#committed[1], 2)
+    falsy(Database.inTransaction())
+
+    local failedOk, failedOutcome = Database.transaction(function()
+        truthy(Database.inTransaction())
+        error('callback failed')
+    end)
+    eq(failedOk, false)
+    eq(failedOutcome, 'not_started')
+    falsy(Database.inTransaction(), 'errors must clear the transaction context')
+    eq(#committed, 1, 'callback errors must not add a commit')
+
+    Database.commitTransaction, Database.executeQuery = originalCommit, originalExecuteQuery
+end)
+
+test('immediate I/O and BaseModel lifecycle writes fail inside a transaction', function()
+    local Model = BaseModel:extend('items')
+    local existing = Model.new({ id = 42, weight = 5 })
+    existing.exists = true
+    existing.original = { id = 42, weight = 5 }
+    local originalConnector = Database.connector
+    local commits, directWrites, hooks = 0, 0, 0
+    Database.connector = 'project_mysql'
+    exports.project_mysql = {
+        executeSync = function() directWrites = directWrites + 1 return { affectedRows = 1, insertId = 1 } end,
+        transactionSync = function() commits = commits + 1 return true, 'committed' end,
+    }
+    Model.hooks:afterSave(function() hooks = hooks + 1 end)
+    Model.hooks:afterDelete(function() hooks = hooks + 1 end)
+
+    local ok, outcome = Database.transaction(function()
+        Database.executeQuery('SELECT * FROM items')
+    end)
+    eq(ok, false)
+    eq(outcome, 'not_started')
+
+    ok, outcome = Database.transaction(function()
+        Model:newQuery():insert({ weight = 6 })
+    end)
+    eq(ok, false)
+    eq(outcome, 'not_started')
+
+    ok, outcome = Database.transaction(function()
+        Database.runAsync(function() directWrites = directWrites + 1 end)
+    end)
+    eq(ok, false)
+    eq(outcome, 'not_started')
+
+    ok, outcome = Database.transaction(function()
+        Database.executeQuery('UPDATE items SET weight = ?', {6})
+    end)
+    eq(ok, false)
+    eq(outcome, 'not_started')
+
+    ok, outcome = Database.transaction(function()
+        existing:save()
+    end)
+    eq(ok, false)
+    eq(outcome, 'not_started')
+
+    ok, outcome = Database.transaction(function()
+        existing:delete()
+    end)
+    eq(ok, false)
+    eq(outcome, 'not_started')
+
+    ok, outcome = Database.transaction(function()
+        existing:update({ weight = 6 })
+    end)
+    eq(ok, false)
+    eq(outcome, 'not_started')
+
+    exports.project_mysql = nil
+    Database.connector = originalConnector
+    eq(commits, 0)
+    eq(directWrites, 0)
+    eq(hooks, 0)
+    eq(existing.exists, true)
+    eq(existing.weight, 5, 'BaseModel:update rejects before changing in-memory attributes')
+end)
+
+test('manual commit inside the callback cannot escape the outer transaction', function()
+    local originalConnector, commits = Database.connector, 0
+    Database.connector = 'oblsk_connector'
+    exports.oblsk_connector = {
+        transactionSync = function() commits = commits + 1 return true, 'committed' end,
+    }
+
+    local ok, outcome = Database.transaction(function(tx)
+        tx:add('UPDATE items SET weight = ?', {5})
+        local nestedOk, nestedOutcome = Database.commitTransaction({
+            { query = 'DELETE FROM items WHERE id = ?', params = {42} },
+        })
+        eq(nestedOk, false)
+        eq(nestedOutcome, 'not_started')
+    end)
+
+    exports.oblsk_connector = nil
+    Database.connector = originalConnector
+    eq(ok, false)
+    eq(outcome, 'not_started')
+    eq(commits, 0)
+end)
+
+test('unsupported adapter rejects guarded deferred writes before dispatch', function()
     local Item = BaseModel:extend('items')
     local originalConnector = Database.connector
     Database.connector = 'mysql-async'
 
-    local ok, outcome = Database.transaction(function(tx)
-        Item:where('id', 42):queueDelete(tx, { expectedAffectedRows = 1 })
+    local ok, outcome = Database.transaction(function()
+        Item:where('id', 42):delete({ expectedAffectedRows = 1 })
     end)
 
     Database.connector = originalConnector
-
     eq(ok, false)
     eq(outcome, 'unsupported')
 end)

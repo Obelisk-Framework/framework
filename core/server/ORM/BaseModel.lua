@@ -427,9 +427,17 @@ function BaseModel:updateOrCreateAsync(attributes, values, callback)
     Database.runAsync(function() return self:updateOrCreate(attributes, values) end, callback)
 end
 
+local function assertOutsideTransaction(operation)
+    if Database.inTransaction() then
+        error('[ORM] BaseModel:' .. operation .. ' is not supported inside Database.transaction; use a model query update/delete.', 3)
+    end
+end
+
 --- Save synchronously
 --- @return BaseModel
 function BaseModel:save()
+    assertOutsideTransaction('save')
+
     local wasExisting = self.exists
     local before = wasExisting and self:copyTable(self.original) or nil
 
@@ -472,6 +480,8 @@ end
 --- @param attributes table
 --- @return BaseModel self
 function BaseModel:update(attributes)
+    assertOutsideTransaction('update')
+
     for k, v in pairs(attributes) do
         self.attributes[k] = v
     end
@@ -484,6 +494,8 @@ function BaseModel:delete()
     if not self.exists then
         return false
     end
+
+    assertOutsideTransaction('delete')
 
     local pk = self.attributes[self.primaryKey]
     local before = self:copyTable(self.attributes)
