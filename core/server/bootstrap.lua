@@ -31,6 +31,56 @@ if not storageCallOk or not storageReady then
     print('[Obelisk] WARNING: storage service failed to initialize. See the [Storage] FATAL message above. Continuing without file storage.')
 end
 
+local function runMigrations(migrationPackages)
+    if not Schema.hasTable('migrations') then
+        Schema.create('migrations', function(table)
+            table:id()
+            table:string('migration', 255):unique()
+            table:integer('batch')
+            table:timestamp('created_at')
+        end)
+    end
+
+    local succeeded, migrationError = MigrationService.runPackages(migrationPackages)
+    if not succeeded then
+        print('[Obelisk] Startup aborted: migrations did not complete. The schema may be partially applied; assess it before retrying.')
+        print('[Obelisk] Migration error: ' .. tostring(migrationError))
+        return false, migrationError
+    end
+
+    print('[Obelisk] Migrations complete')
+    return true
+end
+
+local function runSeeders()
+    print('[Obelisk] Running seeders...')
+
+    local seeders = {
+        'DefaultActionsSeeder'
+    }
+
+    for _, seeder in ipairs(seeders) do
+        local seederModule = LoadResourceFile(GetCurrentResourceName(), 'core/server/database/seeders/' .. seeder .. '.lua')
+
+        if seederModule then
+            local seederFunc = load(seederModule)
+            if seederFunc then
+                local seederTable = seederFunc()
+                if seederTable and seederTable.run then
+                    local success, err = pcall(seederTable.run)
+                    if success then
+                        print('[Obelisk] ✓ Seeder completed: ' .. seeder)
+                    else
+                        print('[Obelisk] ✗ Seeder failed: ' .. seeder .. ' - ' .. tostring(err))
+                    end
+                end
+            end
+        end
+    end
+
+    print('[Obelisk] Seeders complete')
+end
+
 local function initializeServer()
     -- Initialize Database
     if not Database.init() then
@@ -131,23 +181,10 @@ local function initializeServer()
     local registered, registerError = LifecycleService.run('register', lifecycleOrder, lifecycleContext)
     if not registered then return false, registerError end
 
-    if not Schema.hasTable('migrations') then
-        Schema.create('migrations', function(table)
-            table:id()
-            table:string('migration', 255):unique()
-            table:integer('batch')
-            table:timestamp('created_at')
-        end)
-    end
-
-    local migrationsSucceeded, migrationError = MigrationService.runPackages(migrationPackages)
+    local migrationsSucceeded, migrationError = runMigrations(migrationPackages)
     if not migrationsSucceeded then
-        print('[Obelisk] Startup aborted: migrations did not complete. The schema may be partially applied; assess it before retrying.')
-        print('[Obelisk] Migration error: ' .. tostring(migrationError))
         return false, migrationError
     end
-
-    print('[Obelisk] Migrations complete')
 
     -- Flush any actions that were registered by modules/plugins during the
     -- synchronous script-load pass, before Database.init() had run. Must
@@ -155,33 +192,7 @@ local function initializeServer()
     -- string to its db id.
     ActionService.flushPendingRegistrations()
 
-    -- Run seeders
-    print('[Obelisk] Running seeders...')
-    
-    local seeders = {
-        'DefaultActionsSeeder'
-    }
-    
-    for _, seeder in ipairs(seeders) do
-        local seederModule = LoadResourceFile(GetCurrentResourceName(), 'core/server/database/seeders/' .. seeder .. '.lua')
-        
-        if seederModule then
-            local seederFunc = load(seederModule)
-            if seederFunc then
-                local seederTable = seederFunc()
-                if seederTable and seederTable.run then
-                    local success, err = pcall(seederTable.run)
-                    if success then
-                        print('[Obelisk] ✓ Seeder completed: ' .. seeder)
-                    else
-                        print('[Obelisk] ✗ Seeder failed: ' .. seeder .. ' - ' .. tostring(err))
-                    end
-                end
-            end
-        end
-    end
-    
-    print('[Obelisk] Seeders complete')
+    runSeeders()
     
     -- Register core actions
     print('[Obelisk] Registering core actions...')
