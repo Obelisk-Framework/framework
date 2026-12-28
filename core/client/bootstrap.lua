@@ -9,17 +9,25 @@ print([[
 
 -- Initialize NUI
 Citizen.CreateThread(function()
-    Wait(1000)
+    local ok, err = pcall(function()
+        Wait(1000)
 
-    -- Enable NUI focus for development
-    SetNuiFocus(false, false)
+        -- Enable NUI focus for development
+        SetNuiFocus(false, false)
 
-    print('[Obelisk Client] NUI initialized')
+        print('[Obelisk Client] NUI initialized')
 
-    -- Request initial data from server
-    Obelisk.emitServer('core:client:ready')
+        -- Request initial data from server
+        Obelisk.emitServer('core:client:ready')
 
-    print('[Obelisk Client] Ready')
+        print('[Obelisk Client] Ready')
+    end)
+    if ok then
+        Obelisk._markReady()
+    else
+        print('[Obelisk Client] Startup failed: ' .. tostring(err))
+        Obelisk._markFailed(err)
+    end
 end)
 
 print('[Obelisk Client] Bootstrap complete')

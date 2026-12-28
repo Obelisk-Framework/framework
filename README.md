@@ -119,6 +119,23 @@ Read the [quick-start guide](https://obelisk-framework.github.io/docs/guide/quic
 
 ## Core concepts
 
+### Framework readiness
+
+Use `Obelisk.ready(callback)` to run code after startup on the current side. Pending callbacks run when startup settles; callbacks registered later run immediately. The callback receives `(ready, failureReason)`, where `ready` is false and `failureReason` is set if startup failed. `Obelisk.isReady()` reports whether startup succeeded. Callback errors are logged without blocking other readiness callbacks.
+
+```lua
+Obelisk.ready(function(ready, failureReason)
+    if not ready then
+        print('Framework startup failed: ' .. tostring(failureReason))
+        return
+    end
+
+    -- Access framework services after startup has completed.
+end)
+```
+
+On the server, `playerConnecting` is deferred until required startup work finishes. Success accepts the connection without a rejection reason; failure rejects it with a general message while detailed errors stay in server logs. The client settles readiness after its bootstrap setup. Application code should use `ready()` and `isReady()`; the bootstrap-only `_markReady()` and `_markFailed(reason)` hooks settle the internal state.
+
 ### ORM
 
 Models, relationships, query building, schemas, migrations, and transactions share one Lua API. The configured `db_driver` selects the SQL dialect, while `oblsk_connector` performs the database I/O outside FXServer's Lua sandbox.
