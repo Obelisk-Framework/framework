@@ -84,11 +84,6 @@ function WebView.open(page)
     WebView.focus()
 end
 
--- Backward-compatible client alias. The server's openFor still takes a Player.
-function WebView.openFor(page)
-    WebView.open(page)
-end
-
 --- Bridges a NUI callback straight to an Obelisk server event.
 --- fieldNames are extracted positionally from the data table and forwarded
 --- as individual args. Pass no field names when the server handler takes none.
