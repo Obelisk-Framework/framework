@@ -15,7 +15,11 @@ dependencies {
 ui_page 'core/html/index.html'
 
 files {
-    'core/html/**/*'
+    'core/html/**/*',
+    -- Config examples are data files: clients may load them as a fallback,
+    -- but they must not be executed as shared scripts.
+    'modules/*?/shared/**/*.lua.example',
+    'plugins/*?/shared/**/*.lua.example'
 }
 
 -- Shared scripts (load order matters)

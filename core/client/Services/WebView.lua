@@ -13,6 +13,10 @@ function WebView.focus()
     setFocus(true, true)
 end
 
+function WebView.blur()
+    setFocus(false, false)
+end
+
 function WebView.toggleCursor()
     setFocus(WebView.state.focus, not WebView.state.cursor)
 end
@@ -31,7 +35,7 @@ end
 
 function WebView.hide()
     SendNUIMessage({ eventname = 'core:client:webview-hide', args = {} })
-    setFocus(false, false)
+    WebView.blur()
 end
 
 --- Full logical reset: tells the Vue app to hide every global element and
