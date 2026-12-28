@@ -46,30 +46,10 @@ subset of `fresh_and_repeat`, `missing_garage_retry`, `restock_backfill`,
 `dealer_owner_backfill`, `legacy_fk_drop_order`, and
 `medic_timestamp_contract`. With no selection, all cases run.
 
-The pre-fix source snapshot listed 9 modules and 40 plugins; 34 packages had
-migration registries with 188 registered migration names including core. The
-staged source tree currently used for integration checks still lists 9 modules
-and 40 plugins, with 34 registered packages and 190 migration names after the
-new core registry entries. The script derives package and migration counts at
-runtime, so outputs from other local source trees may differ. It fails when a
-listed migration file is missing.
-
-The integration matrix is a local composition, not a claim about one upstream
-revision. The framework package list comes from the provisioned
-`feat/weather-service` tree at `78592d2`. For each selected package, the test
-reads that package root's own `server/migrations.json` and its migration files.
-The validation overrides used for affected packages are organizations
-`origin/master` `53b2b23`, garage clean main snapshot `b25cc109`, and shop
-`origin/master` `54b74eb`; the garage snapshot's `server/migrations.json` and
-migration files match available `origin/main` `ce02430`. The cardealer
-override applies the FK-order fix on current `feat/state-bags` `f75a86d`;
-default `master` `f2a3ba7` does not schedule that migration. Safe and billard
-overrides apply the fix on their current `feat/state-bags` heads (`d2211ec`
-and `012a269`). The globalmarket override applies it on current
-`feat/state-bags` `72e99b3`. The corresponding default `master` registries do
-not contain those migrations, so the validation deliberately targets the
-provisioned feature composition. The cardealer, safe, billard, and
-globalmarket companion PRs are linked from framework PR #39.
+The script derives package and migration counts from the selected source tree
+at runtime and fails if any registered migration file is missing. MariaDB DDL
+can partially apply before a migration fails, so inspect the actual schema
+before retrying a failed migration.
 
 The separate medic WeatherBridge unit test validates SQL local timestamps and
 mysql2 ISO UTC timestamps under both UTC and a non-UTC timezone.
