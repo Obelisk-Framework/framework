@@ -16,6 +16,10 @@ local required = {
     'modules/*?/client/**/*.lua',
     'plugins/*?/client/**/*.lua',
 }
+local sharedExamples = {
+    'modules/*?/shared/**/*.lua.example',
+    'plugins/*?/shared/**/*.lua.example',
+}
 
 -- Cfx MatchFiles enters recursive wildcard traversal when a path component
 -- has a slash after it, but builds that traversal base with substr(0,
@@ -36,6 +40,20 @@ for _, pattern in ipairs(required) do
     assert(manifest:find("'" .. pattern .. "'", 1, true),
         'fxmanifest.lua is missing the Cfx-safe script pattern ' .. pattern)
 end
+
+local filesBlock = assert(manifest:match('files%s*{(.-)}'), 'fxmanifest.lua must declare a files block')
+local sharedScriptsBlock = assert(manifest:match('shared_scripts%s*{(.-)}'), 'fxmanifest.lua must declare shared_scripts')
+for _, pattern in ipairs(sharedExamples) do
+    assert(filesBlock:find("'" .. pattern .. "'", 1, true),
+        'fxmanifest.lua must package shared config examples: ' .. pattern)
+    assert(cfxRecursiveBase(pattern) == pattern:sub(1, 7) .. '/*',
+        'shared example file pattern must preserve the module/plugin wildcard: ' .. pattern)
+    assert(not sharedScriptsBlock:find("'" .. pattern .. "'", 1, true),
+        'shared config examples must be packaged as files, not executed as scripts: ' .. pattern)
+end
+assert(not filesBlock:find('/server/**/*.lua.example', 1, true)
+    and not filesBlock:find('/client/**/*.lua.example', 1, true),
+    'only shared config examples must be distributed to clients')
 
 for _, pattern in ipairs({
     'modules/*/shared/**/*.lua',
