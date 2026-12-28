@@ -14,7 +14,19 @@ _G.Obelisk = _G.Obelisk or {
 }
 
 local tests, failures, passed = {}, {}, 0
-local function test(name, fn) tests[#tests + 1] = {name = name, fn = fn} end
+local skipped = 0
+local preferenceServicePath = ROOT .. '/modules/oblsk_preferences/server/services/PreferenceService.lua'
+local preferenceServiceFile = io.open(preferenceServicePath, 'r')
+local hasPreferenceService = preferenceServiceFile ~= nil
+if preferenceServiceFile then preferenceServiceFile:close() end
+
+local function test(name, fn, requiresPreferenceService)
+    tests[#tests + 1] = {
+        name = name,
+        fn = fn,
+        requiresPreferenceService = requiresPreferenceService,
+    }
+end
 local function eq(actual, expected, msg)
     if actual ~= expected then
         error(string.format('%s\n     expected: %s\n     actual:   %s',
@@ -27,8 +39,10 @@ end
 local function freshServices(tables)
     _G.QueryBuilder = makeFakeQueryBuilderModule(tables or {})
     _G.Database = { isReady = function() return true end, now = function() return 0 end }
+    dofile(ROOT .. '/core/server/ORM/BaseModel.lua')
+    dofile(ROOT .. '/core/server/Models/Action.lua')
     dofile(ROOT .. '/core/server/Services/ActionService.lua')
-    dofile(ROOT .. '/modules/oblsk_preferences/server/services/PreferenceService.lua')
+    if hasPreferenceService then dofile(preferenceServicePath) end
     local KeybindService = dofile(ROOT .. '/core/server/Services/KeybindService.lua')
 
     ActionService.register('vehicle:seatbelt', function() end, {label = 'Seatbelt', default_key = 'B'})
@@ -55,7 +69,7 @@ test('resolve: account override beats the default', function()
     local KeybindService = freshServices(tables)
     KeybindService.setOverride('account', 1, 'vehicle:seatbelt', 'J')
     eq(KeybindService.resolve('vehicle:seatbelt', 1, nil), 'J')
-end)
+end, true)
 
 test('resolve: character override beats account override', function()
     local tables = {}
@@ -63,7 +77,7 @@ test('resolve: character override beats account override', function()
     KeybindService.setOverride('account', 1, 'vehicle:seatbelt', 'J')
     KeybindService.setOverride('character', 5, 'vehicle:seatbelt', 'K')
     eq(KeybindService.resolve('vehicle:seatbelt', 1, 5), 'K')
-end)
+end, true)
 
 test('resolve: nil accountId/characterId still resolves the default (no optional modules installed)', function()
     local tables = {}
@@ -82,7 +96,7 @@ test('clearOverride: falls resolution back to the tier below', function()
 
     KeybindService.clearOverride('account', 1, 'vehicle:seatbelt')
     eq(KeybindService.resolve('vehicle:seatbelt', 1, 5), 'B')
-end)
+end, true)
 
 test('resolveAll: returns every registered action, sharing a key across two actions is not an error', function()
     local tables = {}
@@ -102,15 +116,20 @@ end)
 
 print('Running KeybindService unit tests\n')
 for _, t in ipairs(tests) do
-    local ok, err = pcall(t.fn)
-    if ok then
-        passed = passed + 1
-        print('  ok   - ' .. t.name)
+    if t.requiresPreferenceService and not hasPreferenceService then
+        skipped = skipped + 1
+        print('  SKIP - ' .. t.name .. ' (oblsk_preferences is not checked out)')
     else
-        failures[#failures + 1] = t.name
-        print('  FAIL - ' .. t.name)
-        print('         ' .. tostring(err):gsub('\n', '\n         '))
+        local ok, err = pcall(t.fn)
+        if ok then
+            passed = passed + 1
+            print('  ok   - ' .. t.name)
+        else
+            failures[#failures + 1] = t.name
+            print('  FAIL - ' .. t.name)
+            print('         ' .. tostring(err):gsub('\n', '\n         '))
+        end
     end
 end
-print(string.format('\n%d passed, %d failed', passed, #failures))
+print(string.format('\n%d passed, %d skipped, %d failed', passed, skipped, #failures))
 os.exit(#failures == 0 and 0 or 1)
