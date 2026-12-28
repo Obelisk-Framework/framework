@@ -128,21 +128,12 @@ local function withUseEnvironment(fn)
     local saved = {}
     for _, name in ipairs(names) do saved[name] = _G[name] end
 
-    local function vector(x, y, z)
-        return setmetatable({x = x, y = y, z = z}, {
-            __sub = function(left, right)
-                local dx, dy, dz = left.x - right.x, left.y - right.y, left.z - right.z
-                local distance = math.sqrt(dx * dx + dy * dy + dz * dz)
-                return setmetatable({distance = distance}, {
-                    __len = function(value) return value.distance end
-                })
-            end
-        })
-    end
+    local zeroDistance = setmetatable({}, {__len = function() return 0 end})
+    local position = setmetatable({}, {__sub = function() return zeroDistance end})
 
     _G.GetPlayerPed = function(source) eq(source, 12); return 101 end
     _G.GetEntityCoords = function(ped) eq(ped, 101); return {x = 0, y = 0, z = 0} end
-    _G.vector3 = vector
+    _G.vector3 = function() return position end
     _G.PolicyService = {check = function(_player, _type, _id, callback) callback(true) end}
     _G.ActionService = {execute = function() return false, 'error' end}
 

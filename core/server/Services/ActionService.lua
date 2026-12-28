@@ -80,26 +80,23 @@ end
 
 --- Execute an action and report its final outcome through a callback.
 --- The callback may run asynchronously when policies or hooks do.
---- @param player Player
+--- @param player Player|nil
 --- @param actionId string
 --- @param data table|nil
---- @param callback function|nil function(ok, reason), reason is ok|denied|veto|error
-function ActionService.executeWithOutcome(player, actionId, data, callback)
-    callback = callback or function() end
+--- @param callback function function(ok, reason), reason is ok|denied|veto|error
+local function executeWithOutcome(player, actionId, data, callback)
     local action = ActionService.registry[actionId]
 
     if not action then
         print('[ActionService] Error: Action not found: ' .. actionId)
         callback(false, 'error')
-        return false
+        return
     end
 
     local completed = false
-    local outcomeOk
     local function finish(ok, reason)
         if completed then return end
         completed = true
-        outcomeOk = ok
         callback(ok, reason)
     end
 
@@ -139,7 +136,7 @@ function ActionService.executeWithOutcome(player, actionId, data, callback)
     if PolicyService then
         local checkOk, checkError = pcall(PolicyService.check, player, 'action', actionId, function(allowed, reason)
             if not allowed then
-                local source = player and player.getSource and player:getSource() or 'system'
+                local source = player and player:getSource() or 'system'
                 print('[ActionService] Action denied by policy: ' .. actionId .. ' for player ' .. tostring(source))
                 if NotificationService and player then
                     NotificationService.notify(player, {
@@ -160,18 +157,19 @@ function ActionService.executeWithOutcome(player, actionId, data, callback)
     else
         runAction()
     end
-
-    return not completed or outcomeOk
 end
 
 --- Execute an action and return its final outcome, awaiting asynchronous work.
+--- @param player Player|nil
+--- @param actionId string
+--- @param data table|nil
 --- @return boolean ok
 --- @return string reason
 function ActionService.execute(player, actionId, data)
     local result
     local pending = promise.new()
 
-    ActionService.executeWithOutcome(player, actionId, data, function(ok, reason)
+    executeWithOutcome(player, actionId, data, function(ok, reason)
         result = {ok = ok, reason = reason}
         pending:resolve(result)
     end)

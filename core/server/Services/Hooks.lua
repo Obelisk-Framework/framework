@@ -14,6 +14,7 @@ function Hooks.registerHook(hookName, callback)
 end
 
 --- Run registered hooks sequentially; async hooks return a function(done).
+-- The timeout applies only to returned starter functions; synchronous hooks run inline.
 -- Errors and timeouts settle as false; each hook and the chain complete once.
 -- @param hookName string Event name.
 -- @param finalCallback function Called after every hook settles.
@@ -68,6 +69,8 @@ function Hooks.runHook(hookName, finalCallback, ...)
         -- Run the async starter separately so a yielding hook cannot block the
         -- timeout or keep an ActionService.execute waiter from being released.
         Citizen.CreateThread(function()
+            if settled then return end
+
             local started, startError = pcall(result, settle)
             if not started then
                 print(("Hook '%s' async handler error: %s"):format(hookName, startError))
