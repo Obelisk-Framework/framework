@@ -131,7 +131,7 @@ if isServer then
             local player = PlayerService.get(source)
             if not player then return end
             handler(player, args, rawCommand)
-        end, restricted)
+        end, restricted == true)
     end
 
     function Obelisk.emitServer()

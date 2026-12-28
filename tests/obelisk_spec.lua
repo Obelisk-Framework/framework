@@ -184,6 +184,10 @@ test('server: registerCommand passes Player, args, raw command, and restricted f
     eq(received[1]:getSource(), 42)
     eq(received[2], args)
     eq(received[3], 'inspect item 42')
+
+    Obelisk.registerCommand('public', function() end)
+    eq(registeredName, 'public')
+    eq(registeredRestricted, false, 'restricted defaults to false')
 end)
 
 test('server: emitServer throws', function()
