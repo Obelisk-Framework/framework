@@ -97,6 +97,11 @@ local function initializeServer()
     local prepared, moduleNames, pluginNames, migrationPackages = pcall(function()
         local modules = loadRegistry('modules/registry.json', 'modules', true)
         local plugins = loadRegistry('plugins/registry.json', 'plugins', true)
+        local orderedPlugins, _, pluginError = PluginService.validate(modules, plugins, function(path)
+            return LoadResourceFile(GetCurrentResourceName(), path)
+        end)
+        if not orderedPlugins then error(pluginError) end
+        plugins = orderedPlugins
         local packages = {
             {
                 label = 'core',

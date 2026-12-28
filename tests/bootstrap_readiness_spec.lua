@@ -9,7 +9,7 @@ local globals = {
     'Obelisk', 'IsDuplicityVersion', 'AddEventHandler', 'Wait', 'Citizen',
     'Storage', 'ItemService', 'Database', 'LoadResourceFile', 'Schema',
     'MigrationService', 'ActionService', 'EntityStreamerService',
-    'SchedulerService', 'WeatherService', 'SetNuiFocus', 'print',
+    'SchedulerService', 'WeatherService', 'SetNuiFocus', 'PluginService', 'print',
 }
 local saved = {}
 for _, name in ipairs(globals) do saved[name] = _G[name] end
@@ -25,6 +25,7 @@ local function boot(databaseAvailable)
     IsDuplicityVersion = function() return true end
     Obelisk = nil
     dofile(ROOT .. '/core/shared/Obelisk.lua')
+    dofile(ROOT .. '/core/server/Services/PluginService.lua')
     AddEventHandler = function(name, callback) handlers[name] = callback end
     Wait = function() end
     Citizen = {CreateThread = function(callback) threads[#threads + 1] = callback end}
