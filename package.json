@@ -8,6 +8,7 @@
   },
   "scripts": {
     "test": "bash scripts/test-lua-specs.sh && bash scripts/test-plugins.sh && cd web && npm test && cd ..",
+    "test:lua": "bash scripts/test-lua-specs.sh",
     "cli": "node cli/index.js",
     "make:module": "node cli/index.js make:module",
     "make:plugin": "node cli/index.js make:plugin",
