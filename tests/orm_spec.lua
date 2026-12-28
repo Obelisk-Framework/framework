@@ -1031,6 +1031,36 @@ test('BaseModel find: save() after find() emits UPDATE with real column names, n
     eq(#updateParams, 3, 'SET id, SET name, WHERE id -- only real columns, none of the ~9 instance internals')
 end)
 
+test('BaseModel:update: preserves Database.NULL through writes and JSON casts', function()
+    local original = Database.executeQuery
+    local updateQuery, updateParams
+    Database.executeQuery = function(query, params)
+        if query:find('^SELECT') then
+            return {{ id = 1, rank_id = 7, meta = '{"a":1}' }}
+        end
+        updateQuery, updateParams = query, params
+        return {affectedRows = 1}
+    end
+
+    local Widget = setmetatable({}, {__index = BaseModel})
+    Widget.table = 'widgets'
+    Widget.primaryKey = 'id'
+    Widget.timestamps = false
+    Widget.casts = { meta = 'json' }
+
+    local widget = Widget:find(1)
+    widget:update({ rank_id = Database.NULL, meta = Database.NULL })
+    Database.executeQuery = original
+
+    truthy(updateQuery:find('`rank_id` = NULL', 1, true), 'scalar Database.NULL emits SQL NULL')
+    truthy(updateQuery:find('`meta` = NULL', 1, true), 'JSON-cast Database.NULL emits SQL NULL, not JSON')
+    falsy(updateQuery:find('`rank_id` = ?', 1, true), 'scalar Database.NULL has no value placeholder')
+    falsy(updateQuery:find('`meta` = ?', 1, true), 'JSON-cast Database.NULL has no value placeholder')
+    eqList(updateParams, {1, 1}, 'only the SET and WHERE primary keys are bound')
+    eq(widget.original.rank_id, Database.NULL, 'saved original retains the sentinel identity')
+    eq(widget.original.meta, Database.NULL, 'saved JSON original retains the sentinel identity')
+end)
+
 test('BaseModel load: hasMany does not double-wrap related model instances', function()
     -- extend() (not the raw setmetatable({}, {__index = BaseModel}) pattern
     -- used elsewhere in this file) is required here because it makes
