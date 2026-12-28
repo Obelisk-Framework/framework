@@ -1959,6 +1959,47 @@ test('model where queries defer updates and deletes with ordered bindings', func
     eq(committed[3].expectedAffectedRows, 1)
 end)
 
+test('transaction callbacks allow synchronous model reads while staging writes', function()
+    local Item = BaseModel:extend('items')
+    local originalQuery, originalCommit = Database.query, Database.commitTransaction
+    local reads, committed = {}, nil
+    Database.query = function(query, params)
+        reads[#reads + 1] = { query = query, params = params, inTransaction = Database.inTransaction() }
+        return {
+            { id = 42, owner_id = 7, weight = 5 },
+            { id = 43, owner_id = 7, weight = 8 },
+        }
+    end
+    Database.commitTransaction = function(queries)
+        committed = queries
+        return true, 'committed'
+    end
+
+    local first, rows
+    local ok, outcome = Database.transaction(function()
+        first = Item:where('owner_id', 7):first()
+        rows = Item:where('owner_id', 7):get()
+        local affected, status = Item:where('id', first.id):update({ weight = 6 })
+        eq(affected, nil)
+        eq(status, 'deferred')
+    end)
+
+    Database.query, Database.commitTransaction = originalQuery, originalCommit
+
+    eq(ok, true)
+    eq(outcome, 'committed')
+    eq(first.id, 42)
+    eq(#rows, 2)
+    eq(#reads, 2)
+    truthy(reads[1].inTransaction, 'first() should query synchronously inside the callback')
+    truthy(reads[2].inTransaction, 'get() should query synchronously inside the callback')
+    truthy(reads[1].query:find('LIMIT 1', 1, true), 'first() should retain its limit')
+    truthy(reads[2].query:find('WHERE `owner_id` = ?', 1, true), 'get() should build its WHERE query')
+    eq(#committed, 1)
+    eq(committed[1].query, 'UPDATE `items` SET `weight` = ? WHERE `id` = ?')
+    eqList(committed[1].params, {6, 42})
+end)
+
 test('builder writes keep immediate results outside a transaction', function()
     local Item = BaseModel:extend('items')
     local original, queries = Database.executeQuery, {}
@@ -2083,7 +2124,7 @@ test('transaction context is coroutine-local across yields and errors', function
     Database.commitTransaction, Database.executeQuery = originalCommit, originalExecuteQuery
 end)
 
-test('immediate I/O and BaseModel lifecycle writes fail inside a transaction', function()
+test('synchronous reads work while inserts, async work, and BaseModel lifecycle writes fail inside a transaction', function()
     local Model = BaseModel:extend('items')
     local existing = Model.new({ id = 42, weight = 5 })
     existing.exists = true
@@ -2092,17 +2133,19 @@ test('immediate I/O and BaseModel lifecycle writes fail inside a transaction', f
     local commits, directWrites, hooks = 0, 0, 0
     Database.connector = 'project_mysql'
     exports.project_mysql = {
-        executeSync = function() directWrites = directWrites + 1 return { affectedRows = 1, insertId = 1 } end,
+        executeSync = function() directWrites = directWrites + 1 return { { id = 42 }, affectedRows = 1, insertId = 1 } end,
         transactionSync = function() commits = commits + 1 return true, 'committed' end,
     }
     Model.hooks:afterSave(function() hooks = hooks + 1 end)
     Model.hooks:afterDelete(function() hooks = hooks + 1 end)
 
     local ok, outcome = Database.transaction(function()
-        Database.executeQuery('SELECT * FROM items')
+        local rows = Database.executeQuery('SELECT * FROM items')
+        eq(rows[1].id, 42)
     end)
-    eq(ok, false)
-    eq(outcome, 'not_started')
+    eq(ok, true)
+    eq(outcome, 'committed')
+    eq(directWrites, 1, 'the synchronous SELECT should run while the batch is being assembled')
 
     ok, outcome = Database.transaction(function()
         Model:newQuery():insert({ weight = 6 })
@@ -2112,12 +2155,6 @@ test('immediate I/O and BaseModel lifecycle writes fail inside a transaction', f
 
     ok, outcome = Database.transaction(function()
         Database.runAsync(function() directWrites = directWrites + 1 end)
-    end)
-    eq(ok, false)
-    eq(outcome, 'not_started')
-
-    ok, outcome = Database.transaction(function()
-        Database.executeQuery('UPDATE items SET weight = ?', {6})
     end)
     eq(ok, false)
     eq(outcome, 'not_started')
@@ -2143,7 +2180,7 @@ test('immediate I/O and BaseModel lifecycle writes fail inside a transaction', f
     exports.project_mysql = nil
     Database.connector = originalConnector
     eq(commits, 0)
-    eq(directWrites, 0)
+    eq(directWrites, 1, 'only the synchronous SELECT should reach the immediate connector path')
     eq(hooks, 0)
     eq(existing.exists, true)
     eq(existing.weight, 5, 'BaseModel:update rejects before changing in-memory attributes')

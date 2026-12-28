@@ -28,12 +28,8 @@ Database.debug = false
 -- global `currentTransaction` would let one transaction capture another's SQL.
 local activeTransactions = setmetatable({}, { __mode = 'k' })
 
-local function coroutineKey()
-    return coroutine.running()
-end
-
 local function currentTransaction()
-    return activeTransactions[coroutineKey()]
+    return activeTransactions[coroutine.running()]
 end
 
 --- Whether this coroutine is currently building a Database.transaction batch.
@@ -359,9 +355,6 @@ end
 --- @param params table Parameters
 --- @return table result
 function Database.executeQuery(query, params)
-    if currentTransaction() then
-        error('[Database] Immediate database I/O is not supported inside Database.transaction.', 2)
-    end
     params = params or {}
 
     if Database.debug then
@@ -432,7 +425,7 @@ function Database.transaction(callback)
         return false, 'not_started'
     end
 
-    local key = coroutineKey()
+    local key = coroutine.running()
     local parent = activeTransactions[key]
     if parent then
         parent.abortReason = parent.abortReason or 'nested Database.transaction is not supported'
