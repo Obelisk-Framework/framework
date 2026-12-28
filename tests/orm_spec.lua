@@ -1675,6 +1675,36 @@ test('detectConnector: returns the started connector', function()
     eq(connector, 'oxmysql')
 end)
 
+test('detectConnector: explicit db_connector selects a custom started resource', function()
+    local originalGRS, originalGetConvar = GetResourceState, GetConvar
+    _G.GetConvar = function(name, default)
+        if name == 'db_connector' then return 'project_mysql' end
+        return default
+    end
+    _G.GetResourceState = function(name)
+        return (name == 'project_mysql' or name == 'oxmysql') and 'started' or 'stopped'
+    end
+
+    local connector = Database.detectConnector()
+
+    _G.GetResourceState, _G.GetConvar = originalGRS, originalGetConvar
+    eq(connector, 'project_mysql')
+end)
+
+test('detectConnector: configured connector down does not fall back', function()
+    local originalGRS, originalGetConvar = GetResourceState, GetConvar
+    _G.GetConvar = function(name, default)
+        if name == 'db_connector' then return 'project_mysql' end
+        return default
+    end
+    _G.GetResourceState = function(name) return name == 'oxmysql' and 'started' or 'stopped' end
+
+    local connector = Database.detectConnector()
+
+    _G.GetResourceState, _G.GetConvar = originalGRS, originalGetConvar
+    eq(connector, nil)
+end)
+
 test('init: fails and stays not-ready when no connector is present', function()
     local originalGRS, savedConnector = GetResourceState, Database.connector
     _G.GetResourceState = function() return 'stopped' end
@@ -1693,6 +1723,24 @@ test('init: succeeds and records the connector when one is present', function()
     eq(ok, true)
     eq(detected, 'ghmattimysql')
     eq(Database.isReady(), false, 'connector initialization must not release application work before migrations')
+end)
+
+test('init: configured connector down is fatal without auto-detection fallback', function()
+    local originalGRS, originalGetConvar = GetResourceState, GetConvar
+    local savedConnector, savedReady = Database.connector, Database.ready
+    _G.GetConvar = function(name, default)
+        if name == 'db_connector' then return 'project_mysql' end
+        return default
+    end
+    _G.GetResourceState = function(name) return name == 'oxmysql' and 'started' or 'stopped' end
+
+    local ok = Database.init()
+    local detected = Database.connector
+
+    _G.GetResourceState, _G.GetConvar = originalGRS, originalGetConvar
+    Database.connector, Database.ready = savedConnector, savedReady
+    eq(ok, false)
+    eq(detected, nil)
 end)
 
 test('executeQuery: errors instead of silently falling back when no connector', function()
@@ -1716,6 +1764,24 @@ test('executeQuery: forwards raw query + params to oblsk_connector', function()
 
     -- The connector escapes params itself, so core must pass the placeholder
     -- query and the params array through untouched (not a pre-interpolated string).
+    eq(captured.query, 'SELECT * FROM users WHERE id = ?')
+    eqList(captured.params, {5})
+end)
+
+test('executeQuery: forwards raw query + params to a configured custom connector', function()
+    local savedConnector, captured = Database.connector, nil
+    exports.project_mysql = {
+        executeSync = function(_, query, params)
+            captured = { query = query, params = params }
+            return {}
+        end,
+    }
+    Database.connector = 'project_mysql'
+
+    Database.executeQuery('SELECT * FROM users WHERE id = ?', {5})
+
+    exports.project_mysql = nil
+    Database.connector = savedConnector
     eq(captured.query, 'SELECT * FROM users WHERE id = ?')
     eqList(captured.params, {5})
 end)
@@ -1891,22 +1957,36 @@ test('commitTransaction: preserves committed native outcome', function()
     eq(outcome, 'committed')
 end)
 
+test('commitTransaction: forwards guarded rows and accepts legacy true,nil', function()
+    local savedConnector, captured = Database.connector, nil
+    Database.connector = 'oblsk_connector'
+    exports.oblsk_connector = { transactionSync = function(_, batch) captured = batch return true end }
+
+    local ok, outcome = Database.commitTransaction({
+        { query = 'UPDATE balances SET amount = 0 WHERE id = ?', params = {1}, expectedAffectedRows = 1 },
+    })
+
+    exports.oblsk_connector = nil
+    Database.connector = savedConnector
+    eq(ok, true)
+    eq(outcome, 'committed')
+    eq(captured[1].expectedAffectedRows, 1)
+    eqList(captured[1].values, {1})
+end)
+
 test('commitTransaction: preserves confirmed rollback without replay', function()
     local savedConnector = Database.connector
-    local originalFallback = Database.commitTransactionFallback
-    local replayed = false
+    local calls = 0
     Database.connector = 'oblsk_connector'
-    exports.oblsk_connector = { transactionSync = function() return false, 'rolled_back' end }
-    Database.commitTransactionFallback = function() replayed = true return true end
+    exports.oblsk_connector = { transactionSync = function() calls = calls + 1 return false, 'rolled_back' end }
 
     local ok, outcome = Database.commitTransaction({ { query = 'UPDATE balances SET amount = 0', params = {} } })
 
-    Database.commitTransactionFallback = originalFallback
     exports.oblsk_connector = nil
     Database.connector = savedConnector
     eq(ok, false)
     eq(outcome, 'rolled_back')
-    eq(replayed, false)
+    eq(calls, 1)
 end)
 
 test('commitTransaction: preserves a confirmed not-started outcome', function()
@@ -1922,54 +2002,133 @@ test('commitTransaction: preserves a confirmed not-started outcome', function()
     eq(outcome, 'not_started')
 end)
 
-test('commitTransaction: rejects unsupported connector without fallback', function()
+test('commitTransaction: rejects mysql-async without native transaction support', function()
     local savedConnector = Database.connector
-    local originalFallback = Database.commitTransactionFallback
-    local replayed = false
     Database.connector = 'mysql-async'
-    Database.commitTransactionFallback = function() replayed = true return true end
 
     local ok, outcome = Database.commitTransaction({ { query = 'UPDATE balances SET amount = 0', params = {} } })
 
-    Database.commitTransactionFallback = originalFallback
     Database.connector = savedConnector
     eq(ok, false)
     eq(outcome, 'unsupported')
-    eq(replayed, false)
+end)
+
+test('commitTransaction: oxmysql uses values and commits a native batch', function()
+    local savedConnector, captured = Database.connector, nil
+    Database.connector = 'oxmysql'
+    exports.oxmysql = {
+        transactionSync = function(_, batch) captured = batch return true end,
+    }
+
+    local ok, outcome = Database.commitTransaction({
+        { query = 'UPDATE balances SET amount = amount - ? WHERE id = ?', params = {10, 1} },
+    })
+
+    exports.oxmysql = nil
+    Database.connector = savedConnector
+    eq(ok, true)
+    eq(outcome, 'committed')
+    eq(captured[1].query, 'UPDATE balances SET amount = amount - ? WHERE id = ?')
+    eqList(captured[1].values, {10, 1})
+    eq(captured[1].parameters, nil)
+end)
+
+test('commitTransaction: ghmattimysql uses parameters and commits a native batch', function()
+    local savedConnector, captured = Database.connector, nil
+    Database.connector = 'ghmattimysql'
+    exports.ghmattimysql = {
+        transactionSync = function(_, batch) captured = batch return true end,
+    }
+
+    local ok, outcome = Database.commitTransaction({
+        { query = 'UPDATE balances SET amount = amount - ? WHERE id = ?', params = {10, 1} },
+    })
+
+    exports.ghmattimysql = nil
+    Database.connector = savedConnector
+    eq(ok, true)
+    eq(outcome, 'committed')
+    eq(captured[1].query, 'UPDATE balances SET amount = amount - ? WHERE id = ?')
+    eqList(captured[1].parameters, {10, 1})
+    eq(captured[1].values, nil)
+end)
+
+test('commitTransaction: rejects affected-row guards before unguarded-only adapter dispatch', function()
+    for _, name in ipairs({'oxmysql', 'ghmattimysql', 'project_mysql'}) do
+        local savedConnector, called = Database.connector, false
+        exports[name] = {
+            transactionSync = function() called = true return true end,
+        }
+        Database.connector = name
+
+        local ok, outcome = Database.transaction(function(tx)
+            tx:add('UPDATE balances SET amount = amount - ? WHERE id = ?', {10, 1}, { expectedAffectedRows = false })
+        end)
+
+        exports[name] = nil
+        Database.connector = savedConnector
+        eq(ok, false)
+        eq(outcome, 'unsupported')
+        eq(called, false)
+    end
+end)
+
+test('commitTransaction: custom connector uses the documented values batch', function()
+    local savedConnector, captured = Database.connector, nil
+    Database.connector = 'project_mysql'
+    exports.project_mysql = {
+        transactionSync = function(_, batch) captured = batch return true, 'committed' end,
+    }
+
+    local ok, outcome = Database.commitTransaction({
+        { query = 'UPDATE balances SET amount = amount - ? WHERE id = ?', params = {10, 1} },
+    })
+
+    exports.project_mysql = nil
+    Database.connector = savedConnector
+    eq(ok, true)
+    eq(outcome, 'committed')
+    eqList(captured[1].values, {10, 1})
+    eq(captured[1].expectedAffectedRows, nil)
+end)
+
+test('commitTransaction: boolean-only adapter failure is unknown and never replayed', function()
+    for _, name in ipairs({'oxmysql', 'ghmattimysql'}) do
+        local savedConnector, calls = Database.connector, 0
+        Database.connector = name
+        exports[name] = {
+            transactionSync = function() calls = calls + 1 return false end,
+        }
+
+        local callOk, transactionError = pcall(Database.commitTransaction,
+            { { query = 'UPDATE balances SET amount = 0', params = {} } })
+
+        exports[name] = nil
+        Database.connector = savedConnector
+        eq(callOk, false)
+        truthy(tostring(transactionError):find('outcome unknown', 1, true))
+        eq(calls, 1)
+    end
 end)
 
 test('commitTransaction: unknown native outcome throws and is never replayed', function()
     local savedConnector = Database.connector
-    local originalFallback = Database.commitTransactionFallback
-    local replayed = false
+    local calls, queryCalls = 0, 0
+    local originalExecuteQuery = Database.executeQuery
     Database.connector = 'oblsk_connector'
-    exports.oblsk_connector = { transactionSync = function() error('transport failed after dispatch') end }
-    Database.commitTransactionFallback = function() replayed = true return true end
+    exports.oblsk_connector = { transactionSync = function() calls = calls + 1 error('transport failed after dispatch') end }
+    Database.executeQuery = function() queryCalls = queryCalls + 1 return {} end
 
     local callOk, transactionError = pcall(Database.commitTransaction,
         { { query = 'UPDATE balances SET amount = 0', params = {} } })
 
-    Database.commitTransactionFallback = originalFallback
+    Database.executeQuery = originalExecuteQuery
     exports.oblsk_connector = nil
     Database.connector = savedConnector
     eq(callOk, false)
     truthy(tostring(transactionError):find('outcome unknown', 1, true))
-    eq(replayed, false)
-end)
-
-test('commitTransactionFallback: is disabled', function()
-    local called = false
-    local original = Database.executeQuery
-    Database.executeQuery = function() called = true return {} end
-
-    local ok, outcome = Database.commitTransactionFallback({
-        {query = 'INSERT INTO t (a) VALUES (?)', params = {1}},
-    })
-
-    Database.executeQuery = original
-    eq(ok, false)
-    eq(outcome, 'unsupported')
-    eq(called, false)
+    eq(calls, 1)
+    eq(queryCalls, 0)
 end)
 
 test('MySQLDialect.introspectColumn: queries information_schema and parses the row', function()

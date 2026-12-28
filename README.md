@@ -168,7 +168,33 @@ Each hook receives a shared context with the ordered `modules` and `plugins` reg
 
 ### ORM
 
-Models, relationships, query building, schemas, migrations, and transactions share one Lua API. The configured `db_driver` selects the SQL dialect, while `oblsk_connector` performs the database I/O outside FXServer's Lua sandbox.
+Models, relationships, query building, schemas, migrations, and transactions share one Lua API. `db_driver` selects the SQL dialect. Connector detection keeps the existing order unless `db_connector` explicitly names a started resource; an explicit choice does not fall back to another connector.
+
+`Database.transaction` batches writes through the connector's native transaction API:
+
+The guarded transfer example requires `oblsk_connector`. Select it explicitly with `set db_connector "oblsk_connector"` when another connector is also installed.
+
+```lua
+local function transfer(amount, fromId, toId)
+    local ok, outcome = Database.transaction(function(tx)
+        tx:add(
+            'UPDATE accounts SET balance = balance - ? WHERE id = ? AND balance >= ?',
+            {amount, fromId, amount},
+            { expectedAffectedRows = 1 }
+        )
+        tx:add(
+            'UPDATE accounts SET balance = balance + ? WHERE id = ?',
+            {amount, toId},
+            { expectedAffectedRows = 1 }
+        )
+    end)
+    return ok, outcome
+end
+```
+
+The framework adapts native batch keys: `oxmysql` receives `{ query, values }`, `ghmattimysql` receives `{ query, parameters }`, and `oblsk_connector` receives `{ query, values, expectedAffectedRows }`. `expectedAffectedRows` is supported only by `oblsk_connector`; guarded batches on other connectors return `false, 'unsupported'` before dispatch. Omit the guard option for unguarded transactions on oxmysql, ghmattimysql, or a custom connector. A successful boolean-only native call maps to `committed`; a false result without a definitive rollback status throws because the transaction outcome may be unknown. Do not retry such an error automatically.
+
+To select a custom MySQL resource, set `db_connector` to its resource name. It must export `executeSync(query, params)` and a native atomic `transactionSync(batch)` accepting `{ query, values }` entries. A compatible custom transaction may return `(true, 'committed')` or `(false, 'rolled_back'|'not_started'|'unsupported')`; `true` without a status also means committed. A false result without a definitive status or a thrown error is treated as unknown. Custom connectors do not support `expectedAffectedRows` through this framework API. The built-in `mysql-async` adapter does not expose this native transaction contract, so `Database.transaction` returns unsupported for it. PostgreSQL remains supported only through `oblsk_connector`.
 
 ### Actions and interactions
 
