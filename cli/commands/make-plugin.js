@@ -231,11 +231,13 @@ async function generatePluginActions(pluginDir, pluginName) {
   await fs.ensureDir(path.join(pluginDir, 'server', 'actions'));
   
   const actionContent = `-- Example action for ${pluginName}
-return function(source, data)
-    print('[${pluginName}] Example action triggered by player ' .. source)
+return function(player, data)
+    if not player or type(player.getSource) ~= 'function' then return end
+    local source = player:getSource()
+    print('[${pluginName}] Example action triggered by player ' .. tostring(source))
     
     -- Add your action logic here
-    NotificationService.success(source, '${pluginName}', 'Action executed successfully!')
+    NotificationService.success(player, '${pluginName}', 'Action executed successfully!')
 end
 `;
   
@@ -248,7 +250,8 @@ async function generatePluginCommands(pluginDir, pluginName) {
   
   const commandContent = `-- Example command for ${pluginName}
 RegisterCommand('${pluginName.toLowerCase()}', function(source, args, rawCommand)
-    local player = source
+    local player = PlayerService.get(source)
+    if not player then return end
     
     -- Add your command logic here
     NotificationService.info(player, '${pluginName}', 'Command executed!')
@@ -321,8 +324,10 @@ Citizen.CreateThread(function()
 end)
 
 -- Register actions
-${features.includes('actions') ? `ActionService.register('${pluginName.toLowerCase()}_example', function(source, data)
-    print('[${pluginName}] Action triggered')
+${features.includes('actions') ? `ActionService.register('${pluginName.toLowerCase()}_example', function(player, data)
+    if not player or type(player.getSource) ~= 'function' then return end
+    local source = player:getSource()
+    print('[${pluginName}] Action triggered by player ' .. tostring(source))
 end)` : ''}
 `;
   
