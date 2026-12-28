@@ -21,5 +21,11 @@ jobs:
       - name: Run unit tests
         run: npm test
 
+      - name: Install CLI dependencies
+        run: npm install --ignore-scripts --no-package-lock
+
+      - name: Run CLI model generator tests
+        run: node tests/cli_model_generator_spec.js
+
       - name: Run client interaction index tests
         run: lua5.4 tests/client_interaction_service_spec.lua
