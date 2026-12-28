@@ -155,6 +155,37 @@ test('server: onClient drops the event (does not call the handler) when PlayerSe
     _G.source = nil
 end)
 
+test('server: registerCommand passes Player, args, raw command, and restricted flag through', function()
+    local registeredName, nativeHandler, registeredRestricted
+    local lookups, received = {}, nil
+    local nativeRegisterCommand = function(name, handler, restricted)
+        registeredName, nativeHandler, registeredRestricted = name, handler, restricted
+    end
+    _G.RegisterCommand = nativeRegisterCommand
+    _G.PlayerService = { get = function(source)
+        lookups[#lookups + 1] = source
+        if source == 42 then return fakePlayer(source) end
+    end }
+    local Obelisk = loadObeliskAs(true)
+    Obelisk.registerCommand('inspect', function(player, args, rawCommand)
+        received = { player, args, rawCommand }
+    end, true)
+
+    eq(registeredName, 'inspect')
+    eq(registeredRestricted, true)
+    eq(_G.RegisterCommand, nativeRegisterCommand, 'native RegisterCommand remains available')
+
+    local args = { 'item', '42' }
+    nativeHandler(0, args, 'inspect item 42')
+    eq(#lookups, 0, 'console source 0 is ignored before player lookup')
+    nativeHandler(99, args, 'inspect item 42')
+    eq(received, nil, 'a source without a Player is ignored')
+    nativeHandler(42, args, 'inspect item 42')
+    eq(received[1]:getSource(), 42)
+    eq(received[2], args)
+    eq(received[3], 'inspect item 42')
+end)
+
 test('server: emitServer throws', function()
     local Obelisk = loadObeliskAs(true)
     local ok, err = pcall(Obelisk.emitServer, 'foo:bar')
@@ -201,6 +232,11 @@ test('client: onClient throws', function()
     local Obelisk = loadObeliskAs(false)
     local ok = pcall(Obelisk.onClient, 'foo:bar', function() end)
     truthy(not ok, 'expected an error')
+end)
+
+test('client: player-only command wrapper is unavailable', function()
+    local Obelisk = loadObeliskAs(false)
+    eq(Obelisk.registerCommand, nil)
 end)
 
 test('secure wrappers preserve plugin arguments and forward server guards', function()

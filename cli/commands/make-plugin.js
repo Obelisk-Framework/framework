@@ -247,10 +247,7 @@ async function generatePluginCommands(pluginDir, pluginName) {
   await fs.ensureDir(path.join(pluginDir, 'server', 'commands'));
   
   const commandContent = `-- Example command for ${pluginName}
-RegisterCommand('${pluginName.toLowerCase()}', function(source, args, rawCommand)
-    local player = PlayerService.get(source)
-    if not player then return end
-    
+Obelisk.registerCommand('${pluginName.toLowerCase()}', function(player, args, rawCommand)
     -- Add your command logic here
     NotificationService.info(player, '${pluginName}', 'Command executed!')
 end, false)

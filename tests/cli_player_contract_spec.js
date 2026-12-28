@@ -66,8 +66,9 @@ async function main() {
     assert.match(pluginMain, /player:getSource\(\)/);
 
     const command = await read('plugins/Store/server/commands/ExampleCommand.lua');
-    assert.match(command, /local player = PlayerService\.get\(source\)/);
-    assert.doesNotMatch(command, /Player\.new|Player:new|local player = source/);
+    assert.match(command, /Obelisk\.registerCommand\('store', function\(player, args, rawCommand\)/);
+    assert.match(command, /end, false\)/);
+    assert.doesNotMatch(command, /Player\.new|Player:new|local player = source|PlayerService\.get/);
     assert.match(command, /NotificationService\.info\(player,/);
   } finally {
     console.log = originalLog;
