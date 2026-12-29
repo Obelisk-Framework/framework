@@ -488,9 +488,14 @@ function BaseModel:delete(options)
         return false
     end
 
-    if Database.inTransaction() then
-        local primaryKey = self.attributes[self.primaryKey]
-        local result, status = self:newQuery():where(self.primaryKey, primaryKey):delete(options)
+    local inTransaction = Database.inTransaction()
+    local primaryKey = self.attributes[self.primaryKey]
+    local before = not inTransaction and self:copyTable(self.attributes) or nil
+    local result, status = self:newQuery()
+        :where(self.primaryKey, primaryKey)
+        :delete(inTransaction and options or nil)
+
+    if inTransaction then
         if status == 'deferred' then
             Database.afterCommit(function()
                 finalizeDelete(self, self:copyTable(self.attributes))
@@ -499,9 +504,6 @@ function BaseModel:delete(options)
         return result, status
     end
 
-    local pk = self.attributes[self.primaryKey]
-    local before = self:copyTable(self.attributes)
-    self:newQuery():where(self.primaryKey, pk):delete()
     finalizeDelete(self, before)
     return true
 end
