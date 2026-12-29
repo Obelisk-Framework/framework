@@ -474,6 +474,11 @@ function BaseModel:update(attributes, options)
     return self:save()
 end
 
+local function finalizeDelete(instance, before)
+    instance.exists = false
+    instance:dispatchHooks('afterDelete', { before = before })
+end
+
 --- Delete synchronously
 --- @param options table|nil Transaction options, including expectedAffectedRows
 --- @return boolean|nil True outside a transaction, nil inside until commit
@@ -488,9 +493,7 @@ function BaseModel:delete(options)
         local result, status = self:newQuery():where(self.primaryKey, primaryKey):delete(options)
         if status == 'deferred' then
             Database.afterCommit(function()
-                local before = self:copyTable(self.attributes)
-                self.exists = false
-                self:dispatchHooks('afterDelete', { before = before })
+                finalizeDelete(self, self:copyTable(self.attributes))
             end)
         end
         return result, status
@@ -499,8 +502,7 @@ function BaseModel:delete(options)
     local pk = self.attributes[self.primaryKey]
     local before = self:copyTable(self.attributes)
     self:newQuery():where(self.primaryKey, pk):delete()
-    self.exists = false
-    self:dispatchHooks('afterDelete', { before = before })
+    finalizeDelete(self, before)
     return true
 end
 
