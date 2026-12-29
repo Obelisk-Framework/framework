@@ -139,14 +139,11 @@ end
 --- @return table Array of interactions
 function InteractionService.getNearby(x, y, z, range)
     local nearby = {}
+    local coords = { x = x, y = y, z = z }
     
     for id, interaction in pairs(InteractionService.registry) do
         if interaction.enabled then
-            local dist = math.sqrt(
-                (interaction.x - x)^2 + 
-                (interaction.y - y)^2 + 
-                (interaction.z - z)^2
-            )
+            local dist = Math.distance(coords, interaction)
             
             local checkRange = range or interaction.range
             if dist <= checkRange then
@@ -215,7 +212,7 @@ end
 local function interactionInRange(coords, interaction)
     if not coords or not interaction or not interaction.enabled then return false end
     local range = interaction.range or 2.0
-    return PlayerService.isWithinDistance(coords, interaction, range + 1.0)
+    return Math.isWithinDistance(coords, interaction, range + 1.0)
 end
 
 local function matchesOption(interaction, key, value)
@@ -246,8 +243,7 @@ local function findNearbyInteraction(coords, actionId, optionKey, optionValue, l
     for id, interaction in pairs(InteractionService.registry) do
         if interaction.id == id and interaction.action == actionId and matchesOption(interaction, optionKey, optionValue)
             and interactionInRange(coords, interaction) then
-            local dx, dy, dz = coords.x - interaction.x, coords.y - interaction.y, coords.z - interaction.z
-            local distanceSquared = dx * dx + dy * dy + dz * dz
+            local distanceSquared = Math.distanceSquared(coords, interaction)
             if not bestDistance or distanceSquared < bestDistance or (distanceSquared == bestDistance and id < best.id) then
                 best, bestDistance = interaction, distanceSquared
             end
