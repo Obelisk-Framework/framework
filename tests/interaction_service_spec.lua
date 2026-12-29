@@ -25,6 +25,8 @@ local function eq(actual, expected, msg)
     end
 end
 
+local translatedPlayer = dofile(scriptDir .. 'support/translated_player.lua')(ROOT)
+
 --- Resets InteractionService's module-level state between tests (it's a
 --- global singleton, so state would otherwise leak across test cases).
 local function withFreshState(fn)
@@ -121,6 +123,38 @@ test('unregister: plain (non-DB) registrations are unaffected by byDbId bookkeep
         InteractionService.unregister(liveId)
         eq(InteractionService.registry[liveId], nil)
     end)
+end)
+
+test('use: localizes default denial and preserves custom reason', function()
+    local originalRegistry = InteractionService.registry
+    local originalPolicyService, originalNotificationService = PolicyService, NotificationService
+    local originalGetPlayerPed, originalGetEntityCoords, originalVector3 = GetPlayerPed, GetEntityCoords, vector3
+    local denialReason, notifications = nil, {}
+    local zeroDistance = setmetatable({}, { __len = function() return 0 end })
+
+    PolicyService = { check = function(_, _, _, callback) callback(false, denialReason) end }
+    NotificationService = { notify = function(_, notification) notifications[#notifications + 1] = notification end }
+    GetPlayerPed = function(source) return source end
+    GetEntityCoords = function() return { x = 0, y = 0, z = 0 } end
+    vector3 = function()
+        return setmetatable({}, { __sub = function() return zeroDistance end })
+    end
+    InteractionService.registry = {
+        [1] = { enabled = true, x = 0, y = 0, z = 0, range = 2 },
+    }
+
+    local player = translatedPlayer('de')
+    InteractionService.use(player, 1)
+    eq(notifications[1].title, 'Zugriff verweigert')
+    eq(notifications[1].description, 'Du kannst diese Interaktion nicht verwenden')
+
+    denialReason = 'You need a key'
+    InteractionService.use(player, 1)
+    eq(notifications[2].description, 'You need a key')
+
+    InteractionService.registry = originalRegistry
+    PolicyService, NotificationService = originalPolicyService, originalNotificationService
+    GetPlayerPed, GetEntityCoords, vector3 = originalGetPlayerPed, originalGetEntityCoords, originalVector3
 end)
 
 for _, t in ipairs(tests) do
