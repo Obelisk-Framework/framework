@@ -28,10 +28,11 @@ _G.PlayerService = {
         if not ped or ped == 0 then return nil end
         return GetEntityCoords(ped), ped, source
     end,
+    isWithinDistance = function(coords, target, maxDistance)
+        local dx, dy, dz = coords.x - target.x, coords.y - target.y, coords.z - target.z
+        return maxDistance >= 0 and dx * dx + dy * dy + dz * dz <= maxDistance * maxDistance
+    end,
 }
-_G.PolicyService = { register = function() end }
-_G.WithinDistancePolicy = nil
-dofile(ROOT .. '/core/server/Policies/WithinDistancePolicy.lua')
 _G.PolicyService = {
     checkSync = function() return true end,
     check = function(_, _, _, callback) callback(true) end,

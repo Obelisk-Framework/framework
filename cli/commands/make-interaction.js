@@ -103,11 +103,6 @@ Citizen.CreateThread(function()
         
         print('[${interactionName}] Registered interaction #' .. interactionId)
         
-        -- Optional: Attach policies
-        -- PolicyService.attach('interaction', interactionId, 'withinDistance', {
-        --     distance = 5.0,
-        --     coords = {x = interaction.x, y = interaction.y, z = interaction.z}
-        -- })
     end
 end)
 `;

@@ -215,7 +215,7 @@ end
 local function interactionInRange(coords, interaction)
     if not coords or not interaction or not interaction.enabled then return false end
     local range = interaction.range or 2.0
-    return WithinDistancePolicy.isWithinDistance(coords, interaction, range + 1.0)
+    return PlayerService.isWithinDistance(coords, interaction, range + 1.0)
 end
 
 local function matchesOption(interaction, key, value)
