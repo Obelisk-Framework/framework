@@ -1128,6 +1128,85 @@ test('BaseModel load: belongsTo with a non-primary-key ownerKey matches on that 
     eq(action.label, 'Give Item', 'belongsTo: correct row returned despite id (99) != foreignValue (give_item)')
 end)
 
+test('BaseModel load: belongsTo queries its ownerKey', function()
+    local Action = BaseModel:extend('actions')
+    Action.timestamps = false
+    local Job = BaseModel:extend('scheduled_jobs')
+    Job.timestamps = false
+    function Job.relations:action() return self:belongsTo(Action, 'action_name', 'name') end
+
+    local original, capturedQuery = Database.query
+    Database.query = function(sql, params)
+        capturedQuery = { sql = sql, params = params }
+        return {{ id = 99, name = 'give_item' }}
+    end
+
+    local action = Job.new({ id = 1, action_name = 'give_item' }):load('action')
+    Database.query = original
+
+    truthy(action, 'relation was found')
+    truthy(capturedQuery.sql:find('WHERE `name` IN (', 1, true), 'query matches the related ownerKey')
+    eqList(capturedQuery.params, {'give_item'})
+end)
+
+test('BaseModel eagerLoad: missing single relations are nil and missing lists are empty tables', function()
+    local Owner, Related = BaseModel:extend('owners'), BaseModel:extend('related')
+    function Owner.relations:single() return self:hasOne(Related, 'owner_id') end
+    function Owner.relations:many() return self:hasMany(Related, 'owner_id') end
+
+    local original, queries = Database.query, 0
+    Database.query = function() queries = queries + 1; return {} end
+
+    local owner = Owner.new({ id = 1 })
+    Owner:eagerLoad({ owner }, 'single')
+    Owner:eagerLoad({ owner }, 'many')
+    Database.query = original
+
+    eq(owner.relations.single, nil)
+    eq(owner.__loaded.single, true)
+    eq(type(owner.relations.many), 'table')
+    eq(#owner.relations.many, 0)
+    eq(owner.__loaded.many, true)
+    eq(queries, 2)
+end)
+
+test('BaseModel eagerLoad: nullable belongsTo keys are cached without an empty IN query', function()
+    local Owner, Related = BaseModel:extend('owners'), BaseModel:extend('related')
+    function Owner.relations:related() return self:belongsTo(Related, 'related_id') end
+
+    local original, queries = Database.query, 0
+    Database.query = function(sql)
+        queries = queries + 1
+        return {}
+    end
+
+    local owner = Owner.new({ id = 1, related_id = nil })
+    Owner:eagerLoad({ owner }, 'related')
+    local cached = owner.__loaded.related
+    Database.query = original
+
+    eq(queries, 0, 'nil foreign keys need no related-row query')
+    eq(owner.relations.related, nil)
+    eq(cached, true, 'missing relation is cached as loaded')
+end)
+
+test('BaseModel eagerLoad: morphTo with no owner is cached', function()
+    local Interaction = BaseModel:extend('interactions')
+    function Interaction.relations:owner() return self:morphTo('owner_type', 'owner_id') end
+
+    local original, queries = Database.query, 0
+    Database.query = function() queries = queries + 1; return {} end
+
+    local interaction = Interaction.new({ id = 1, owner_type = nil, owner_id = nil })
+    Interaction:eagerLoad({ interaction }, 'owner')
+    local cached = interaction.__loaded.owner
+    Database.query = original
+
+    eq(queries, 0, 'missing morph owner needs no query')
+    eq(interaction.relations.owner, nil)
+    eq(cached, true, 'missing morph owner is marked loaded')
+end)
+
 test('BaseModel hasMany/hasOne: foreignKey defaults to singularize(self.table) .. "_id"', function()
     local Character = BaseModel:extend('characters')
     local ShellOwner = BaseModel:extend('shell_owners')

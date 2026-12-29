@@ -709,67 +709,6 @@ function BaseModel:morphTo(ownerTypeKey, ownerIdKey)
     }
 end
 
---- One entry per relation type for BaseModel:load() (single-instance,
---- synchronous): run(self, relationName, relation) resolves the relation
---- for this one instance and caches it into self.relations[relationName].
-local LOAD_STRATEGIES = {
-    hasOne = function(self, relationName, relation)
-        local localValue = self.attributes[relation.localKey]
-        -- newQuery() attaches `.model`, so `first()` already returns a
-        -- wrapped model instance (or nil) -- do not re-wrap it.
-        local result = relation.relatedModel:newQuery():where(relation.foreignKey, localValue):first()
-        if result then
-            self.relations[relationName] = result
-        end
-    end,
-    hasMany = function(self, relationName, relation)
-        local localValue = self.attributes[relation.localKey]
-        -- `get()` is model-aware and already returns wrapped model instances.
-        self.relations[relationName] = relation.relatedModel:newQuery():where(relation.foreignKey, localValue):get()
-    end,
-    belongsTo = function(self, relationName, relation)
-        local foreignValue = self.attributes[relation.foreignKey]
-        self.relations[relationName] = relation.relatedModel:find(foreignValue)
-    end,
-    belongsToMany = function(self, relationName, relation)
-        local localId = self.attributes[self.primaryKey]
-        local query = relation.relatedModel:newQuery()
-            :join(relation.pivotTable,
-                  relation.relatedModel.table .. '.' .. relation.relatedModel.primaryKey,
-                  '=',
-                  relation.pivotTable .. '.' .. relation.relatedPivotKey)
-            :where(relation.pivotTable .. '.' .. relation.foreignPivotKey, localId)
-
-        -- `get()` is model-aware and already returns wrapped model instances.
-        self.relations[relationName] = query:get()
-    end,
-    morphOne = function(self, relationName, relation)
-        local localValue = self.attributes[relation.localKey]
-        local result = relation.relatedModel:newQuery()
-            :where(relation.ownerTypeKey, relation.ownerTypeValue)
-            :where(relation.ownerIdKey, localValue)
-            :first()
-        if result then
-            self.relations[relationName] = result
-        end
-    end,
-    morphMany = function(self, relationName, relation)
-        local localValue = self.attributes[relation.localKey]
-        self.relations[relationName] = relation.relatedModel:newQuery()
-            :where(relation.ownerTypeKey, relation.ownerTypeValue)
-            :where(relation.ownerIdKey, localValue)
-            :get()
-    end,
-    morphTo = function(self, relationName, relation)
-        local ownerType = self.attributes[relation.ownerTypeKey]
-        local ownerId   = self.attributes[relation.ownerIdKey]
-        local model = ownerType and _G[ownerType]
-        if model and ownerId then
-            self.relations[relationName] = model:find(ownerId)
-        end
-    end,
-}
-
 --- Load relationship synchronously
 --- @param relationName string
 --- @return any
@@ -781,16 +720,8 @@ function BaseModel:load(relationName)
         return nil
     end
 
-    -- getmetatable(self).__relationDefs, not self[relationName] -- an
-    -- instance property lookup for relationName would re-enter the lazy-
-    -- relation __index hook and recurse; the class registry is unaffected.
     local class = getmetatable(self)
-    local relation = (class.__relationDefs[relationName] or class[relationName])(self)
-
-    local strategy = LOAD_STRATEGIES[relation.type]
-    assert(strategy, ("load: unknown relation type %q"):format(relation.type))
-    strategy(self, relationName, relation)
-    self.__loaded[relationName] = true
+    class:eagerLoad({ self }, relationName)
 
     return self.relations[relationName]
 end
@@ -819,12 +750,24 @@ end
 --- @param related BaseModel
 --- @param instances table
 --- @param single boolean
-local function eagerLoadHasOneOrMany(segment, relation, related, instances, single)
-    local localValues = {}
+local function collectRelationValues(instances, getValue)
+    local values = {}
     for _, inst in ipairs(instances) do
-        table.insert(localValues, inst.attributes[relation.localKey])
+        local value = getValue(inst)
+        if value ~= nil then
+            table.insert(values, value)
+        end
     end
-    local rows = related:newQuery():whereIn(relation.foreignKey, localValues):get()
+    return values
+end
+
+local function eagerLoadHasOneOrMany(segment, relation, related, instances, single)
+    local localValues = collectRelationValues(instances, function(inst)
+        return inst.attributes[relation.localKey]
+    end)
+    local rows = #localValues > 0
+        and related:newQuery():whereIn(relation.foreignKey, localValues):get()
+        or {}
     local byForeign = {}
     for _, row in ipairs(rows) do
         local fk = row.attributes[relation.foreignKey]
@@ -833,7 +776,9 @@ local function eagerLoadHasOneOrMany(segment, relation, related, instances, sing
     end
     for _, inst in ipairs(instances) do
         local matches = byForeign[inst.attributes[relation.localKey]] or {}
-        inst.relations[segment] = single and matches[1] or matches
+        local value = matches
+        if single then value = matches[1] end
+        inst.relations[segment] = value
         inst.__loaded[segment] = true
     end
 end
@@ -847,17 +792,16 @@ end
 --- @param instances table
 --- @param single boolean
 local function eagerLoadMorphOneOrMany(segment, relation, related, instances, single)
-    local localValues = {}
-    for _, inst in ipairs(instances) do
-        table.insert(localValues, inst.attributes[relation.localKey])
-    end
+    local localValues = collectRelationValues(instances, function(inst)
+        return inst.attributes[relation.localKey]
+    end)
     -- Embed owner_type as a SQL literal so only the IN-list IDs appear in params.
     local typeFilter = QueryBuilder.quoteIdentifier(relation.ownerTypeKey)
                     .. " = '" .. relation.ownerTypeValue:gsub("'", "''") .. "'"
-    local rows = related:newQuery()
+    local rows = #localValues > 0 and related:newQuery()
         :whereRaw(typeFilter)
         :whereIn(relation.ownerIdKey, localValues)
-        :get()
+        :get() or {}
     if single then
         local byOwnerId = {}
         for _, row in ipairs(rows) do
@@ -872,7 +816,10 @@ local function eagerLoadMorphOneOrMany(segment, relation, related, instances, si
         for _, inst in ipairs(instances) do
             inst.relations[segment] = {}
             inst.__loaded[segment] = true
-            byOwnerId[inst.attributes[relation.localKey]] = inst
+            local localValue = inst.attributes[relation.localKey]
+            if localValue ~= nil then
+                byOwnerId[localValue] = inst
+            end
         end
         for _, row in ipairs(rows) do
             local owner = byOwnerId[row.attributes[relation.ownerIdKey]]
@@ -905,11 +852,12 @@ local EAGER_LOAD_STRATEGIES = {
     belongsTo = {
         isList = false,
         run = function(segment, relation, related, instances)
-            local foreignValues = {}
-            for _, inst in ipairs(instances) do
-                table.insert(foreignValues, inst.attributes[relation.foreignKey])
-            end
-            local rows = related:newQuery():whereIn(relation.ownerKey, foreignValues):get()
+            local foreignValues = collectRelationValues(instances, function(inst)
+                return inst.attributes[relation.foreignKey]
+            end)
+            local rows = #foreignValues > 0
+                and related:newQuery():whereIn(relation.ownerKey, foreignValues):get()
+                or {}
             local byOwner = {}
             for _, row in ipairs(rows) do
                 byOwner[row.attributes[relation.ownerKey]] = row
@@ -923,28 +871,30 @@ local EAGER_LOAD_STRATEGIES = {
     belongsToMany = {
         isList = true,
         run = function(segment, relation, related, instances)
-            local localIds = {}
-            for _, inst in ipairs(instances) do
-                table.insert(localIds, inst.attributes[inst.primaryKey])
-            end
+            local localIds = collectRelationValues(instances, function(inst)
+                return inst.attributes[inst.primaryKey]
+            end)
             -- Grouping by owning instance requires the pivot's foreign key in the
             -- selected columns; select it explicitly alongside the related row so
             -- each returned row can be attributed back to the right instance(s)
             -- instead of being handed to every instance indiscriminately.
             local pivotFkColumn = relation.pivotTable .. '.' .. relation.foreignPivotKey
-            local rows = related:newQuery()
+            local rows = #localIds > 0 and related:newQuery()
                 :select({related.table .. '.*', pivotFkColumn})
                 :join(relation.pivotTable,
                       related.table .. '.' .. related.primaryKey,
                       '=',
                       relation.pivotTable .. '.' .. relation.relatedPivotKey)
                 :whereIn(pivotFkColumn, localIds)
-                :get()
+                :get() or {}
             local byOwner = {}
             for _, inst in ipairs(instances) do
                 inst.relations[segment] = {}
                 inst.__loaded[segment] = true
-                byOwner[inst.attributes[inst.primaryKey]] = inst
+                local localId = inst.attributes[inst.primaryKey]
+                if localId ~= nil then
+                    byOwner[localId] = inst
+                end
             end
             -- Intern one shared model instance per unique related primary key.
             -- Each joined pivot row otherwise produces its OWN distinct instance
@@ -990,24 +940,29 @@ local EAGER_LOAD_STRATEGIES = {
                 if ownerType then
                     byType[ownerType] = byType[ownerType] or {}
                     table.insert(byType[ownerType], inst)
+                else
+                    inst.relations[segment] = nil
+                    inst.__loaded[segment] = true
                 end
             end
             for ownerType, group in pairs(byType) do
                 local model = _G[ownerType]
+                local byId = {}
                 if model then
-                    local ids = {}
-                    for _, inst in ipairs(group) do
-                        table.insert(ids, inst.attributes[relation.ownerIdKey])
+                    local ids = collectRelationValues(group, function(inst)
+                        return inst.attributes[relation.ownerIdKey]
+                    end)
+                    if #ids > 0 then
+                        local rows = model:newQuery():whereIn(model.primaryKey, ids):get()
+                        for _, row in ipairs(rows) do
+                            byId[row.attributes[model.primaryKey]] = row
+                        end
                     end
-                    local rows = model:newQuery():whereIn(model.primaryKey, ids):get()
-                    local byId = {}
-                    for _, row in ipairs(rows) do
-                        byId[row.attributes[model.primaryKey]] = row
-                    end
-                    for _, inst in ipairs(group) do
-                        inst.relations[segment] = byId[inst.attributes[relation.ownerIdKey]]
-                        inst.__loaded[segment] = true
-                    end
+                end
+                for _, inst in ipairs(group) do
+                    local ownerId = inst.attributes[relation.ownerIdKey]
+                    inst.relations[segment] = model and ownerId ~= nil and byId[ownerId] or nil
+                    inst.__loaded[segment] = true
                 end
             end
         end,
@@ -1032,7 +987,15 @@ function BaseModel:eagerLoad(instances, path)
 
     local strategy = EAGER_LOAD_STRATEGIES[relation.type]
     assert(strategy, ("eagerLoad: unknown relation type %q"):format(relation.type))
-    strategy.run(segment, relation, related, instances)
+    local pending = {}
+    for _, inst in ipairs(instances) do
+        if not inst.__loaded[segment] and inst.relations[segment] == nil then
+            table.insert(pending, inst)
+        end
+    end
+    if #pending > 0 then
+        strategy.run(segment, relation, related, pending)
+    end
 
     if rest ~= '' then
         local nextLevelInstances = {}

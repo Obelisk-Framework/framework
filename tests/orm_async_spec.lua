@@ -208,7 +208,14 @@ for _, kind in ipairs({ 'hasOne', 'hasMany', 'belongsTo', 'belongsToMany', 'morp
         Database.executeQuery = function()
             queries = queries + 1
             coroutine.yield('read')
-            return {{ id = 9 }}
+            local row = { id = 9 }
+            if kind == 'hasOne' or kind == 'hasMany' then row.related_id = 1 end
+            if kind == 'belongsToMany' then row.owner_id = 1 end
+            if kind == 'morphOne' or kind == 'morphMany' then
+                row.owner_id = 1
+                row.owner_type = 'Owner'
+            end
+            return { row }
         end
         local owner = Owner.new({ id = 1, related_id = 9, owner_type = 'ORMAsyncRelated', owner_id = 9 })
         local result
