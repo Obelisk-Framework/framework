@@ -390,14 +390,9 @@ function Database.executeQuery(query, params)
 
     if connector == 'mysql-async' then
         return exports['mysql-async']:mysql_fetch_all_sync(Database.prepareQuery(query, params))
-    else
-        -- Built-in and configured custom connectors share the query contract.
-        local customConnector = exports[connector]
-        if not customConnector or not customConnector.executeSync then
-            error('[Database] Connector "' .. tostring(connector) .. '" does not export executeSync(query, params)', 2)
-        end
-        return customConnector:executeSync(query, params)
     end
+
+    return exports[connector]:executeSync(query, params)
 end
 
 --- Create a transaction accumulator. Statements queued on it are executed
@@ -488,7 +483,8 @@ end
 --- Commit a list of { query, params } statements atomically.
 --- A native connector transaction is mandatory. Once invoked, statements are
 --- never replayed: a transport or commit-phase error has an unknown outcome.
---- @param queries table Array of { query = string, params = table }
+--- Each statement may include expectedAffectedRows; only oblsk_connector enforces it.
+--- @param queries table Array of { query = string, params = table, expectedAffectedRows = integer|nil }
 --- @return boolean success
 --- @return 'committed'|'rolled_back'|'not_started'|'unsupported' outcome (unknown outcomes throw)
 function Database.commitTransaction(queries)
@@ -518,12 +514,8 @@ function Database.commitTransaction(queries)
         local resolved = exports[resName]
         return resolved, resolved and resolved.transactionSync or nil
     end)
-    if not lookupOk then
-        print('[Database] Transaction could not start: ' .. tostring(connector))
-        return false, 'not_started'
-    end
-    if not transactionSync then
-        print('[Database] Transaction rejected: connector "' .. tostring(resName) .. '" has no native atomic transaction API.')
+    if not lookupOk or not transactionSync then
+        print('[Database] Transaction rejected: connector "' .. tostring(resName) .. '" has no usable transactionSync export.')
         return false, 'unsupported'
     end
 
