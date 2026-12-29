@@ -96,6 +96,14 @@ test('getPosition: rejects a missing ped', function()
     eq(PlayerService.getPosition(PlayerService.get(8)), nil)
 end)
 
+test('isWithinDistance: checks an inclusive three-dimensional radius', function()
+    local PlayerService = freshPlayerService()
+    local origin = { x = 0, y = 0, z = 0 }
+    eq(PlayerService.isWithinDistance(origin, { x = 3, y = 4, z = 0 }, 5), true)
+    eq(PlayerService.isWithinDistance(origin, { x = 3.01, y = 4, z = 0 }, 5), false)
+    eq(PlayerService.isWithinDistance(origin, { x = 0, y = 0, z = 0 }, -1), false)
+end)
+
 test('playerJoining: creates a Player with source, name, identifiers', function()
     local PlayerService, handlers = freshPlayerService()
     _G.source = 7
