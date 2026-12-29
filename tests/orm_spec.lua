@@ -517,7 +517,13 @@ end)
 test('Schema.table: an unmarked column still uses ADD COLUMN (existing behavior)', function()
     local captured = {}
     local original = Database.query
-    Database.query = function(query) table.insert(captured, query) return {} end
+    Database.query = function(query)
+        if query:find('SELECT DATA_TYPE', 1, true) then
+            return {}
+        end
+        table.insert(captured, query)
+        return {}
+    end
 
     Schema.table('widgets', function(t)
         t:string('bio', 255)
@@ -1023,6 +1029,36 @@ test('BaseModel find: save() after find() emits UPDATE with real column names, n
     falsy(updateQuery:find('`casts`', 1, true), 'does not attempt to write the internal `casts` field')
     falsy(updateQuery:find('`relations`', 1, true), 'does not attempt to write the internal `relations` field')
     eq(#updateParams, 3, 'SET id, SET name, WHERE id -- only real columns, none of the ~9 instance internals')
+end)
+
+test('BaseModel:update: preserves Database.NULL through writes and JSON casts', function()
+    local original = Database.executeQuery
+    local updateQuery, updateParams
+    Database.executeQuery = function(query, params)
+        if query:find('^SELECT') then
+            return {{ id = 1, rank_id = 7, meta = '{"a":1}' }}
+        end
+        updateQuery, updateParams = query, params
+        return {affectedRows = 1}
+    end
+
+    local Widget = setmetatable({}, {__index = BaseModel})
+    Widget.table = 'widgets'
+    Widget.primaryKey = 'id'
+    Widget.timestamps = false
+    Widget.casts = { meta = 'json' }
+
+    local widget = Widget:find(1)
+    widget:update({ rank_id = Database.NULL, meta = Database.NULL })
+    Database.executeQuery = original
+
+    truthy(updateQuery:find('`rank_id` = NULL', 1, true), 'scalar Database.NULL emits SQL NULL')
+    truthy(updateQuery:find('`meta` = NULL', 1, true), 'JSON-cast Database.NULL emits SQL NULL, not JSON')
+    falsy(updateQuery:find('`rank_id` = ?', 1, true), 'scalar Database.NULL has no value placeholder')
+    falsy(updateQuery:find('`meta` = ?', 1, true), 'JSON-cast Database.NULL has no value placeholder')
+    eqList(updateParams, {1, 1}, 'only the SET and WHERE primary keys are bound')
+    eq(widget.original.rank_id, Database.NULL, 'saved original retains the sentinel identity')
+    eq(widget.original.meta, Database.NULL, 'saved JSON original retains the sentinel identity')
 end)
 
 test('BaseModel load: hasMany does not double-wrap related model instances', function()
@@ -1656,6 +1692,7 @@ test('init: succeeds and records the connector when one is present', function()
     _G.GetResourceState, Database.connector = originalGRS, savedConnector
     eq(ok, true)
     eq(detected, 'ghmattimysql')
+    eq(Database.isReady(), false, 'connector initialization must not release application work before migrations')
 end)
 
 test('executeQuery: errors instead of silently falling back when no connector', function()
@@ -1769,6 +1806,7 @@ test('Database.init: postgres driver with oblsk_connector succeeds', function()
         return default
     end
     _G.GetResourceState = function(name) return name == 'oblsk_connector' and 'started' or 'stopped' end
+    exports.oblsk_connector = {isReady = function() return true end}
 
     local ok = Database.init()
     _G.GetConvar = originalConvar

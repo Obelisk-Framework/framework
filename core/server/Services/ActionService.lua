@@ -142,8 +142,8 @@ function ActionService.execute(player, actionId, data)
                 if NotificationService and player then
                     NotificationService.notify(player, {
                         type = 'error',
-                        title = 'Access Denied',
-                        description = reason or 'You cannot perform this action'
+                        title = player:_('core.access_denied_title'),
+                        description = reason or player:_('core.action_denied')
                     })
                 end
                 finish(false, 'denied')

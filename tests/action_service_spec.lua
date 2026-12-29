@@ -43,6 +43,8 @@ local function truthy(v, msg)
     if not v then error(msg or 'expected a truthy value', 2) end
 end
 
+local translatedPlayer = dofile(scriptDir .. 'support/translated_player.lua')(ROOT)
+
 local function withRestoredExecutionGlobals(fn)
     local savedPolicyService, savedNotificationService = PolicyService, NotificationService
     local savedSetTimeout = SetTimeout
@@ -200,15 +202,17 @@ end)
 
 test('execute: reports policy denial for player and system callers', function()
     withRestoredExecutionGlobals(function()
-        local player = {getSource = function() return 17 end}
+        local player = translatedPlayer('de')
         local handlerCalls = 0
         local notifiedPlayer
         local checkedPlayer
         local notificationCalls = 0
+        local validatorFails = false
         dofile(ROOT .. '/core/server/Services/PolicyService.lua')
         PolicyService.register('test:deny', function(policyPlayer)
             checkedPlayer = policyPlayer
-            return false, 'restricted'
+            if validatorFails then error('policy validator failure') end
+            return false, policyPlayer and 'restricted' or nil
         end)
         PolicyService.getPolicies = function()
             return {{policyId = 'test:deny', config = {}}}
@@ -237,7 +241,50 @@ test('execute: reports policy denial for player and system callers', function()
         eq(handlerCalls, 0)
         eq(notificationCalls, 1)
         eq(notifiedPlayer, nil)
+
+        local checkAllowed, checkReason
+        PolicyService.check(nil, 'action', 'test:execute-denied', function(allowed, denialReason)
+            checkAllowed, checkReason = allowed, denialReason
+        end)
+        eq(checkAllowed, false)
+        eq(checkReason, 'Access denied by policy')
+
+        validatorFails = true
+        ok, reason = ActionService.execute(nil, 'test:execute-denied', {})
+        eq(ok, false)
+        eq(reason, 'denied')
+
+        PolicyService.check(nil, 'action', 'test:execute-denied', function(allowed, denialReason)
+            checkAllowed, checkReason = allowed, denialReason
+        end)
+        eq(checkAllowed, false)
+        eq(checkReason, 'Policy check failed')
     end)
+end)
+
+test('execute: localizes default denial and preserves custom reason', function()
+    local originalRegistry = ActionService.registry
+    local originalPolicyService, originalNotificationService = PolicyService, NotificationService
+    local denialReason, notifications, handlerCalls = nil, {}, 0
+
+    PolicyService = { check = function(_, _, _, callback) callback(false, denialReason) end }
+    NotificationService = { notify = function(_, notification) notifications[#notifications + 1] = notification end }
+    ActionService.registry = {
+        ['test:denied'] = { handler = function() handlerCalls = handlerCalls + 1 end },
+    }
+
+    local player = translatedPlayer('de')
+    ActionService.execute(player, 'test:denied', {})
+    eq(notifications[1].title, 'Zugriff verweigert')
+    eq(notifications[1].description, 'Du kannst diese Aktion nicht ausführen')
+
+    denialReason = 'Membership required'
+    ActionService.execute(player, 'test:denied', {})
+    eq(notifications[2].description, 'Membership required')
+    eq(handlerCalls, 0, 'denied action handler must not run')
+
+    ActionService.registry = originalRegistry
+    PolicyService, NotificationService = originalPolicyService, originalNotificationService
 end)
 
 test('execute: before-hook errors veto and skip the action', function()

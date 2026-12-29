@@ -4,8 +4,6 @@ local scriptDir = arg[0]:match('(.*/)') or './'
 local ROOT = scriptDir .. '..'
 
 dofile(scriptDir .. 'support/fivem_stubs.lua')
-local makeFakeQueryBuilderModule = dofile(scriptDir .. 'support/fake_query_builder.lua')
-
 _G.Obelisk = _G.Obelisk or {
     on = function(eventName, callback) AddEventHandler(eventName, callback) end,
     onServer = function() end,
@@ -22,13 +20,25 @@ local function eq(actual, expected, msg)
     end
 end
 
---- Fresh ActionService + PreferenceService + KeybindService against a fake
---- DB, with one pre-registered action carrying a default_key.
+--- Fresh ActionService and KeybindService with an in-memory preference
+--- stub, plus one pre-registered action carrying a default_key.
 local function freshServices(tables)
-    _G.QueryBuilder = makeFakeQueryBuilderModule(tables or {})
-    _G.Database = { isReady = function() return true end, now = function() return 0 end }
+    _G.Database = { isReady = function() return false end }
     dofile(ROOT .. '/core/server/Services/ActionService.lua')
-    dofile(ROOT .. '/modules/oblsk_preferences/server/services/PreferenceService.lua')
+    local function preferenceKey(scope, ownerId, key)
+        return scope .. ':' .. tostring(ownerId) .. ':' .. key
+    end
+    PreferenceService = {
+        get = function(scope, ownerId, key)
+            return tables[preferenceKey(scope, ownerId, key)]
+        end,
+        set = function(scope, ownerId, key, value)
+            tables[preferenceKey(scope, ownerId, key)] = value
+        end,
+        clear = function(scope, ownerId, key)
+            tables[preferenceKey(scope, ownerId, key)] = nil
+        end,
+    }
     local KeybindService = dofile(ROOT .. '/core/server/Services/KeybindService.lua')
 
     ActionService.register('vehicle:seatbelt', function() end, {label = 'Seatbelt', default_key = 'B'})

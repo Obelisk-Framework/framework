@@ -55,167 +55,17 @@ FiveM client                         FXServer
 
 ## Quick start
 
-### Requirements
+The [installation guide](https://obelisk-framework.github.io/docs/guide/installation.html) covers local server setup. For modules and generators, start with the [quick-start guide](https://obelisk-framework.github.io/docs/guide/quick-start.html) and the [CLI reference](https://obelisk-framework.github.io/docs/cli/).
 
-- [Git](https://git-scm.com/)
-- [Docker](https://docs.docker.com/get-docker/) with Compose
-- Node.js and npm for the connector
-- A [FiveM server license key](https://keymaster.fivem.net/)
+## Learn the framework
 
-### Run a local server
+For framework concepts, see the [ORM guide](https://obelisk-framework.github.io/docs/concepts/orm.html) and [modules and plugins guide](https://obelisk-framework.github.io/docs/concepts/modules-and-plugins.html).
 
-The runtime stack lives in the [`infrastructure`](https://github.com/Obelisk-Framework/infrastructure) repository. Clone it, then add the framework and connector resources at the paths expected by Docker Compose:
+## Client/server event migration
 
-```bash
-git clone https://github.com/Obelisk-Framework/infrastructure.git
-cd infrastructure
+Secure wrappers now use stable event names instead of rotating HMAC names. Restart the bundled resource on the server and clients together; old rotating-name clients cannot communicate with the stable-name server. Plugins using wrapper signatures need no code changes, while plugins using derived names or the old handshake must migrate.
 
-git clone https://github.com/Obelisk-Framework/framework.git core
-git clone https://github.com/Obelisk-Framework/oblsk_connector.git oblsk_connector
-npm ci --prefix oblsk_connector
-
-cp server.cfg.example server.cfg
-```
-
-Add your `sv_licenseKey` to `server.cfg`, then start FXServer with MariaDB:
-
-```bash
-docker compose --profile mariadb up --build mariadb fxserver
-```
-
-To use PostgreSQL instead, set `db_driver "postgres"` and the PostgreSQL connection string in `server.cfg`, then run:
-
-```bash
-docker compose --profile postgres up --build postgres fxserver
-```
-
-For the current setup guidance, see the [installation guide](https://obelisk-framework.github.io/docs/guide/installation.html).
-
-## Build with the CLI
-
-Install the framework's development dependencies, then inspect the available generators:
-
-```bash
-npm install
-npm run cli -- --help
-```
-
-Create a module using the framework's standard layout:
-
-```bash
-npm run cli -- make:module MyFeature
-npm run cli -- registry:generate
-```
-
-Other generators include:
-
-```text
-make:plugin       make:model         make:migration
-make:seeder       make:action        make:interaction
-make:policy
-```
-
-Read the [quick-start guide](https://obelisk-framework.github.io/docs/guide/quick-start.html) for the generated structure and loading workflow.
-
-## Core concepts
-
-### ORM
-
-Models, relationships, query building, schemas, migrations, and transactions share one Lua API. The configured `db_driver` selects the SQL dialect, while `oblsk_connector` performs the database I/O outside FXServer's Lua sandbox.
-
-### Actions and interactions
-
-An **action** can be invoked from UI, a keybind, or another script. An **interaction** associates behavior with a position or entity in the game world. Both use a small execution contract:
-
-```lua
-local function execute(player, subject, data)
-    -- Perform the action or interaction.
-end
-
-return execute
-```
-
-### Policies
-
-Policies are reusable checks evaluated before an action or interaction runs. They can enforce distance, permissions, cooldowns, inventory requirements, or project-specific rules.
-
-```lua
-local function check(player, data)
-    return true
-end
-
-return check
-```
-
-If any attached policy returns `false`, execution is cancelled.
-
-### Client/server events
-
-`Obelisk.onClientSecure`, `emitClientSecure`, `onServerSecure`, and `emitServerSecure`
-keep their plugin-facing signatures, but now use **stable names**, not rotating
-HMAC names. No handshake is required. The `Secure` suffix is a compatibility name,
-not a promise that a client or its payload can be trusted.
-
-Server receivers resolve the native sender to a `Player` and limit each
-player/event to **20 attempts per 1,000 ms** by default, including rejected
-payloads. An optional third argument to `onClientSecure` adds synchronous guards:
-
-```lua
-Obelisk.onClientSecure('garage:open', function(player, garageId)
-    GarageService.open(player, garageId)
-end, {
-    validate = function(player, garageId)
-        return type(garageId) == 'number' and garageId > 0
-            and garageId < math.huge and garageId % 1 == 0
-    end,
-    authorize = function(player, garageId)
-        return GarageService.canOpen(player, garageId) == true
-    end,
-    rateLimit = { max = 5, windowMs = 1000 },
-})
-```
-
-Guards must return literal `true`; false, nil, or errors reject the request.
-Validation runs before authorization, and both run before the handler. Existing
-two-argument registrations still work: their handlers **must** enforce payload
-shape, ownership, permissions, distance and other domain rules themselves. Client
-receivers accept only server-origin events, but clients remain untrusted.
-
-Replay-sensitive operations (purchases, rewards, etc.) must atomically consume a
-**server-issued, player-bound operation ID** or enforce an equivalent one-use
-state transition before side effects. Consume before yielding; use a database
-constraint/transaction when persistence is involved. Rate limits are not replay
-protection. Do not accept a fresh client-generated ID as proof of a new operation.
-
-**Rollout:** restart the bundled resource on server and clients together. Old
-rotating-name clients and new stable-name servers cannot communicate through
-these APIs. Plugins calling the four wrappers need no send/receive changes;
-plugins using raw derived names or the old handshake must migrate. Native names
-are `obelisk:secure:client_to_server:<logicalEvent>` and
-`obelisk:secure:server_to_client:<logicalEvent>`; ordinary event APIs are unchanged.
-`SecureEventService.startSession` remains a no-op, `endSession` clears rate buckets,
-and `EventNaming.deriveName` is retained only as a deprecated compatibility helper.
-Rollback by reverting this change and restarting server and clients together;
-there is no data migration.
-
-### Modules and plugins
-
-Modules contain first-party domain behavior maintained with the framework. Plugins provide optional, third-party, or server-specific functionality. Both follow the same conventions and load as part of the core resource.
-
-## Development
-
-```bash
-# Framework and Lua tests (requires Lua 5.4)
-npm test
-
-# Vue NUI
-cd web
-npm install
-npm run dev
-npm run build
-```
-
-Runtime behavior that depends on FiveM natives, network events, NUI, or real database I/O should also be verified on a running server.
+Server receivers resolve the sender to a `Player` and default to 20 attempts per player/event per 1,000 ms. Optional `onClientSecure` validation and authorization guards run before the handler and must return literal `true`; handlers still enforce domain rules. Replay-sensitive operations must consume a server-issued, player-bound operation ID or equivalent one-use state before side effects. Rate limits do not prevent replay.
 
 ## Contributing
 
