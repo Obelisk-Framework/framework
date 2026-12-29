@@ -77,6 +77,12 @@ local serverBootstrap = assert(manifest:find("'core/server/bootstrap.lua'", 1, t
 assert(moduleServer < serverBootstrap and pluginServer < serverBootstrap,
     'module and plugin server scripts must load before bootstrap consumes their globals')
 
+local hasRelationships = assert(manifest:find("'core/server/ORM/HasRelationships.lua'", 1, true))
+local hasAttributes = assert(manifest:find("'core/server/ORM/HasAttributes.lua'", 1, true))
+local baseModel = assert(manifest:find("'core/server/ORM/BaseModel.lua'", 1, true))
+assert(hasRelationships < baseModel and hasAttributes < baseModel,
+    'ORM traits must load before BaseModel installs their methods')
+
 local moduleClient = assert(manifest:find("'modules/*?/client/**/*.lua'", 1, true))
 local pluginClient = assert(manifest:find("'plugins/*?/client/**/*.lua'", 1, true))
 local clientTranslations = assert(manifest:find("'core/client/TranslationsService.lua'", 1, true))

@@ -877,6 +877,106 @@ test('BaseModel casts: json cast field decodes from a JSON string on find', func
     eq(widget.attributes.meta.a, 1)
 end)
 
+test('BaseModel attributes: original snapshots stay isolated for dirty tracking', function()
+    local Widget = BaseModel:extend('widgets')
+    local widget = Widget.new({ name = 'before' })
+    widget:syncOriginal()
+
+    falsy(widget:isDirty('name'), 'synced scalar attributes start clean')
+    widget:set('name', 'after')
+    truthy(widget:isDirty('name'), 'set marks a changed field dirty')
+    truthy(widget:isDirty(), 'the whole model is dirty when a field changes')
+    eq(widget.original.name, 'before', 'original scalar stays unchanged')
+
+    widget:syncOriginal()
+    falsy(widget:isDirty('name'), 'syncing originals clears scalar dirty state')
+
+    local nested = Widget.new({ metadata = { enabled = true } })
+    nested:syncOriginal()
+    nested.metadata.enabled = false
+    eq(nested.original.metadata.enabled, true, 'nested original value stays isolated')
+end)
+
+test('BaseModel constructors initialize fresh state and retain child configuration', function()
+    local base = BaseModel.new({ id = 1 })
+    eq(base.id, 1, 'dot BaseModel.new(attrs) retains attributes')
+    eq(base.exists, false, 'new base instances are unsaved')
+    eq(next(base.original), nil, 'new base instances start with an empty original')
+
+    local Parent = BaseModel:extend('parents')
+    local Child = Parent:extend('children')
+    Child.primaryKey = 'child_key'
+    Child.timestamps = false
+    Child.fillable = { 'name' }
+    Child.hidden = { 'secret' }
+    Child.casts = { metadata = 'json' }
+    local first = Child.new({ child_key = 'a' })
+    local second = Child.new({ child_key = 'b' })
+
+    eq(first.table, 'children')
+    eq(first.primaryKey, 'child_key')
+    eq(first.timestamps, false)
+    eq(first.fillable, Child.fillable)
+    eq(first.hidden, Child.hidden)
+    eq(first.casts, Child.casts)
+    eq(first.exists, false)
+    eq(next(first.original), nil)
+    falsy(rawequal(first.relations, second.relations), 'each instance gets its own relation cache')
+    falsy(rawequal(first.__loaded, second.__loaded), 'each instance gets its own loaded cache')
+
+    local hydrated = Child:newFromQuery({ child_key = 'db', metadata = '{"enabled":true}' })
+    eq(hydrated.table, 'children', 'hydration uses the receiver table')
+    eq(hydrated.primaryKey, 'child_key', 'hydration uses the receiver primary key')
+    eq(hydrated.timestamps, false, 'hydration uses the receiver timestamp setting')
+    eq(hydrated.fillable, Child.fillable, 'hydration uses the receiver fillable fields')
+    eq(hydrated.hidden, Child.hidden, 'hydration uses the receiver hidden fields')
+    eq(hydrated.casts, Child.casts, 'hydration uses the receiver casts')
+    eq(hydrated.exists, true, 'query results are persisted instances')
+    eq(hydrated.original.metadata.enabled, true, 'hydration stores a deep original snapshot')
+end)
+
+test('BaseModel hydration uses custom receiver factories before syncing originals', function()
+    local Widget = BaseModel:extend('widgets')
+    Widget.primaryKey = 'widget_key'
+    Widget.timestamps = false
+    Widget.fillable = { 'name' }
+    Widget.hidden = { 'secret' }
+    Widget.casts = { metadata = 'json' }
+
+    local childNew = Widget.new
+    local factoryCalls, observed = 0, nil
+    Widget.new = function(attributes)
+        factoryCalls = factoryCalls + 1
+        local instance = childNew(attributes)
+        instance.syncOriginal = function(model)
+            observed = {
+                model.table,
+                model.primaryKey,
+                model.timestamps,
+                model.fillable,
+                model.hidden,
+                model.casts,
+            }
+            return BaseModel.syncOriginal(model)
+        end
+        return instance
+    end
+
+    local hydrated = Widget:newFromQuery({
+        widget_key = 'db',
+        metadata = '{"enabled":true}',
+    })
+
+    eq(factoryCalls, 1, 'hydration preserves the receiver factory')
+    eq(observed[1], 'widgets', 'table is configured before originals sync')
+    eq(observed[2], 'widget_key', 'primary key is configured before originals sync')
+    eq(observed[3], false, 'timestamps are configured before originals sync')
+    eq(observed[4], Widget.fillable, 'fillable is configured before originals sync')
+    eq(observed[5], Widget.hidden, 'hidden is configured before originals sync')
+    eq(observed[6], Widget.casts, 'casts are configured before originals sync')
+    eq(hydrated.original.metadata.enabled, true, 'factory hydration keeps its deep snapshot')
+end)
+
 test('BaseModel casts: json cast field is JSON-encoded for the write, stays a table in memory', function()
     withCapture(function(get)
         local Widget = setmetatable({}, {__index = BaseModel})
@@ -1086,6 +1186,85 @@ test('BaseModel load: belongsTo with a non-primary-key ownerKey matches on that 
 
     truthy(action, 'belongsTo: related row found via ownerKey match')
     eq(action.label, 'Give Item', 'belongsTo: correct row returned despite id (99) != foreignValue (give_item)')
+end)
+
+test('BaseModel load: belongsTo queries its ownerKey', function()
+    local Action = BaseModel:extend('actions')
+    Action.timestamps = false
+    local Job = BaseModel:extend('scheduled_jobs')
+    Job.timestamps = false
+    function Job.relations:action() return self:belongsTo(Action, 'action_name', 'name') end
+
+    local original, capturedQuery = Database.query
+    Database.query = function(sql, params)
+        capturedQuery = { sql = sql, params = params }
+        return {{ id = 99, name = 'give_item' }}
+    end
+
+    local action = Job.new({ id = 1, action_name = 'give_item' }):load('action')
+    Database.query = original
+
+    truthy(action, 'relation was found')
+    truthy(capturedQuery.sql:find('WHERE `name` IN (', 1, true), 'query matches the related ownerKey')
+    eqList(capturedQuery.params, {'give_item'})
+end)
+
+test('BaseModel eagerLoad: missing single relations are nil and missing lists are empty tables', function()
+    local Owner, Related = BaseModel:extend('owners'), BaseModel:extend('related')
+    function Owner.relations:single() return self:hasOne(Related, 'owner_id') end
+    function Owner.relations:many() return self:hasMany(Related, 'owner_id') end
+
+    local original, queries = Database.query, 0
+    Database.query = function() queries = queries + 1; return {} end
+
+    local owner = Owner.new({ id = 1 })
+    Owner:eagerLoad({ owner }, 'single')
+    Owner:eagerLoad({ owner }, 'many')
+    Database.query = original
+
+    eq(owner.relations.single, nil)
+    eq(owner.__loaded.single, true)
+    eq(type(owner.relations.many), 'table')
+    eq(#owner.relations.many, 0)
+    eq(owner.__loaded.many, true)
+    eq(queries, 2)
+end)
+
+test('BaseModel eagerLoad: nullable belongsTo keys are cached without an empty IN query', function()
+    local Owner, Related = BaseModel:extend('owners'), BaseModel:extend('related')
+    function Owner.relations:related() return self:belongsTo(Related, 'related_id') end
+
+    local original, queries = Database.query, 0
+    Database.query = function(sql)
+        queries = queries + 1
+        return {}
+    end
+
+    local owner = Owner.new({ id = 1, related_id = nil })
+    Owner:eagerLoad({ owner }, 'related')
+    local cached = owner.__loaded.related
+    Database.query = original
+
+    eq(queries, 0, 'nil foreign keys need no related-row query')
+    eq(owner.relations.related, nil)
+    eq(cached, true, 'missing relation is cached as loaded')
+end)
+
+test('BaseModel eagerLoad: morphTo with no owner is cached', function()
+    local Interaction = BaseModel:extend('interactions')
+    function Interaction.relations:owner() return self:morphTo('owner_type', 'owner_id') end
+
+    local original, queries = Database.query, 0
+    Database.query = function() queries = queries + 1; return {} end
+
+    local interaction = Interaction.new({ id = 1, owner_type = nil, owner_id = nil })
+    Interaction:eagerLoad({ interaction }, 'owner')
+    local cached = interaction.__loaded.owner
+    Database.query = original
+
+    eq(queries, 0, 'missing morph owner needs no query')
+    eq(interaction.relations.owner, nil)
+    eq(cached, true, 'missing morph owner is marked loaded')
 end)
 
 test('BaseModel hasMany/hasOne: foreignKey defaults to singularize(self.table) .. "_id"', function()
@@ -1362,6 +1541,27 @@ test('BaseModel.with: belongsToMany assigns each instance only its own related r
     eq(#posts[2].tags, 1, 'belongsToMany: post 2 gets only its own tag')
     eq(posts[2].tags[1].name, 'B', 'belongsToMany: post 2 tag is B')
     eq(#posts[3].tags, 0, 'belongsToMany: post 3 has no tags')
+end)
+
+test('BaseModel.load: belongsToMany keeps the related ID when the pivot also has an id', function()
+    local Tag, Post = BaseModel:extend('tags'), BaseModel:extend('posts')
+    function Post:tags() return self:belongsToMany(Tag, 'post_tags', 'post_id', 'tag_id') end
+
+    local original, relatedQuery = Database.query
+    Database.query = function(sql)
+        relatedQuery = sql
+        return {{ id = 101, name = 'A', post_id = 1 }}
+    end
+
+    local tags = Post.new({ id = 1 }):load('tags')
+    Database.query = original
+
+    truthy(relatedQuery:find('SELECT `tags`.*, `post_tags`.`post_id`', 1, true),
+        'query selects related columns and only the pivot key needed for grouping')
+    falsy(relatedQuery:find('SELECT *', 1, true), 'query avoids colliding related and pivot ids')
+    eq(#tags, 1)
+    eq(tags[1].attributes.id, 101, 'related primary key is retained')
+    eq(tags[1].attributes.post_id, 1, 'pivot foreign key is available for grouping')
 end)
 
 test('BaseModel.with: belongsToMany interns one shared instance per related row so nested paths populate for every owner', function()
