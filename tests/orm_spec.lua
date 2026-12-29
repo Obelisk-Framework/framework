@@ -1483,6 +1483,27 @@ test('BaseModel.with: belongsToMany assigns each instance only its own related r
     eq(#posts[3].tags, 0, 'belongsToMany: post 3 has no tags')
 end)
 
+test('BaseModel.load: belongsToMany keeps the related ID when the pivot also has an id', function()
+    local Tag, Post = BaseModel:extend('tags'), BaseModel:extend('posts')
+    function Post:tags() return self:belongsToMany(Tag, 'post_tags', 'post_id', 'tag_id') end
+
+    local original, relatedQuery = Database.query
+    Database.query = function(sql)
+        relatedQuery = sql
+        return {{ id = 101, name = 'A', post_id = 1 }}
+    end
+
+    local tags = Post.new({ id = 1 }):load('tags')
+    Database.query = original
+
+    truthy(relatedQuery:find('SELECT `tags`.*, `post_tags`.`post_id`', 1, true),
+        'query selects related columns and only the pivot key needed for grouping')
+    falsy(relatedQuery:find('SELECT *', 1, true), 'query avoids colliding related and pivot ids')
+    eq(#tags, 1)
+    eq(tags[1].attributes.id, 101, 'related primary key is retained')
+    eq(tags[1].attributes.post_id, 1, 'pivot foreign key is available for grouping')
+end)
+
 test('BaseModel.with: belongsToMany interns one shared instance per related row so nested paths populate for every owner', function()
     local Creator = BaseModel:extend('creators')
     local Tag = BaseModel:extend('tags')
