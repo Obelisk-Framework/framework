@@ -161,7 +161,8 @@ function PolicyService.check(player, resourceType, resourceId, callback)
 
         if not allowed then
             -- Policy failed - abort
-            print('[PolicyService] Policy ' .. attachment.policyId .. ' denied access for player ' .. player:getSource())
+            local source = player and player:getSource() or 'system'
+            print('[PolicyService] Policy ' .. attachment.policyId .. ' denied access for player ' .. tostring(source))
             callback(false, reason or 'Access denied by policy')
             return
         end

@@ -1,4 +1,4 @@
---- Unit tests for ActionService.register's DB-backed upsert behavior.
+--- Unit tests for ActionService registration and execution outcomes.
 --- Run from the repository root:  lua5.4 tests/action_service_spec.lua
 
 local scriptDir = arg[0]:match('(.*/)') or './'
@@ -15,8 +15,8 @@ dofile(ROOT .. '/core/server/Models/Action.lua')
 dofile(ROOT .. '/core/server/Services/Hooks.lua')
 
 -- ActionService.lua registers a net event handler via Obelisk.onClient at
--- module load time. These tests only exercise register/getDbId/resolveDbId
--- (never execute), so a minimal stub is enough to let the file load.
+-- module load time. These tests don't exercise the event handler, so a
+-- minimal stub is enough to let the file load.
 _G.Obelisk = _G.Obelisk or {onClient = function() end}
 
 dofile(ROOT .. '/core/server/Services/ActionService.lua')
@@ -166,6 +166,15 @@ test('execute: returns the final successful handler outcome', function()
     eq(reason, 'ok')
 end)
 
+test('execute: reports a missing action without awaiting a result', function()
+    withRestoredExecutionGlobals(function()
+        Citizen.Await = function() error('missing actions should return immediately') end
+        local ok, reason = ActionService.execute(nil, 'test:missing-action', {})
+        eq(ok, false)
+        eq(reason, 'error')
+    end)
+end)
+
 test('execute: reports explicit handler failure as an error outcome', function()
     ActionService.registry['test:execute-false'] = {handler = function() return false, 'no funds' end}
     local ok, reason = ActionService.execute(nil, 'test:execute-false', {})
@@ -189,19 +198,21 @@ test('execute: reports a before-hook veto and skips the handler', function()
     end)
 end)
 
-test('execute: reports policy denial for a player and notifies that player', function()
+test('execute: reports policy denial for player and system callers', function()
     withRestoredExecutionGlobals(function()
         local player = {getSource = function() return 17 end}
         local handlerCalls = 0
         local notifiedPlayer
         local checkedPlayer
         local notificationCalls = 0
-        PolicyService = {
-            check = function(_player, _type, _id, callback)
-                checkedPlayer = _player
-                callback(false, 'restricted')
-            end
-        }
+        dofile(ROOT .. '/core/server/Services/PolicyService.lua')
+        PolicyService.register('test:deny', function(policyPlayer)
+            checkedPlayer = policyPlayer
+            return false, 'restricted'
+        end)
+        PolicyService.getPolicies = function()
+            return {{policyId = 'test:deny', config = {}}}
+        end
         NotificationService = {notify = function(target, notification)
             notificationCalls = notificationCalls + 1
             notifiedPlayer = target
@@ -226,6 +237,59 @@ test('execute: reports policy denial for a player and notifies that player', fun
         eq(handlerCalls, 0)
         eq(notificationCalls, 1)
         eq(notifiedPlayer, nil)
+    end)
+end)
+
+test('execute: before-hook errors veto and skip the action', function()
+    withRestoredExecutionGlobals(function()
+        PolicyService = nil
+        SetTimeout = function() end
+        local cases = {
+            {
+                actionId = 'test:execute-sync-before-error',
+                hook = function() error('synchronous before-hook failure') end
+            },
+            {
+                actionId = 'test:execute-async-before-error',
+                hook = function()
+                    return function() error('async before-hook starter failure') end
+                end
+            }
+        }
+
+        for _, case in ipairs(cases) do
+            local handlerCalls = 0
+            Hooks.registerHook('action:before:' .. case.actionId, case.hook)
+            ActionService.registry[case.actionId] = {
+                handler = function() handlerCalls = handlerCalls + 1; return true end
+            }
+
+            local ok, reason = ActionService.execute(nil, case.actionId, {})
+            eq(ok, false)
+            eq(reason, 'veto')
+            eq(handlerCalls, 0)
+        end
+    end)
+end)
+
+test('execute: after-hook error keeps the successful outcome', function()
+    withRestoredExecutionGlobals(function()
+        PolicyService = nil
+        local handlerCalls = 0
+        local afterHookCalls = 0
+        Hooks.registerHook('action:after:test:execute-after-hook-error', function()
+            afterHookCalls = afterHookCalls + 1
+            error('synchronous after-hook failure')
+        end)
+        ActionService.registry['test:execute-after-hook-error'] = {
+            handler = function() handlerCalls = handlerCalls + 1; return true end
+        }
+
+        local ok, reason = ActionService.execute(nil, 'test:execute-after-hook-error', {})
+        eq(ok, true)
+        eq(reason, 'ok')
+        eq(handlerCalls, 1)
+        eq(afterHookCalls, 1)
     end)
 end)
 

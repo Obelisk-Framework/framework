@@ -1,6 +1,4 @@
---- Unit tests for InteractionService's DB-id tracking additions:
---- registerFromDb / unregisterById / updateByDbId / setEnabledByDbId, plus
---- unregister()'s byDbId bookkeeping cleanup.
+--- Unit tests for InteractionService DB-id tracking and use-hook behavior.
 --- Run from the repository root:  lua5.4 tests/interaction_service_spec.lua
 
 local scriptDir = arg[0]:match('(.*/)') or './'

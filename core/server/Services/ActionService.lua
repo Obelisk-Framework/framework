@@ -78,26 +78,27 @@ function ActionService.resolveDbId(dbId)
     return ActionService.idToActionId[dbId]
 end
 
---- Execute an action and report its final outcome through a callback.
---- The callback may run asynchronously when policies or hooks do.
+--- Execute an action and return its final outcome, awaiting asynchronous work.
 --- @param player Player|nil
 --- @param actionId string
 --- @param data table|nil
---- @param callback function function(ok, reason), reason is ok|denied|veto|error
-local function executeWithOutcome(player, actionId, data, callback)
+--- @return boolean ok
+--- @return string reason
+function ActionService.execute(player, actionId, data)
     local action = ActionService.registry[actionId]
 
     if not action then
         print('[ActionService] Error: Action not found: ' .. actionId)
-        callback(false, 'error')
-        return
+        return false, 'error'
     end
 
-    local completed = false
+    local result
+    local pending = promise.new()
+
     local function finish(ok, reason)
-        if completed then return end
-        completed = true
-        callback(ok, reason)
+        if result then return end
+        result = {ok = ok, reason = reason}
+        pending:resolve(result)
     end
 
     local function runAction()
@@ -157,22 +158,6 @@ local function executeWithOutcome(player, actionId, data, callback)
     else
         runAction()
     end
-end
-
---- Execute an action and return its final outcome, awaiting asynchronous work.
---- @param player Player|nil
---- @param actionId string
---- @param data table|nil
---- @return boolean ok
---- @return string reason
-function ActionService.execute(player, actionId, data)
-    local result
-    local pending = promise.new()
-
-    executeWithOutcome(player, actionId, data, function(ok, reason)
-        result = {ok = ok, reason = reason}
-        pending:resolve(result)
-    end)
 
     if not result then
         result = Citizen.Await(pending)
