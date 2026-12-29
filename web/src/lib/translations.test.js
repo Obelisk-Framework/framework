@@ -82,11 +82,17 @@ test('translation keys fall back to themselves and interpolate named values', ()
     messages: {
       greeting: 'Hello {name}',
       status: '{count} items, ready: {ready}',
+      supported: '{first_name} {user.name} {role-id} { first_name }',
     },
   })
 
   eq(_('greeting', { name: 'Nia' }), 'Hello Nia', 'translated value')
   eq(_('status', { count: 0, ready: false }), '0 items, ready: false', 'falsy parameter values')
+  eq(
+    _('supported', { first_name: 'Nia', 'user.name': 'Ada', 'role-id': 'Admin', ' first_name ': 'Wrong' }),
+    'Nia Ada Admin { first_name }',
+    'only Lua-compatible placeholders interpolate',
+  )
   eq(_('missing {name}', { name: 'Nia' }), 'missing Nia', 'fallback interpolation')
   eq(_('greeting'), 'Hello {name}', 'unprovided placeholder remains visible')
   eq(Translations.locale, 'en', 'current locale')
