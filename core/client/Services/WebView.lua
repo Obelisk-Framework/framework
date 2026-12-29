@@ -132,9 +132,4 @@ Citizen.CreateThread(function()
     end
 end)
 
-exports('OpenNUI', function(page)
-    WebView.open(page)
-end)
-exports('CloseNUI', WebView.hide)
-
 return WebView
