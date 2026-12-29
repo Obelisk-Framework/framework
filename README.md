@@ -140,6 +140,8 @@ On the server, `playerConnecting` is deferred until required startup work finish
 
 `obelisk make:plugin` creates a `plugin.json` descriptor. `frameworkMajor` is read from the resource's `fxmanifest.lua`; hard dependencies must name installed modules or plugins, while missing optional dependencies are allowed. Installed plugin dependencies are validated for cycles and returned in dependency-first order. Existing plugins without a descriptor remain loadable.
 
+Core does not require the `oblsk_items` module to start. Plugins that need it should declare it in `dependencies.modules`; the items module gathers their binding requirements during its lifecycle register phase and checks assigned bindings after migrations.
+
 ```json
 {
   "name": "ExamplePlugin",
@@ -148,6 +150,21 @@ On the server, `playerConnecting` is deferred until required startup work finish
   "optionalDependencies": { "modules": [], "plugins": ["oblsk_garage"] }
 }
 ```
+
+### Module and plugin lifecycle
+
+Server modules and plugins can register ordered lifecycle callbacks with `LifecycleService.register(kind, name, hooks)`. Registration callbacks run before migrations, boot callbacks after the database becomes ready, and start callbacks after core scheduler/weather startup. Resource stop callbacks run in reverse module/plugin dependency order. A startup hook that throws or returns `false, reason` fails framework startup and rejects new connections.
+
+```lua
+LifecycleService.register('plugin', 'ExamplePlugin', {
+    register = function(context) end,
+    boot = function(context) end,
+    start = function(context) end,
+    stop = function(context) end,
+})
+```
+
+Each hook receives a shared context with the ordered `modules` and `plugins` registry names, followed by its own component name and kind. Lifecycle hooks are separate from `Obelisk.ready(callback)`, which remains the consumer notification for completed startup.
 
 ### ORM
 

@@ -14,7 +14,7 @@ local function fail(label, migration, message)
     return false, detail
 end
 
-local function queryRows(sql, params, label, migration)
+local function queryRows(sql, params)
     local ok, rows = pcall(Database.query, sql, params)
     if not ok then
         return nil, tostring(rows)
@@ -28,7 +28,7 @@ end
 local function runOne(package, name)
     local label = package.label
     local selectSql = 'SELECT migration FROM migrations WHERE migration = ?'
-    local rows, queryError = queryRows(selectSql, {name}, label, name)
+    local rows, queryError = queryRows(selectSql, {name})
     if not rows then
         return fail(label, name, 'could not check migration marker: ' .. tostring(queryError))
     end
@@ -74,7 +74,7 @@ local function runOne(package, name)
     -- Several connector APIs return an empty/ambiguous insert result for DDL
     -- adjacent startup work. Verify the marker with a SELECT instead of
     -- treating a nil/zero insert id as proof of persistence.
-    local verified, verifyError = queryRows(selectSql, {name}, label, name)
+    local verified, verifyError = queryRows(selectSql, {name})
     if not verified then
         return fail(label, name, 'could not verify migration marker: ' .. tostring(verifyError))
     end
@@ -86,17 +86,28 @@ local function runOne(package, name)
     return true
 end
 
-local function appendPackageTasks(tasks, package)
-    if type(package) ~= 'table' or type(package.label) ~= 'string' or
-       type(package.basePath) ~= 'string' or type(package.migrations) ~= 'table' then
+local function appendPackageTasks(tasks, package, packageIndex)
+    if type(package.label) ~= 'string' or type(package.basePath) ~= 'string' or
+       type(package.migrations) ~= 'table' then
         return false, 'invalid migration package descriptor'
     end
 
+    local previousName
     for index, name in ipairs(package.migrations) do
         if type(name) ~= 'string' or name == '' then
             return false, 'invalid migration name in package ' .. package.label
         end
-        tasks[#tasks + 1] = {package = package, name = name, index = index}
+        if package.tier == 3 and previousName and name < previousName then
+            return false, 'plugin migration registry is not chronological for ' .. package.label ..
+                '; refusing to reorder migrations across package dependencies'
+        end
+        tasks[#tasks + 1] = {
+            package = package,
+            name = name,
+            packageIndex = packageIndex,
+            index = index,
+        }
+        previousName = name
     end
     return true
 end
@@ -105,6 +116,7 @@ end
 --- streams by migration name. The plugin registry is alphabetical and cannot
 --- express dependencies; timestamped migration names provide a stable order
 --- across plugins (e.g. garage tables are created before cardealer FKs).
+--- Plugin package migration names must be chronological before the cross-plugin merge.
 --- Package descriptor: { label, basePath, tier = 1|2|3, migrations = {} }.
 --- @param packages table
 --- @return boolean success
@@ -117,18 +129,12 @@ function MigrationService.runPackages(packages)
     local ordered = {}
     local pluginTasks = {}
     for packageIndex, package in ipairs(packages) do
-        if package.tier == 3 then
-            local stream = {}
-            local ok, err = appendPackageTasks(stream, package)
-            if not ok then return false, err end
-            for _, task in ipairs(stream) do
-                task.packageIndex = packageIndex
-                pluginTasks[#pluginTasks + 1] = task
-            end
-        else
-            local ok, err = appendPackageTasks(ordered, package)
-            if not ok then return false, err end
+        if type(package) ~= 'table' then
+            return false, 'invalid migration package descriptor'
         end
+        local tasks = package.tier == 3 and pluginTasks or ordered
+        local ok, err = appendPackageTasks(tasks, package, packageIndex)
+        if not ok then return false, err end
     end
 
     table.sort(pluginTasks, function(left, right)
@@ -136,16 +142,6 @@ function MigrationService.runPackages(packages)
         if left.packageIndex ~= right.packageIndex then return left.packageIndex < right.packageIndex end
         return left.index < right.index
     end)
-
-    local lastIndexByPackage = {}
-    for _, task in ipairs(pluginTasks) do
-        local lastIndex = lastIndexByPackage[task.package]
-        if lastIndex and task.index < lastIndex then
-            return false, 'plugin migration registry is not chronological for ' .. task.package.label ..
-                '; refusing to reorder migrations across package dependencies'
-        end
-        lastIndexByPackage[task.package] = task.index
-    end
 
     for _, task in ipairs(pluginTasks) do
         ordered[#ordered + 1] = task

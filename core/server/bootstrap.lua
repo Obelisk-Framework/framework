@@ -24,17 +24,6 @@ Obelisk.on('playerConnecting', function(_, _, deferrals)
     end)
 end)
 
--- ItemService is a required module dependency: bootstrap reads its binding
--- registry after migrations and modules/plugins register item-dependent
--- features against it. Fail before any DB schema change if Cfx did not expand
--- the module glob or the modules tree is not mounted in this resource.
-if type(ItemService) ~= 'table' then
-    local reason = 'required module oblsk_items did not load ItemService. Check modules/registry.json, the modules/*?/server/**/*.lua manifest pattern, and the modules tree mount.'
-    print('[Obelisk] Startup aborted: ' .. reason)
-    Obelisk._markFailed(reason)
-    return
-end
-
 -- Initialize Storage (no DB dependency, so this doesn't need to wait on the
 -- Database.init() thread below).
 local storageCallOk, storageReady = pcall(function() return Storage.init() end)
@@ -135,6 +124,13 @@ local function initializeServer()
         return false, moduleNames
     end
 
+    local lifecycleOrder = {}
+    for _, name in ipairs(moduleNames) do lifecycleOrder[#lifecycleOrder + 1] = {kind = 'module', name = name} end
+    for _, name in ipairs(pluginNames) do lifecycleOrder[#lifecycleOrder + 1] = {kind = 'plugin', name = name} end
+    local lifecycleContext = {modules = moduleNames, plugins = pluginNames}
+    local registered, registerError = LifecycleService.run('register', lifecycleOrder, lifecycleContext)
+    if not registered then return false, registerError end
+
     if not Schema.hasTable('migrations') then
         Schema.create('migrations', function(table)
             table:id()
@@ -152,35 +148,6 @@ local function initializeServer()
     end
 
     print('[Obelisk] Migrations complete')
-
-    -- Load each plugin's Config.Requires.bindings and register with ItemService,
-    -- then report anything unbound (setup checklist) or stale (assigned but no
-    -- loaded plugin needs it) — see docs/superpowers/specs/2026-08-12-banking-plugin-design.md §3.6.
-    for _, pluginName in ipairs(pluginNames) do
-        local configPath = 'plugins/' .. pluginName .. '/shared/config.lua'
-        local configContent = LoadResourceFile(GetCurrentResourceName(), configPath)
-        if configContent then
-            local chunk = load(configContent, configPath, 't', {})
-            if chunk then
-                local ok, pluginConfig = pcall(chunk)
-                if ok and pluginConfig and pluginConfig.Requires and pluginConfig.Requires.bindings then
-                    ItemService.registerRequirements(pluginName, pluginConfig.Requires.bindings)
-                end
-            end
-        end
-    end
-
-    do
-        local unbound = {}
-        for _, key in ipairs(ItemService.getRequiredBindingKeys and ItemService.getRequiredBindingKeys() or {}) do
-            if not ItemService.hasBinding(key) then
-                table.insert(unbound, key)
-            end
-        end
-        if #unbound > 0 then
-            print('[Obelisk] ' .. #unbound .. ' item binding(s) unbound, dependent features inactive: ' .. table.concat(unbound, ', '))
-        end
-    end
 
     -- Flush any actions that were registered by modules/plugins during the
     -- synchronous script-load pass, before Database.init() had run. Must
@@ -244,6 +211,9 @@ local function initializeServer()
         return false, 'database connector became unavailable before bootstrap completed'
     end
 
+    local booted, bootError = LifecycleService.run('boot')
+    if not booted then return false, bootError end
+
     -- Start the scheduler's poll loop last, once every other boot step
     -- (migrations, seeders, core actions) has completed -- scheduled jobs
     -- may reference actions that were only just registered above.
@@ -253,6 +223,9 @@ local function initializeServer()
     WeatherService.boot(os.time())
     WeatherService.startTick()
     WeatherService.startExposureTick()
+
+    local started, startError = LifecycleService.run('start')
+    if not started then return false, startError end
 
     print([[
 
@@ -286,6 +259,7 @@ end)
 -- Resource stop handler
 Obelisk.on('onResourceStop', function(resourceName)
     if resourceName == GetCurrentResourceName() then
+        LifecycleService.run('stop')
         print('[Obelisk] Framework stopping...')
     end
 end)
