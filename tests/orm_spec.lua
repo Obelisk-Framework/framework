@@ -937,6 +937,38 @@ test('BaseModel attributes: original snapshots stay isolated for dirty tracking'
     eq(nested.original.metadata.enabled, true, 'nested original value stays isolated')
 end)
 
+test('BaseModel constructors initialize fresh state and retain child configuration', function()
+    local base = BaseModel.new({ id = 1 })
+    eq(base.id, 1, 'dot BaseModel.new(attrs) retains attributes')
+    eq(base.exists, false, 'new base instances are unsaved')
+    eq(next(base.original), nil, 'new base instances start with an empty original')
+
+    local Parent = BaseModel:extend('parents')
+    local Child = Parent:extend('children')
+    Child.primaryKey = 'child_key'
+    Child.timestamps = false
+    Child.fillable = { 'name' }
+    local first = Child.new({ child_key = 'a' })
+    local second = Child.new({ child_key = 'b' })
+
+    eq(first.table, 'children')
+    eq(first.primaryKey, 'child_key')
+    eq(first.timestamps, false)
+    eq(first.fillable, Child.fillable)
+    eq(first.exists, false)
+    eq(next(first.original), nil)
+    falsy(rawequal(first.relations, second.relations), 'each instance gets its own relation cache')
+    falsy(rawequal(first.__loaded, second.__loaded), 'each instance gets its own loaded cache')
+
+    local hydrated = Child:newFromQuery({ child_key = 'db', metadata = { enabled = true } })
+    eq(hydrated.table, 'children', 'hydration uses the receiver table')
+    eq(hydrated.primaryKey, 'child_key', 'hydration uses the receiver primary key')
+    eq(hydrated.timestamps, false, 'hydration uses the receiver timestamp setting')
+    eq(hydrated.fillable, Child.fillable, 'hydration uses the receiver fillable fields')
+    eq(hydrated.exists, true, 'query results are persisted instances')
+    eq(hydrated.original.metadata.enabled, true, 'hydration stores a deep original snapshot')
+end)
+
 test('BaseModel casts: json cast field is JSON-encoded for the write, stays a table in memory', function()
     withCapture(function(get)
         local Widget = setmetatable({}, {__index = BaseModel})

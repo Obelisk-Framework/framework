@@ -52,18 +52,21 @@ HasRelationships.initializeClass(BaseModel)
 HasRelationships.install(BaseModel)
 HasAttributes.install(BaseModel)
 
---- Create a new model instance
---- @param attributes table
---- @return BaseModel
-function BaseModel.new(attributes)
-    local instance = setmetatable({}, BaseModel)
+local function newInstance(class, attributes)
+    local instance = setmetatable({}, class)
     instance.attributes = attributes or {}
     instance.original = {}
     instance.relations = {}
     instance.__loaded = {}
     instance.exists = false
-
     return instance
+end
+
+--- Create a new model instance
+--- @param attributes table
+--- @return BaseModel
+function BaseModel.new(attributes)
+    return newInstance(BaseModel, attributes)
 end
 
 --- Create a subclass of this model (Active Record class inheritance)
@@ -114,12 +117,7 @@ function BaseModel:extend(tableName)
     --- @param attributes table
     --- @return table
     function child.new(attributes)
-        local instance = setmetatable({}, child)
-        instance.attributes = attributes or {}
-        instance.original = {}
-        instance.relations = {}
-        instance.__loaded = {}
-        instance.exists = false
+        local instance = newInstance(child, attributes)
 
         instance.table = child.table
         instance.primaryKey = child.primaryKey
