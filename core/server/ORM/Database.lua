@@ -32,20 +32,34 @@ Database.dialect = Dialects.resolve('mysql')
 --- MySQL connector resources, in order of preference.
 local CONNECTORS = { 'oblsk_connector', 'oxmysql', 'ghmattimysql', 'mysql-async' }
 
---- Parse MySQL connection string
+local function percentDecode(value)
+    return (value:gsub('%%(%x%x)', function(hex)
+        return string.char(tonumber(hex, 16))
+    end))
+end
+
+--- Parse a MySQL/Postgres connection string
 --- Format: mysql://user:password@host:port/database
 --- @param connectionString string
 --- @return table config
 function Database.parseConnectionString(connectionString)
     local config = {}
 
-    local scheme, userPass, hostPath = connectionString:match('^(%a+)://([^@]+)@(.+)$')
-    if scheme then
+    local scheme, remainder = connectionString:match('^([%a][%w+%.%-]*)://(.+)$')
+    local userPass, hostPath
+    if remainder then
+        userPass, hostPath = remainder:match('^([^@]+)@(.+)$')
+    end
+    if scheme and userPass and hostPath then
         config.driver = (scheme == 'postgres' or scheme == 'postgresql') and 'postgres' or 'mysql'
     end
 
     if userPass then
-        config.user, config.password = userPass:match('([^:]+):(.+)')
+        local user, password = userPass:match('^([^:]+):(.*)$')
+        if user then
+            config.user = percentDecode(user)
+            config.password = percentDecode(password)
+        end
     end
 
     if hostPath then
@@ -73,9 +87,15 @@ function Database.detectConnector()
 end
 
 --- Initialize database.
---- @return boolean ready True if a connector was found; false means the
+--- @return boolean available True if a connector was found; false means the
 --- framework must not continue (there is no in-memory fallback).
 function Database.init()
+    -- `ready` means application schema/bootstrap are complete, not merely
+    -- that a connector resource was detected. Migrations use `connector`
+    -- directly while dependent module/plugin threads wait on `isReady()`.
+    Database.ready = false
+    Database.connector = nil
+
     local connectionString = GetConvar('mysql_connection_string', '')
     Database.debug = GetConvarInt('db_debug', 0) == 1
 
@@ -90,7 +110,7 @@ function Database.init()
             -- (e.g. core generates Postgres SQL while the connector's sidecar
             -- stays on a MySQL pool). So db_driver is the ONLY source of truth
             -- for Database.config.driver, matching the connector exactly.
-            if k ~= 'driver' and v and v ~= '' then
+            if k ~= 'driver' and (k == 'password' or (v and v ~= '')) then
                 Database.config[k] = v
             end
         end
@@ -109,7 +129,6 @@ function Database.init()
     Database.connector = Database.detectConnector()
 
     if not Database.connector then
-        Database.ready = false
         print('[Database] ============================================================')
         print('[Database] FATAL: No MySQL connector resource found.')
         print('[Database] Obelisk requires a database and has no in-memory fallback.')
@@ -122,20 +141,47 @@ function Database.init()
         return false
     end
 
+    if Database.connector == 'oblsk_connector' then
+        local success, ready = pcall(function()
+            return exports.oblsk_connector:isReady()
+        end)
+        if not success or ready ~= true then
+            Database.connector = nil
+            print('[Database] FATAL: oblsk_connector is started but its authenticated local sidecar is not ready.')
+            print('[Database] Check oblsk_connector_token and the sidecar process, then restart the resource.')
+            return false
+        end
+    end
+
     if Database.config.driver == 'postgres' and Database.connector ~= 'oblsk_connector' then
-        Database.ready = false
+        local detectedConnector = Database.connector
+        Database.connector = nil
         print('[Database] ============================================================')
         print('[Database] FATAL: db_driver "postgres" requires oblsk_connector.')
-        print('[Database] Connector "' .. Database.connector .. '" only speaks MySQL.')
+        print('[Database] Connector "' .. tostring(detectedConnector) .. '" only speaks MySQL.')
         print('[Database] Start oblsk_connector instead, or set db_driver back to mysql.')
         print('[Database] ============================================================')
         return false
     end
 
-    Database.ready = true
-    print('[Database] Initialized (connector: ' .. Database.connector .. ', driver: ' .. Database.config.driver .. ')')
+    print('[Database] Connector available for migrations (connector: ' .. Database.connector .. ', driver: ' .. Database.config.driver .. ')')
     print('[Database] Config: ' .. Database.config.user .. '@' .. Database.config.host .. ':' .. Database.config.port .. '/' .. Database.config.database)
 
+    return true
+end
+
+--- Release application work after migrations and core boot setup succeed.
+--- The connector remains usable by migrations before this point.
+--- @return boolean
+function Database.markReady()
+    if not Database.connector then
+        return false
+    end
+    if Database.ready then
+        return true
+    end
+
+    Database.ready = true
     return true
 end
 

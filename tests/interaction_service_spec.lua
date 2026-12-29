@@ -1,6 +1,4 @@
---- Unit tests for InteractionService's DB-id tracking additions:
---- registerFromDb / unregisterById / updateByDbId / setEnabledByDbId, plus
---- unregister()'s byDbId bookkeeping cleanup.
+--- Unit tests for InteractionService DB-id tracking and use-hook behavior.
 --- Run from the repository root:  lua5.4 tests/interaction_service_spec.lua
 
 local scriptDir = arg[0]:match('(.*/)') or './'
@@ -24,6 +22,8 @@ local function eq(actual, expected, msg)
         error((msg or 'assertion failed') .. '\n  expected: ' .. tostring(expected) .. '\n  actual:   ' .. tostring(actual), 2)
     end
 end
+
+local translatedPlayer = dofile(scriptDir .. 'support/translated_player.lua')(ROOT)
 
 --- Resets InteractionService's module-level state between tests (it's a
 --- global singleton, so state would otherwise leak across test cases).
@@ -121,6 +121,90 @@ test('unregister: plain (non-DB) registrations are unaffected by byDbId bookkeep
         InteractionService.unregister(liveId)
         eq(InteractionService.registry[liveId], nil)
     end)
+end)
+
+local function withUseEnvironment(fn)
+    local names = {'GetPlayerPed', 'GetEntityCoords', 'vector3', 'PolicyService', 'ActionService', 'Hooks'}
+    local saved = {}
+    for _, name in ipairs(names) do saved[name] = _G[name] end
+
+    local zeroDistance = setmetatable({}, {__len = function() return 0 end})
+    local position = setmetatable({}, {__sub = function() return zeroDistance end})
+
+    _G.GetPlayerPed = function(source) eq(source, 12); return 101 end
+    _G.GetEntityCoords = function(ped) eq(ped, 101); return {x = 0, y = 0, z = 0} end
+    _G.vector3 = function() return position end
+    _G.PolicyService = {check = function(_player, _type, _id, callback) callback(true) end}
+    _G.ActionService = {execute = function() return false, 'error' end}
+
+    local hookCalls = 0
+    _G.Hooks = {runHook = function(name, callback)
+        if name == 'interaction:use' then hookCalls = hookCalls + 1 end
+        callback({})
+    end}
+
+    local ok, err = pcall(fn, function() return hookCalls end)
+    for _, name in ipairs(names) do _G[name] = saved[name] end
+    if not ok then error(err, 2) end
+end
+
+test('use: interaction:use runs only after a successful associated action', function()
+    withUseEnvironment(function(getHookCalls)
+        withFreshState(function()
+            local player = {getSource = function() return 12 end}
+            local interactionId = InteractionService.register({x = 0, y = 0, z = 0, action = 'test:open'})
+
+            InteractionService.use(player, interactionId)
+            eq(getHookCalls(), 0)
+
+            ActionService.execute = function() return true, 'ok' end
+            InteractionService.use(player, interactionId)
+            eq(getHookCalls(), 1)
+        end)
+    end)
+end)
+
+test('use: interaction without an action still runs interaction:use', function()
+    withUseEnvironment(function(getHookCalls)
+        withFreshState(function()
+            local player = {getSource = function() return 12 end}
+            local interactionId = InteractionService.register({x = 0, y = 0, z = 0})
+            InteractionService.use(player, interactionId)
+            eq(getHookCalls(), 1)
+        end)
+    end)
+end)
+
+test('use: localizes default denial and preserves custom reason', function()
+    local originalRegistry = InteractionService.registry
+    local originalPolicyService, originalNotificationService = PolicyService, NotificationService
+    local originalGetPlayerPed, originalGetEntityCoords, originalVector3 = GetPlayerPed, GetEntityCoords, vector3
+    local denialReason, notifications = nil, {}
+    local zeroDistance = setmetatable({}, { __len = function() return 0 end })
+
+    PolicyService = { check = function(_, _, _, callback) callback(false, denialReason) end }
+    NotificationService = { notify = function(_, notification) notifications[#notifications + 1] = notification end }
+    GetPlayerPed = function(source) return source end
+    GetEntityCoords = function() return { x = 0, y = 0, z = 0 } end
+    vector3 = function()
+        return setmetatable({}, { __sub = function() return zeroDistance end })
+    end
+    InteractionService.registry = {
+        [1] = { enabled = true, x = 0, y = 0, z = 0, range = 2 },
+    }
+
+    local player = translatedPlayer('de')
+    InteractionService.use(player, 1)
+    eq(notifications[1].title, 'Zugriff verweigert')
+    eq(notifications[1].description, 'Du kannst diese Interaktion nicht verwenden')
+
+    denialReason = 'You need a key'
+    InteractionService.use(player, 1)
+    eq(notifications[2].description, 'You need a key')
+
+    InteractionService.registry = originalRegistry
+    PolicyService, NotificationService = originalPolicyService, originalNotificationService
+    GetPlayerPed, GetEntityCoords, vector3 = originalGetPlayerPed, originalGetEntityCoords, originalVector3
 end)
 
 for _, t in ipairs(tests) do

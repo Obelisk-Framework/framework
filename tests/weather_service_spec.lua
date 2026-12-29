@@ -37,14 +37,22 @@ test('getTemperature: winter month returns below base', function()
     truthy(temp < WeatherConfig.climate.base_temp_c, 'winter should be colder than base')
 end)
 
-test('getWeatherType: snow only in snow_months', function()
-    -- force rng to always pick snow-weighted option
-    local summerType = WeatherService.getWeatherType(7, 'CLEAR', function() return 0.99 end)
-    truthy(summerType ~= 'SNOW', 'no snow in summer')
-    -- in winter with high rng, snow is possible
-    local winterType = WeatherService.getWeatherType(12, 'OVERCAST', function() return 0.01 end)
-    -- just verify it returns a string
-    truthy(type(winterType) == 'string', 'returns a string')
+test('getWeatherType: seasonal snow is reachable from clear only in snow months', function()
+    local snowReachable = false
+    for sample = 0, 1000 do
+        local value = sample / 1000
+        if WeatherService.getWeatherType(12, 'CLEAR', function() return value end) == 'SNOW' then
+            snowReachable = true
+            break
+        end
+    end
+    truthy(snowReachable, 'clear weather can transition to snow in a snow month')
+
+    for sample = 0, 1000 do
+        local value = sample / 1000
+        local weather = WeatherService.getWeatherType(7, 'CLEAR', function() return value end)
+        truthy(weather ~= 'SNOW', 'snow is filtered out of summer transitions')
+    end
 end)
 
 test('generateForecast: inserts lookahead_days * 12 windows', function()

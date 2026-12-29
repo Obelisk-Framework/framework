@@ -15,14 +15,23 @@ dependencies {
 ui_page 'core/html/index.html'
 
 files {
-    'core/html/**/*'
+    'core/html/**/*',
+    -- Config examples are data files: clients may load them as a fallback,
+    -- but they must not be executed as shared scripts.
+    'modules/*?/shared/**/*.lua.example',
+    'plugins/*?/shared/**/*.lua.example'
 }
 
 -- Shared scripts (load order matters)
 shared_scripts {
     'core/shared/**/*.lua',
-    'modules/*/shared/**/*.lua',
-    'plugins/*/shared/**/*.lua'
+    'core/locales/*.lua',
+    'plugins/*?/locales/*.lua',
+    -- Cfx's MatchFiles strips the character immediately before a slash when
+    -- it enters the recursive wildcard path. The trailing ? keeps the * in
+    -- the directory prefix, so every provisioned module/plugin is expanded.
+    'modules/*?/shared/**/*.lua',
+    'plugins/*?/shared/**/*.lua'
 }
 
 -- Server scripts
@@ -62,10 +71,13 @@ server_scripts {
     -- Traits
     'core/server/Traits/**/*.lua',
 
-    -- Bootstrap
-    'core/server/bootstrap.lua',
-    'modules/*/server/**/*.lua',
-    'plugins/*/server/**/*.lua'
+    -- Modules/plugins define services and register deferred actions before
+    -- bootstrap starts migrations and inspects their globals.
+    'modules/*?/server/**/*.lua',
+    'plugins/*?/server/**/*.lua',
+
+    -- Bootstrap must run after all server scripts have registered globals.
+    'core/server/bootstrap.lua'
 }
 
 -- Client scripts
@@ -76,13 +88,15 @@ client_scripts {
     'core/client/Services/NotificationService.lua',
     'core/client/Services/ProgressService.lua',
     'core/client/Services/**/*.lua',
+    'core/client/TranslationsService.lua',
     'core/server/Services/storage/sha256.lua',
 
     -- Client Actions
     'core/client/actions/**/*.lua',
     
-    -- Bootstrap
-    'core/client/bootstrap.lua',
-    'modules/*/client/**/*.lua',
-    'plugins/*/client/**/*.lua'
+    -- Load bundled client scripts before client bootstrap consumes globals.
+    'modules/*?/client/**/*.lua',
+    'plugins/*?/client/**/*.lua',
+
+    'core/client/bootstrap.lua'
 }

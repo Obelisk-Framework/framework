@@ -1,4 +1,4 @@
---- Unit tests for ActionService.register's DB-backed upsert behavior.
+--- Unit tests for ActionService registration and execution outcomes.
 --- Run from the repository root:  lua5.4 tests/action_service_spec.lua
 
 local scriptDir = arg[0]:match('(.*/)') or './'
@@ -12,10 +12,11 @@ dofile(ROOT .. '/core/server/ORM/Database.lua')
 dofile(ROOT .. '/core/server/ORM/QueryBuilder.lua')
 dofile(ROOT .. '/core/server/ORM/BaseModel.lua')
 dofile(ROOT .. '/core/server/Models/Action.lua')
+dofile(ROOT .. '/core/server/Services/Hooks.lua')
 
 -- ActionService.lua registers a net event handler via Obelisk.onClient at
--- module load time. These tests only exercise register/getDbId/resolveDbId
--- (never execute), so a minimal stub is enough to let the file load.
+-- module load time. These tests don't exercise the event handler, so a
+-- minimal stub is enough to let the file load.
 _G.Obelisk = _G.Obelisk or {onClient = function() end}
 
 dofile(ROOT .. '/core/server/Services/ActionService.lua')
@@ -40,6 +41,19 @@ end
 
 local function truthy(v, msg)
     if not v then error(msg or 'expected a truthy value', 2) end
+end
+
+local translatedPlayer = dofile(scriptDir .. 'support/translated_player.lua')(ROOT)
+
+local function withRestoredExecutionGlobals(fn)
+    local savedPolicyService, savedNotificationService = PolicyService, NotificationService
+    local savedSetTimeout = SetTimeout
+    local savedAwait, savedCreateThread = Citizen.Await, Citizen.CreateThread
+    local ok, err = pcall(fn)
+    PolicyService, NotificationService = savedPolicyService, savedNotificationService
+    SetTimeout = savedSetTimeout
+    Citizen.Await, Citizen.CreateThread = savedAwait, savedCreateThread
+    if not ok then error(err, 2) end
 end
 
 --- Fakes the `actions` table as an in-memory list, so ActionService.register's
@@ -145,6 +159,302 @@ end)
 
 test('resolveDbId: returns nil for an unknown integer id', function()
     eq(ActionService.resolveDbId(999999), nil)
+end)
+
+test('execute: returns the final successful handler outcome', function()
+    ActionService.registry['test:execute-ok'] = {handler = function() return true end}
+    local ok, reason = ActionService.execute(nil, 'test:execute-ok', {})
+    eq(ok, true)
+    eq(reason, 'ok')
+end)
+
+test('execute: reports a missing action without awaiting a result', function()
+    withRestoredExecutionGlobals(function()
+        Citizen.Await = function() error('missing actions should return immediately') end
+        local ok, reason = ActionService.execute(nil, 'test:missing-action', {})
+        eq(ok, false)
+        eq(reason, 'error')
+    end)
+end)
+
+test('execute: reports explicit handler failure as an error outcome', function()
+    ActionService.registry['test:execute-false'] = {handler = function() return false, 'no funds' end}
+    local ok, reason = ActionService.execute(nil, 'test:execute-false', {})
+    eq(ok, false)
+    eq(reason, 'error')
+end)
+
+test('execute: reports a before-hook veto and skips the handler', function()
+    withRestoredExecutionGlobals(function()
+        PolicyService = nil
+        local handlerCalls = 0
+        Hooks.registerHook('action:before:test:execute-veto', function() return false end)
+        ActionService.registry['test:execute-veto'] = {
+            handler = function() handlerCalls = handlerCalls + 1; return true end
+        }
+
+        local ok, reason = ActionService.execute(nil, 'test:execute-veto', {})
+        eq(ok, false)
+        eq(reason, 'veto')
+        eq(handlerCalls, 0)
+    end)
+end)
+
+test('execute: reports policy denial for player and system callers', function()
+    withRestoredExecutionGlobals(function()
+        local player = translatedPlayer('de')
+        local handlerCalls = 0
+        local notifiedPlayer
+        local checkedPlayer
+        local notificationCalls = 0
+        local validatorFails = false
+        dofile(ROOT .. '/core/server/Services/PolicyService.lua')
+        PolicyService.register('test:deny', function(policyPlayer)
+            checkedPlayer = policyPlayer
+            if validatorFails then error('policy validator failure') end
+            return false, policyPlayer and 'restricted' or nil
+        end)
+        PolicyService.getPolicies = function()
+            return {{policyId = 'test:deny', config = {}}}
+        end
+        NotificationService = {notify = function(target, notification)
+            notificationCalls = notificationCalls + 1
+            notifiedPlayer = target
+            eq(notification.description, 'restricted')
+        end}
+        ActionService.registry['test:execute-denied'] = {
+            handler = function() handlerCalls = handlerCalls + 1; return true end
+        }
+
+        local ok, reason = ActionService.execute(player, 'test:execute-denied', {})
+        eq(ok, false)
+        eq(reason, 'denied')
+        eq(handlerCalls, 0)
+        eq(notifiedPlayer, player)
+
+        notifiedPlayer = nil
+        checkedPlayer = 'not checked'
+        ok, reason = ActionService.execute(nil, 'test:execute-denied', {})
+        eq(checkedPlayer, nil)
+        eq(ok, false)
+        eq(reason, 'denied')
+        eq(handlerCalls, 0)
+        eq(notificationCalls, 1)
+        eq(notifiedPlayer, nil)
+
+        local checkAllowed, checkReason
+        PolicyService.check(nil, 'action', 'test:execute-denied', function(allowed, denialReason)
+            checkAllowed, checkReason = allowed, denialReason
+        end)
+        eq(checkAllowed, false)
+        eq(checkReason, 'Access denied by policy')
+
+        validatorFails = true
+        ok, reason = ActionService.execute(nil, 'test:execute-denied', {})
+        eq(ok, false)
+        eq(reason, 'denied')
+
+        PolicyService.check(nil, 'action', 'test:execute-denied', function(allowed, denialReason)
+            checkAllowed, checkReason = allowed, denialReason
+        end)
+        eq(checkAllowed, false)
+        eq(checkReason, 'Policy check failed')
+    end)
+end)
+
+test('execute: localizes default denial and preserves custom reason', function()
+    local originalRegistry = ActionService.registry
+    local originalPolicyService, originalNotificationService = PolicyService, NotificationService
+    local denialReason, notifications, handlerCalls = nil, {}, 0
+
+    PolicyService = { check = function(_, _, _, callback) callback(false, denialReason) end }
+    NotificationService = { notify = function(_, notification) notifications[#notifications + 1] = notification end }
+    ActionService.registry = {
+        ['test:denied'] = { handler = function() handlerCalls = handlerCalls + 1 end },
+    }
+
+    local player = translatedPlayer('de')
+    ActionService.execute(player, 'test:denied', {})
+    eq(notifications[1].title, 'Zugriff verweigert')
+    eq(notifications[1].description, 'Du kannst diese Aktion nicht ausführen')
+
+    denialReason = 'Membership required'
+    ActionService.execute(player, 'test:denied', {})
+    eq(notifications[2].description, 'Membership required')
+    eq(handlerCalls, 0, 'denied action handler must not run')
+
+    ActionService.registry = originalRegistry
+    PolicyService, NotificationService = originalPolicyService, originalNotificationService
+end)
+
+test('execute: before-hook errors veto and skip the action', function()
+    withRestoredExecutionGlobals(function()
+        PolicyService = nil
+        SetTimeout = function() end
+        local cases = {
+            {
+                actionId = 'test:execute-sync-before-error',
+                hook = function() error('synchronous before-hook failure') end
+            },
+            {
+                actionId = 'test:execute-async-before-error',
+                hook = function()
+                    return function() error('async before-hook starter failure') end
+                end
+            }
+        }
+
+        for _, case in ipairs(cases) do
+            local handlerCalls = 0
+            Hooks.registerHook('action:before:' .. case.actionId, case.hook)
+            ActionService.registry[case.actionId] = {
+                handler = function() handlerCalls = handlerCalls + 1; return true end
+            }
+
+            local ok, reason = ActionService.execute(nil, case.actionId, {})
+            eq(ok, false)
+            eq(reason, 'veto')
+            eq(handlerCalls, 0)
+        end
+    end)
+end)
+
+test('execute: after-hook error keeps the successful outcome', function()
+    withRestoredExecutionGlobals(function()
+        PolicyService = nil
+        local handlerCalls = 0
+        local afterHookCalls = 0
+        Hooks.registerHook('action:after:test:execute-after-hook-error', function()
+            afterHookCalls = afterHookCalls + 1
+            error('synchronous after-hook failure')
+        end)
+        ActionService.registry['test:execute-after-hook-error'] = {
+            handler = function() handlerCalls = handlerCalls + 1; return true end
+        }
+
+        local ok, reason = ActionService.execute(nil, 'test:execute-after-hook-error', {})
+        eq(ok, true)
+        eq(reason, 'ok')
+        eq(handlerCalls, 1)
+        eq(afterHookCalls, 1)
+    end)
+end)
+
+test('Hooks: asynchronous completion is single-shot even after duplicate calls and timeout', function()
+    withRestoredExecutionGlobals(function()
+        local completeHook
+        local timeoutHook
+        local completed = 0
+        local results
+        SetTimeout = function(delay, callback)
+            eq(delay, Hooks.ASYNC_TIMEOUT_MS)
+            timeoutHook = callback
+        end
+
+        Hooks.registerHook('test:async:duplicate', function()
+            return function(done) completeHook = done end
+        end)
+        Hooks.runHook('test:async:duplicate', function(value)
+            completed = completed + 1
+            results = value
+        end)
+
+        eq(completed, 0)
+        completeHook(true)
+        completeHook(false)
+        timeoutHook()
+        eq(completed, 1)
+        eq(results[1], true)
+    end)
+end)
+
+test('Hooks: async starter does not run after its timeout settles', function()
+    withRestoredExecutionGlobals(function()
+        local timeoutHook
+        local startThread
+        local starterCalls = 0
+        local results
+        SetTimeout = function(_delay, callback) timeoutHook = callback end
+        Citizen.CreateThread = function(callback) startThread = callback end
+
+        Hooks.registerHook('test:async:timeout-before-start', function()
+            return function(done)
+                starterCalls = starterCalls + 1
+                done(true)
+            end
+        end)
+        Hooks.runHook('test:async:timeout-before-start', function(value) results = value end)
+
+        eq(starterCalls, 0)
+        timeoutHook()
+        startThread()
+        eq(starterCalls, 0)
+        eq(results[1], false)
+    end)
+end)
+
+test('execute: awaits an async before-hook timeout and ignores its late callback', function()
+    withRestoredExecutionGlobals(function()
+        local timeoutHook
+        local completeHook
+        local awaitCalls = 0
+        local handlerCalls = 0
+        local savedAwait = Citizen.Await
+        PolicyService = nil
+        SetTimeout = function(delay, callback)
+            eq(delay, Hooks.ASYNC_TIMEOUT_MS)
+            timeoutHook = callback
+        end
+        Citizen.Await = function(pending)
+            awaitCalls = awaitCalls + 1
+            timeoutHook()
+            completeHook(true)
+            return savedAwait(pending)
+        end
+
+        Hooks.registerHook('action:before:test:public-timeout', function()
+            return function(done) completeHook = done end
+        end)
+        ActionService.registry['test:public-timeout'] = {
+            handler = function() handlerCalls = handlerCalls + 1; return true end
+        }
+
+        local ok, reason = ActionService.execute(nil, 'test:public-timeout', {})
+        eq(awaitCalls, 1)
+        eq(ok, false)
+        eq(reason, 'veto')
+        eq(handlerCalls, 0)
+    end)
+end)
+
+test('execute: after-hook timeout keeps the successful outcome after late callback', function()
+    withRestoredExecutionGlobals(function()
+        local timeoutHook
+        local completeHook
+        local awaitCalls = 0
+        local savedAwait = Citizen.Await
+        PolicyService = nil
+        SetTimeout = function(delay, callback)
+            eq(delay, Hooks.ASYNC_TIMEOUT_MS)
+            timeoutHook = callback
+        end
+        Citizen.Await = function(pending)
+            awaitCalls = awaitCalls + 1
+            timeoutHook()
+            completeHook(false)
+            return savedAwait(pending)
+        end
+
+        Hooks.registerHook('action:after:test:public-after-timeout', function()
+            return function(done) completeHook = done end
+        end)
+        ActionService.registry['test:public-after-timeout'] = {handler = function() return true end}
+
+        local ok, reason = ActionService.execute(nil, 'test:public-after-timeout', {})
+        eq(awaitCalls, 1)
+        eq(ok, true)
+        eq(reason, 'ok')
+    end)
 end)
 
 --------------------------------------------------------------------------------

@@ -5,6 +5,47 @@ Schema = {}
 local Blueprint = {}
 Blueprint.__index = Blueprint
 
+-- PostgreSQL identifier limits are 63 bytes; MySQL/MariaDB allows 64 for
+-- index and constraint names. Keep the shared default at 63 so generated
+-- names fit both dialects. Preserve the readable prefix and hash the complete
+-- name so long names remain deterministic and distinct in normal use.
+local MAX_SCHEMA_IDENTIFIER_BYTES = 63
+
+local function compactIdentifier(name)
+    if #name <= MAX_SCHEMA_IDENTIFIER_BYTES then
+        return name
+    end
+
+    local hash = 2166136261
+    for i = 1, #name do
+        hash = (hash ~ name:byte(i)) & 0xffffffff
+        hash = (hash * 16777619) & 0xffffffff
+    end
+    local suffix = '_' .. string.format('%08x', hash)
+    return name:sub(1, MAX_SCHEMA_IDENTIFIER_BYTES - #suffix) .. suffix
+end
+
+local function indexName(tableName, columns, suffix)
+    return compactIdentifier(tableName .. '_' .. table.concat(columns, '_') .. '_' .. suffix)
+end
+
+local function foreignKeyName(tableName, columnName)
+    return compactIdentifier(tableName .. '_' .. columnName .. '_foreign')
+end
+
+local function isPostgres()
+    local driver = Database.config and Database.config.driver
+    return driver == 'postgres' or driver == 'postgresql'
+end
+
+local function queryRows(sql, params, operation)
+    local rows = Database.query(sql, params or {})
+    if type(rows) ~= 'table' then
+        error('Schema.' .. operation .. ': database did not return a result table', 3)
+    end
+    return rows
+end
+
 function Blueprint.new(tableName)
     local self = setmetatable({}, Blueprint)
     self.tableName = tableName
@@ -205,7 +246,7 @@ function Blueprint:index(columns, name)
 
     -- Ensure columns is a table before using table.concat
     if columns and type(columns) == 'table' then
-        name = name or (self.tableName .. '_' .. table.concat(columns, '_') .. '_index')
+        name = compactIdentifier(name or indexName(self.tableName, columns, 'index'))
         table.insert(self.indexes, {
             name = name,
             columns = columns,
@@ -227,7 +268,7 @@ function Blueprint:unique(columns, name)
     
     -- Ensure columns is a table before using table.concat
     if columns and type(columns) == 'table' then
-        name = name or (self.tableName .. '_' .. table.concat(columns, '_') .. '_unique')
+        name = compactIdentifier(name or indexName(self.tableName, columns, 'unique'))
         table.insert(self.indexes, {
             name = name,
             columns = columns,
@@ -433,7 +474,8 @@ function Blueprint:toSql()
     end
 
     for _, fk in ipairs(self.foreignKeys) do
-        sql = sql .. ',\n  FOREIGN KEY (' .. q(fk.column) .. ') REFERENCES ' ..
+        sql = sql .. ',\n  CONSTRAINT ' .. q(foreignKeyName(self.tableName, fk.column)) ..
+              ' FOREIGN KEY (' .. q(fk.column) .. ') REFERENCES ' ..
               q(fk.on) .. '(' .. q(fk.references) .. ') ON DELETE ' .. fk.onDelete ..
               ' ON UPDATE ' .. fk.onUpdate
     end
@@ -487,8 +529,123 @@ end
 function Schema.hasTable(tableName)
     local sql = 'SELECT COUNT(*) as count FROM information_schema.TABLES WHERE ' ..
                 Database.dialect.tableExistsPredicate() .. ' AND TABLE_NAME = ?'
-    local result = Database.query(sql, {tableName})
-    return result and result[1] and (tonumber(result[1].count) or 0) > 0
+    local result = queryRows(sql, {tableName}, 'hasTable')
+    return result[1] ~= nil and (tonumber(result[1].count) or 0) > 0
+end
+
+local indexMetadata
+local indexMatches
+local foreignKeyMetadata
+
+local function trim(value)
+    return tostring(value or ''):gsub('^%s+', ''):gsub('%s+$', '')
+end
+
+local function normalizedDefault(value, kind)
+    if value == nil then return nil end
+    local normalized = trim(value)
+    if normalized == '' then return nil end
+    normalized = normalized:gsub('::[%w_ ]+$', '')
+    local quotedLiteral = normalized:sub(1, 1) == "'" and normalized:sub(-1) == "'"
+    if quotedLiteral then
+        normalized = normalized:sub(2, -2):gsub("''", "'")
+    end
+    local lower = normalized:lower()
+
+    if kind == 'boolean' then
+        if lower == 'true' or lower == '1' then return 'true' end
+        if lower == 'false' or lower == '0' then return 'false' end
+        return normalized
+    end
+
+    -- Temporal expressions are meaningful only as SQL values. Keep quoted
+    -- string defaults literal so VARCHAR DEFAULT 'CURRENT_TIMESTAMP()' does
+    -- not collapse into an expression.
+    if not quotedLiteral then
+        if kind == 'timestamp' or kind == 'datetime' then
+            lower = lower:gsub('%(%s*%)$', '')
+            if lower == 'current_timestamp' or lower == 'now' then
+                return 'current_timestamp'
+            end
+        end
+    end
+    return normalized
+end
+
+local function columnTypeMatches(dialect, col, currentInfo)
+    local expected = trim(dialect.columnType(col.kind, col.opts or {}, col.autoIncrement)):lower()
+    if isPostgres() then
+        local actual = trim(currentInfo.type):lower()
+        local expectedBase, expectedArgs = expected:match('^([^%(]+)%s*%((.*)%)$')
+        expectedBase = expectedBase or expected
+        if expectedBase == 'varchar' then expectedBase = 'character varying' end
+        if expectedBase == 'timestamp' then expectedBase = 'timestamp without time zone' end
+        if expectedBase == 'float' then
+            expectedBase = (tonumber(expectedArgs) and tonumber(expectedArgs) <= 24) and 'real' or 'double precision'
+        end
+        if actual ~= expectedBase then return false end
+        if expectedBase == 'character varying' then
+            return tonumber(currentInfo.length) == tonumber(expectedArgs)
+        elseif expectedBase == 'numeric' and expectedArgs then
+            local precision, scale = expectedArgs:match('^(%d+)%s*,%s*(%d+)$')
+            return tonumber(currentInfo.precision) == tonumber(precision) and
+                   tonumber(currentInfo.scale) == tonumber(scale)
+        end
+        return true
+    end
+
+    local actual = trim(currentInfo.columnType or currentInfo.type):lower():gsub('%s+', ' ')
+    expected = expected:gsub('%s+', ' ')
+    -- MySQL/MariaDB report integer display widths that are not part of the
+    -- column's storage definition. Preserve unsigned and every other type
+    -- modifier while removing only those legacy widths.
+    local integerTypes = {'tinyint', 'smallint', 'mediumint', 'int', 'integer', 'bigint'}
+    for _, integerType in ipairs(integerTypes) do
+        if integerType ~= 'tinyint' then
+            expected = expected:gsub('^' .. integerType .. '%(%d+%)', integerType)
+            actual = actual:gsub('^' .. integerType .. '%(%d+%)', integerType)
+        end
+    end
+    if expected == 'integer' then expected = 'int' end
+    if actual == 'integer' then actual = 'int' end
+    return actual == expected
+end
+
+local function columnDefinitionMatches(dialect, col, currentInfo)
+    if not columnTypeMatches(dialect, col, currentInfo) then return false end
+    if currentInfo.nullable ~= col.nullable then return false end
+
+    local expectedDefault = normalizedDefault(
+        col.default ~= nil and dialect.formatDefault(col.kind, col.default) or nil, col.kind)
+    local actualDefault = normalizedDefault(currentInfo.default, col.kind)
+    if expectedDefault ~= actualDefault then return false end
+    return true
+end
+
+function Schema.assertColumnDefinition(tableName, columnName, kind, options, nullable, default)
+    local dialect = Database.dialect
+    local currentInfo = dialect.introspectColumn(tableName, columnName)
+    if not currentInfo then
+        error('Schema.assertColumnDefinition: missing column ' .. tableName .. '.' .. columnName, 2)
+    end
+    local col = {
+        name = columnName,
+        kind = kind,
+        opts = options or {},
+        nullable = nullable == true,
+        default = default,
+    }
+    if not columnDefinitionMatches(dialect, col, currentInfo) then
+        local expectedType = dialect.columnType(kind, options or {}, false)
+        local expectedDefault = default ~= nil and dialect.formatDefault(kind, default) or nil
+        error('Schema.assertColumnDefinition: existing column ' .. tableName .. '.' .. columnName ..
+              ' does not match the expected definition (expected type=' .. tostring(expectedType) ..
+              ', nullable=' .. tostring(nullable == true) .. ', default=' .. tostring(expectedDefault) ..
+              '; got type=' .. tostring(currentInfo.columnType or currentInfo.type) ..
+              ', nullable=' .. tostring(currentInfo.nullable) .. ', default=' ..
+              tostring(currentInfo.default) .. ')', 2)
+    end
+    return true
 end
 
 --- Modify an existing table
@@ -516,33 +673,71 @@ function Schema.table(tableName, callback)
                 table.insert(statements, stmt)
             end
         else
-            local typeStr = dialect.columnType(col.kind, col.opts, col.autoIncrement)
-            local def = q(col.name) .. ' ' .. typeStr
+            local currentInfo = dialect.introspectColumn(tableName, col.name)
+            if currentInfo then
+                if not columnDefinitionMatches(dialect, col, currentInfo) then
+                    error('Schema.table: existing column ' .. tableName .. '.' .. col.name ..
+                          ' does not match the requested definition', 2)
+                end
+            else
+                local typeStr = dialect.columnType(col.kind, col.opts, col.autoIncrement)
+                local def = q(col.name) .. ' ' .. typeStr
 
-            if not col.nullable then
-                def = def .. ' NOT NULL'
+                if not col.nullable then
+                    def = def .. ' NOT NULL'
+                end
+
+                if col.default ~= nil then
+                    def = def .. ' DEFAULT ' .. dialect.formatDefault(col.kind, col.default)
+                end
+
+                table.insert(statements, 'ALTER TABLE ' .. q(tableName) .. ' ADD COLUMN ' .. def .. ';')
             end
-
-            if col.default ~= nil then
-                def = def .. ' DEFAULT ' .. dialect.formatDefault(col.kind, col.default)
-            end
-
-            table.insert(statements, 'ALTER TABLE ' .. q(tableName) .. ' ADD COLUMN ' .. def .. ';')
         end
     end
 
     for _, idx in ipairs(blueprint.indexes) do
-        for _, stmt in ipairs(dialect.alterAddIndexStatements(tableName, idx, q)) do
-            table.insert(statements, stmt)
+        local metadata = indexMetadata(tableName, idx.name)
+        if metadata then
+            if not indexMatches(metadata, idx) then
+                error('Schema.table: existing index ' .. idx.name .. ' on ' .. tableName ..
+                      ' does not match the requested definition', 2)
+            end
+        else
+            for _, stmt in ipairs(dialect.alterAddIndexStatements(tableName, idx, q)) do
+                table.insert(statements, stmt)
+            end
         end
     end
 
     for _, fk in ipairs(blueprint.foreignKeys) do
-        local constraintName = tableName .. '_' .. fk.column .. '_foreign'
-        table.insert(statements,
-            'ALTER TABLE ' .. q(tableName) .. ' ADD CONSTRAINT ' .. q(constraintName) ..
-            ' FOREIGN KEY (' .. q(fk.column) .. ') REFERENCES ' .. q(fk.on) .. '(' .. q(fk.references) .. ')' ..
-            ' ON DELETE ' .. fk.onDelete .. ' ON UPDATE ' .. fk.onUpdate .. ';')
+        local constraintName = foreignKeyName(tableName, fk.column)
+        local constraints = foreignKeyMetadata(tableName, fk.column)
+        local existing
+        for _, constraint in ipairs(constraints) do
+            if constraint.name == constraintName then
+                existing = constraint
+                break
+            elseif constraint.referencedTable == fk.on and constraint.referencedColumn == fk.references then
+                existing = constraint
+            else
+                error('Schema.table: a different foreign key already uses ' .. tableName .. '.' .. fk.column, 2)
+            end
+        end
+        if existing then
+            local existingDelete = type(existing.onDelete) == 'string' and existing.onDelete:upper() or nil
+            local existingUpdate = type(existing.onUpdate) == 'string' and existing.onUpdate:upper() or nil
+            if existing.referencedTable ~= fk.on or existing.referencedColumn ~= fk.references or
+               existingDelete ~= fk.onDelete:upper() or existingUpdate ~= fk.onUpdate:upper() then
+                error('Schema.table: existing foreign key on ' .. tableName .. '.' .. fk.column ..
+                      ' does not match the requested target or update/delete rules', 2)
+            end
+        else
+            table.insert(statements,
+                'ALTER TABLE ' .. q(tableName) .. ' ADD CONSTRAINT ' .. q(constraintName) ..
+                ' FOREIGN KEY (' .. q(fk.column) .. ') REFERENCES ' .. q(fk.on) .. '(' .. q(fk.references) .. ')' ..
+                ' ON DELETE ' .. fk.onDelete .. ' ON UPDATE ' .. fk.onUpdate .. ';')
+        end
     end
 
     for _, sql in ipairs(statements) do
@@ -554,37 +749,198 @@ end
 function Schema.hasColumn(tableName, columnName)
     local sql = 'SELECT COUNT(*) as count FROM information_schema.COLUMNS WHERE ' ..
                 Database.dialect.tableExistsPredicate() .. ' AND TABLE_NAME = ? AND COLUMN_NAME = ?'
-    local result = Database.query(sql, {tableName, columnName})
-    return result and result[1] and (tonumber(result[1].count) or 0) > 0
+    local result = queryRows(sql, {tableName, columnName}, 'hasColumn')
+    return result[1] ~= nil and (tonumber(result[1].count) or 0) > 0
 end
 
 --- Drop a column
 function Schema.dropColumn(tableName, columnName)
+    if not Schema.hasColumn(tableName, columnName) then
+        return true
+    end
     local q = Database.dialect.quoteIdentifier
     local sql = 'ALTER TABLE ' .. q(tableName) .. ' DROP COLUMN ' .. q(columnName)
     return Database.query(sql, {})
 end
 
---- Drop a foreign key constraint (name derived by convention: table_column_foreign)
+indexMetadata = function(tableName, indexNameValue)
+    local rows
+    if isPostgres() then
+        rows = queryRows(
+            'SELECT idx.relname AS index_name, i.indisunique AS is_unique, ' ..
+            'att.attname AS column_name, key.ordinality AS seq_in_index ' ..
+            'FROM pg_class tbl JOIN pg_namespace ns ON ns.oid = tbl.relnamespace ' ..
+            'JOIN pg_index i ON i.indrelid = tbl.oid JOIN pg_class idx ON idx.oid = i.indexrelid ' ..
+            'JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS key(attnum, ordinality) ' ..
+            'ON key.ordinality <= i.indnkeyatts ' ..
+            'JOIN pg_attribute att ON att.attrelid = tbl.oid AND att.attnum = key.attnum ' ..
+            'WHERE ns.nspname = current_schema() AND tbl.relname = ? AND idx.relname = ? ' ..
+            'ORDER BY key.ordinality',
+            {tableName, indexNameValue}, 'hasIndex')
+    else
+        rows = queryRows(
+            'SELECT INDEX_NAME AS index_name, NON_UNIQUE AS non_unique, ' ..
+            'COLUMN_NAME AS column_name, SEQ_IN_INDEX AS seq_in_index ' ..
+            'FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() ' ..
+            'AND TABLE_NAME = ? AND INDEX_NAME = ? ORDER BY SEQ_IN_INDEX',
+            {tableName, indexNameValue}, 'hasIndex')
+    end
+
+    if #rows == 0 then return nil end
+    local metadata = {name = indexNameValue, unique = true, columns = {}}
+    for _, row in ipairs(rows) do
+        local unique = row.is_unique
+        if unique == nil then unique = row.IS_UNIQUE end
+        if unique ~= nil then
+            unique = unique == true or unique == 1 or unique == '1' or unique == 't' or unique == 'true'
+        else
+            local nonUnique = row.non_unique
+            if nonUnique == nil then nonUnique = row.NON_UNIQUE end
+            unique = tonumber(nonUnique) == 0
+        end
+        metadata.unique = metadata.unique and unique
+        local column = row.column_name or row.COLUMN_NAME
+        if column then metadata.columns[#metadata.columns + 1] = column end
+    end
+    return metadata
+end
+
+indexMatches = function(metadata, index)
+    if metadata.unique ~= index.unique then return false end
+    if #metadata.columns == 0 then return true end
+    if #metadata.columns ~= #index.columns then return false end
+    for position, column in ipairs(index.columns) do
+        if metadata.columns[position] ~= column then return false end
+    end
+    return true
+end
+
+foreignKeyMetadata = function(tableName, columnName)
+    local rows
+    if isPostgres() then
+        rows = queryRows(
+            'SELECT con.conname AS constraint_name, ref.relname AS referenced_table_name, ' ..
+            'ref_att.attname AS referenced_column_name, con.confdeltype AS delete_rule_code, ' ..
+            'con.confupdtype AS update_rule_code ' ..
+            'FROM pg_constraint con JOIN pg_class tbl ON tbl.oid = con.conrelid ' ..
+            'JOIN pg_namespace ns ON ns.oid = tbl.relnamespace JOIN pg_class ref ON ref.oid = con.confrelid ' ..
+            'JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS local_key(attnum, ordinality) ON true ' ..
+            'JOIN LATERAL unnest(con.confkey) WITH ORDINALITY AS ref_key(attnum, ordinality) ' ..
+            'ON ref_key.ordinality = local_key.ordinality ' ..
+            'JOIN pg_attribute local_att ON local_att.attrelid = tbl.oid AND local_att.attnum = local_key.attnum ' ..
+            'JOIN pg_attribute ref_att ON ref_att.attrelid = ref.oid AND ref_att.attnum = ref_key.attnum ' ..
+            "WHERE con.contype = 'f' AND ns.nspname = current_schema() AND tbl.relname = ? AND local_att.attname = ?",
+            {tableName, columnName}, 'foreignKeyMetadata')
+    else
+        rows = queryRows(
+            'SELECT kcu.CONSTRAINT_NAME AS constraint_name, kcu.REFERENCED_TABLE_NAME AS referenced_table_name, ' ..
+            'kcu.REFERENCED_COLUMN_NAME AS referenced_column_name, rc.DELETE_RULE AS delete_rule, ' ..
+            'rc.UPDATE_RULE AS update_rule FROM information_schema.KEY_COLUMN_USAGE kcu ' ..
+            'JOIN information_schema.REFERENTIAL_CONSTRAINTS rc ON rc.CONSTRAINT_SCHEMA = kcu.CONSTRAINT_SCHEMA ' ..
+            'AND rc.TABLE_NAME = kcu.TABLE_NAME AND rc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME ' ..
+            'WHERE kcu.TABLE_SCHEMA = DATABASE() AND kcu.TABLE_NAME = ? AND kcu.COLUMN_NAME = ? ' ..
+            'AND kcu.REFERENCED_TABLE_NAME IS NOT NULL',
+            {tableName, columnName}, 'foreignKeyMetadata')
+    end
+    local postgresRules = {
+        a = 'NO ACTION',
+        r = 'RESTRICT',
+        c = 'CASCADE',
+        n = 'SET NULL',
+        d = 'SET DEFAULT',
+    }
+    local constraints = {}
+    for _, row in ipairs(rows) do
+        local onDelete = row.delete_rule or row.DELETE_RULE
+        local onUpdate = row.update_rule or row.UPDATE_RULE
+        if isPostgres() then
+            onDelete = postgresRules[row.delete_rule_code or row.DELETE_RULE_CODE]
+            onUpdate = postgresRules[row.update_rule_code or row.UPDATE_RULE_CODE]
+        end
+        constraints[#constraints + 1] = {
+            name = row.constraint_name or row.CONSTRAINT_NAME,
+            referencedTable = row.referenced_table_name or row.REFERENCED_TABLE_NAME,
+            referencedColumn = row.referenced_column_name or row.REFERENCED_COLUMN_NAME,
+            onDelete = onDelete,
+            onUpdate = onUpdate,
+        }
+    end
+    return constraints
+end
+
+--- Drop the actual foreign key on this column. Older CREATE TABLE migrations
+--- emitted unnamed constraints, so their database-assigned name can differ
+--- from the current naming convention. When a column has multiple FKs, prefer
+--- the convention name; otherwise fail safely instead of deleting an
+--- ambiguous constraint.
 function Schema.dropForeign(tableName, columnName)
     local q = Database.dialect.quoteIdentifier
-    local constraintName = tableName .. '_' .. columnName .. '_foreign'
-    local sql = 'ALTER TABLE ' .. q(tableName) .. ' DROP FOREIGN KEY ' .. q(constraintName)
+    local expectedName = foreignKeyName(tableName, columnName)
+    local constraintNames = {}
+    for _, constraint in ipairs(foreignKeyMetadata(tableName, columnName)) do
+        if type(constraint.name) == 'string' and constraint.name ~= '' then
+            constraintNames[#constraintNames + 1] = constraint.name
+        end
+    end
+    if #constraintNames == 0 then return true end
+
+    local constraintName
+    for _, name in ipairs(constraintNames) do
+        if name == expectedName then
+            constraintName = name
+            break
+        end
+    end
+    if not constraintName and #constraintNames == 1 then
+        constraintName = constraintNames[1]
+    end
+    if not constraintName then
+        error('Schema.dropForeign: multiple foreign keys use ' .. tableName .. '.' .. columnName ..
+              ' and none matches the generated name', 2)
+    end
+
+    local sql
+    if isPostgres() then
+        sql = 'ALTER TABLE ' .. q(tableName) .. ' DROP CONSTRAINT ' .. q(constraintName)
+    else
+        sql = 'ALTER TABLE ' .. q(tableName) .. ' DROP FOREIGN KEY ' .. q(constraintName)
+    end
     return Database.query(sql, {})
 end
 
---- Drop a unique index (name derived by convention: table_column_unique)
+--- Drop the unique index derived from table and column names if it exists.
 function Schema.dropUnique(tableName, columnName)
     local q = Database.dialect.quoteIdentifier
-    local indexName = tableName .. '_' .. columnName .. '_unique'
-    local sql = 'ALTER TABLE ' .. q(tableName) .. ' DROP INDEX ' .. q(indexName)
+    local name = indexName(tableName, {columnName}, 'unique')
+    local metadata = indexMetadata(tableName, name)
+    if not metadata then return true end
+    if not metadata.unique then
+        error('Schema.dropUnique: expected unique index ' .. name .. ' on ' .. tableName, 2)
+    end
+
+    local sql
+    if isPostgres() then
+        local constraints = queryRows(
+            'SELECT con.conname AS constraint_name FROM pg_constraint con ' ..
+            'JOIN pg_class tbl ON tbl.oid = con.conrelid JOIN pg_namespace ns ON ns.oid = tbl.relnamespace ' ..
+            "WHERE ns.nspname = current_schema() AND tbl.relname = ? AND con.conname = ? AND con.contype = 'u'",
+            {tableName, name}, 'dropUnique')
+        if #constraints > 0 then
+            sql = 'ALTER TABLE ' .. q(tableName) .. ' DROP CONSTRAINT ' .. q(name)
+        else
+            sql = 'DROP INDEX ' .. q(name)
+        end
+    else
+        sql = 'ALTER TABLE ' .. q(tableName) .. ' DROP INDEX ' .. q(name)
+    end
     return Database.query(sql, {})
 end
 
---- Drop foreign key constraint, unique index, and column for a foreignId column
+--- Drop the FK first because it may depend on the supporting index, then the
+--- convention-named unique index if present, then the column.
 function Schema.dropForeignId(tableName, columnName)
-    Schema.dropUnique(tableName, columnName)
     Schema.dropForeign(tableName, columnName)
+    Schema.dropUnique(tableName, columnName)
     Schema.dropColumn(tableName, columnName)
 end
 

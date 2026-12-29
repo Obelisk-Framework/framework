@@ -10,6 +10,60 @@
 --- onServer handles something the server sent (registered on the client).
 Obelisk = {}
 
+local readiness = { state = 'pending', callbacks = {} }
+
+local function invokeReadinessCallback(callback, ready, reason)
+    local ok, err = pcall(callback, ready, reason)
+    if not ok then
+        print('[Obelisk] readiness callback failed: ' .. tostring(err))
+    end
+end
+
+--- Whether full framework startup has completed successfully on this side.
+--- @return boolean
+function Obelisk.isReady()
+    return readiness.state == 'ready'
+end
+
+--- Run after full framework startup. If startup is pending, callback is queued;
+--- if startup already completed or failed, callback runs immediately.
+--- Callback receives (ready, failureReason). Consumer callback errors are logged.
+--- @param callback fun(ready: boolean, failureReason: string|nil)
+function Obelisk.ready(callback)
+    if type(callback) ~= 'function' then
+        error('Obelisk.ready requires a callback', 2)
+    end
+
+    if readiness.state == 'pending' then
+        table.insert(readiness.callbacks, callback)
+        return
+    end
+
+    invokeReadinessCallback(callback, readiness.state == 'ready', readiness.failure)
+end
+
+local function settleReadiness(state, reason)
+    if readiness.state ~= 'pending' then return false end
+
+    readiness.state = state
+    readiness.failure = reason
+    local callbacks = readiness.callbacks
+    readiness.callbacks = {}
+    for _, callback in ipairs(callbacks) do
+        invokeReadinessCallback(callback, state == 'ready', reason)
+    end
+    return true
+end
+
+-- Bootstrap-only completion hooks. Consumer code should use ready()/isReady().
+function Obelisk._markReady()
+    return settleReadiness('ready')
+end
+
+function Obelisk._markFailed(reason)
+    return settleReadiness('failed', tostring(reason or 'framework startup failed'))
+end
+
 local isServer = IsDuplicityVersion()
 
 --- Trigger a local, same-side event (no networking).

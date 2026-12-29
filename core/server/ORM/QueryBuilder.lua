@@ -572,6 +572,14 @@ function QueryBuilder:get()
     return models
 end
 
+--- Compatibility alias for plugins that still call the older explicit sync
+--- name. QueryBuilder:get() has always been synchronous; new code should use
+--- get() and async callers should use getAsync().
+--- @return table
+function QueryBuilder:getSync()
+    return self:get()
+end
+
 --- Execute the query and return results (async)
 --- @param callback function
 function QueryBuilder:getAsync(callback)
