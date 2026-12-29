@@ -1739,6 +1739,38 @@ test('parseConnectionString: postgres scheme defaults port 5432', function()
     eq(cfg.port, 5432)
 end)
 
+test('parseConnectionString: percent-encoded credential delimiters are decoded after parsing', function()
+    local cfg = Database.parseConnectionString('mysql://app%40service:p%3A%2F%2Fss%40word@db:3307/fivem')
+    eq(cfg.user, 'app@service')
+    eq(cfg.password, 'p://ss@word')
+    eq(cfg.host, 'db')
+    eq(cfg.port, 3307)
+end)
+
+test('parseConnectionString: an empty password overrides the configured fallback', function()
+    local originalConfig, originalDialect = Database.config, Database.dialect
+    local originalConnector, originalGetConvar = Database.connector, _G.GetConvar
+    local originalGetConvarInt, originalGetResourceState = _G.GetConvarInt, _G.GetResourceState
+    Database.config = {
+        host = 'old-db', port = 3306, user = 'old-user', password = 'fallback',
+        database = 'old-db-name', driver = 'mysql', charset = 'utf8mb4',
+    }
+    _G.GetConvar = function(name, default)
+        if name == 'mysql_connection_string' then return 'mysql://app:@db/fivem' end
+        return default
+    end
+    _G.GetConvarInt = function(_, default) return default end
+    _G.GetResourceState = function(name) return name == 'oxmysql' and 'started' or 'stopped' end
+
+    local ok = Database.init()
+    local passwordAfterInit = Database.config.password
+
+    Database.config, Database.dialect, Database.connector = originalConfig, originalDialect, originalConnector
+    _G.GetConvar, _G.GetConvarInt, _G.GetResourceState = originalGetConvar, originalGetConvarInt, originalGetResourceState
+    truthy(ok, 'init should preserve the normal MySQL connector path')
+    eq(passwordAfterInit, '', 'an explicit empty URI password must not leave the fallback configured')
+end)
+
 test('Database.init: db_driver convar wins over connection-string scheme', function()
     local originalConvar, originalConnStr = _G.GetConvar, nil
     _G.GetConvar = function(name, default)
