@@ -36,6 +36,8 @@ local function falsy(v, msg)
     if v then error(msg or 'expected a falsy value', 2) end
 end
 
+local translatedPlayer = dofile(scriptDir .. 'support/translated_player.lua')(ROOT)
+
 local function withFakeDb(fn)
     local tables = {}
     local original = QueryBuilder
@@ -233,6 +235,48 @@ test('withinDistance: uses PlayerService position and shared distance checks', f
     eq(allowed, false)
     eq(reason, 'Player is unavailable')
     _G.PlayerService = originalPlayerService
+end)
+
+test('check and checkSync: translate policy defaults and preserve custom reasons', function()
+    local scenarios = {
+        {
+            name = 'policy denial',
+            validator = function() return false end,
+            expected = 'Zugriff durch Richtlinie verweigert',
+        },
+        {
+            name = 'validator error',
+            validator = function() error('validator failed') end,
+            expected = 'Richtlinienprüfung fehlgeschlagen',
+        },
+        {
+            name = 'custom denial',
+            validator = function() return false, 'Benutzerdefinierter Grund' end,
+            expected = 'Benutzerdefinierter Grund',
+        },
+    }
+
+    for _, method in ipairs({ 'check', 'checkSync' }) do
+        for _, scenario in ipairs(scenarios) do
+            local actualAllowed, actualReason
+            withFakeDb(function()
+                PolicyService.register('test_denial', scenario.validator)
+                PolicyService.attach('action', 'test_denial', 'test_denial', {})
+                local player = translatedPlayer('de')
+
+                if method == 'check' then
+                    PolicyService.check(player, 'action', 'test_denial', function(allowed, reason)
+                        actualAllowed, actualReason = allowed, reason
+                    end)
+                else
+                    actualAllowed, actualReason = PolicyService.checkSync(player, 'action', 'test_denial')
+                end
+            end)
+
+            eq(actualAllowed, false, method .. ' ' .. scenario.name .. ' denied')
+            eq(actualReason, scenario.expected, method .. ' ' .. scenario.name .. ' reason')
+        end
+    end
 end)
 
 --------------------------------------------------------------------------------

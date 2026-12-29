@@ -155,14 +155,14 @@ function PolicyService.check(player, resourceType, resourceId, callback)
 
         if not success then
             print('[PolicyService] Error in policy ' .. attachment.policyId .. ': ' .. tostring(allowed))
-            callback(false, 'Policy check failed')
+            callback(false, player:_('core.policy_check_failed'))
             return
         end
 
         if not allowed then
             -- Policy failed - abort
             print('[PolicyService] Policy ' .. attachment.policyId .. ' denied access for player ' .. player:getSource())
-            callback(false, reason or 'Access denied by policy')
+            callback(false, reason or player:_('core.policy_denied'))
             return
         end
 
@@ -208,11 +208,11 @@ function PolicyService.checkSync(player, resourceType, resourceId, recheck)
 
             if not success then
                 print('[PolicyService] Error in policy ' .. attachment.policyId .. ': ' .. tostring(allowed))
-                return false, 'Policy check failed'
+                return false, player:_('core.policy_check_failed')
             end
 
             if not allowed then
-                return false, reason or 'Access denied by policy'
+                return false, reason or player:_('core.policy_denied')
             end
         end
     end

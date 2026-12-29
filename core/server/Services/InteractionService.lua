@@ -321,8 +321,8 @@ function InteractionService.use(player, interactionId)
         if not allowed then
             NotificationService.notify(player, {
                 type = 'error',
-                title = 'Access Denied',
-                description = reason or 'You cannot use this interaction'
+                title = player:_('core.access_denied_title'),
+                description = reason or player:_('core.interaction_denied')
             })
             return
         end

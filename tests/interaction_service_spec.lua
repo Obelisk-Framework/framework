@@ -51,6 +51,8 @@ local function eq(actual, expected, msg)
     end
 end
 
+local translatedPlayer = dofile(scriptDir .. 'support/translated_player.lua')(ROOT)
+
 --- Resets InteractionService's module-level state between tests (it's a
 --- global singleton, so state would otherwise leak across test cases).
 local function withFreshState(fn)
@@ -71,7 +73,10 @@ local function withFreshState(fn)
 end
 
 local function playerAt(source, x, y, z)
-    local player = { getSource = function() return source end }
+    local player = {
+        getSource = function() return source end,
+        _ = function(_, key) return key end,
+    }
     activePlayers[source] = player
     positionsByPed[source + 1000] = { x = x, y = y, z = z }
     return player
@@ -405,6 +410,36 @@ test('use: rejects an interaction changed while policy check is pending', functi
             eq(hookCount, 0, case.name .. ': stale interaction dispatched hook')
         end)
     end
+end)
+
+test('use: localizes default denial and preserves custom reason', function()
+    local originalRegistry = InteractionService.registry
+    local originalPolicyService, originalNotificationService = PolicyService, NotificationService
+    local originalGetPlayerPed, originalGetEntityCoords = GetPlayerPed, GetEntityCoords
+    local denialReason, notifications = nil, {}
+
+    PolicyService = { check = function(_, _, _, callback) callback(false, denialReason) end }
+    NotificationService = { notify = function(_, notification) notifications[#notifications + 1] = notification end }
+    GetPlayerPed = function(source) return source end
+    GetEntityCoords = function() return { x = 0, y = 0, z = 0 } end
+    InteractionService.registry = {
+        [1] = { enabled = true, x = 0, y = 0, z = 0, range = 2, dbInteractionId = 1 },
+    }
+
+    local player = translatedPlayer('de')
+    activePlayers[player:getSource()] = player
+    positionsByPed[player:getSource()] = { x = 0, y = 0, z = 0 }
+    InteractionService.use(player, 1)
+    eq(notifications[1].title, 'Zugriff verweigert')
+    eq(notifications[1].description, 'Du kannst diese Interaktion nicht verwenden')
+
+    denialReason = 'You need a key'
+    InteractionService.use(player, 1)
+    eq(notifications[2].description, 'You need a key')
+
+    InteractionService.registry = originalRegistry
+    PolicyService, NotificationService = originalPolicyService, originalNotificationService
+    GetPlayerPed, GetEntityCoords = originalGetPlayerPed, originalGetEntityCoords
 end)
 
 for _, t in ipairs(tests) do

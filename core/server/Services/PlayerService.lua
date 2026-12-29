@@ -7,6 +7,14 @@ PlayerService.registry = {} -- source(number) -> Player
 local Player = {}
 Player.__index = Player
 
+local LOCALE_KVP_PREFIX = 'obelisk:locale:'
+
+local function localeKvpKey(player)
+    local license = player:getIdentifier('license')
+    if type(license) ~= 'string' or license == '' then return nil end
+    return LOCALE_KVP_PREFIX .. license
+end
+
 local IDENTIFIER_TYPES = { 'license', 'discord', 'steam', 'fivem', 'ip' }
 
 function Player.new(source)
@@ -18,6 +26,7 @@ function Player.new(source)
         source = source,
         name = GetPlayerName(source),
         identifiers = identifiers,
+        locale = nil,
         account = nil,   -- set by the Account-link follow-up spec
         character = nil, -- set by the Character-link follow-up spec
     }, Player)
@@ -32,6 +41,49 @@ end
 --- @return string|nil
 function Player:getIdentifier(identifierType)
     return self.identifiers[identifierType]
+end
+
+--- Return this player's explicit locale, without server/default fallback.
+function Player:getLocale()
+    local key = localeKvpKey(self)
+    if key then
+        return Translations.normalizeLocale(GetResourceKvpString(key))
+    end
+    return self.locale
+end
+
+--- Return the explicit locale, server locale, or English in that order.
+function Player:getEffectiveLocale()
+    return self:getLocale() or Translations.getServerLocale() or 'en'
+end
+
+--- Persist an account locale by stable license identifier; nil clears it.
+function Player:setLocale(locale)
+    if locale ~= nil then
+        locale = Translations.normalizeLocale(locale)
+        if not locale then return false, 'invalid_locale' end
+    end
+
+    local key = localeKvpKey(self)
+    if key then
+        if locale then
+            SetResourceKvp(key, locale)
+        else
+            DeleteResourceKvp(key)
+        end
+    else
+        self.locale = locale
+    end
+
+    if TranslationsService then
+        TranslationsService.syncPlayer(self)
+    end
+    return true
+end
+
+--- Translate in this player's effective locale without ambient player context.
+function Player:_(key, params)
+    return Translations._(key, params, self:getEffectiveLocale())
 end
 
 --- @return string

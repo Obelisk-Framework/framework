@@ -20,10 +20,22 @@ local function truthy(v, msg)
     if not v then error(msg or 'expected a truthy value', 2) end
 end
 
+local localeKvp = {}
+_G.GetResourceKvpString = function(key) return localeKvp[key] end
+_G.SetResourceKvp = function(key, value) localeKvp[key] = value end
+_G.DeleteResourceKvp = function(key) localeKvp[key] = nil end
+
 local function freshPlayerService()
+    localeKvp = {}
     _G.IsDuplicityVersion = function() return true end
     _G.Obelisk = nil
     _G.PlayerService = nil
+    _G.Translations = nil
+    dofile(ROOT .. '/core/shared/Translations.lua')
+    local syncedPlayers = {}
+    _G.TranslationsService = {
+        syncPlayer = function(player) syncedPlayers[#syncedPlayers + 1] = player end,
+    }
     dofile(ROOT .. '/core/shared/Obelisk.lua')
     -- PlayerService's playerJoining handler calls SpawnManagerService.markConnecting;
     -- stub it since these tests don't assert on SpawnManagerService behavior.
@@ -43,7 +55,7 @@ local function freshPlayerService()
     Obelisk.on = function(name, fn) handlers[name] = fn; realOn(name, fn) end
     Obelisk.onClient = function() error('PlayerService must not register a handshake receiver') end
     dofile(ROOT .. '/core/server/Services/PlayerService.lua')
-    return PlayerService, handlers
+    return PlayerService, handlers, syncedPlayers
 end
 
 test('get: returns nil before playerJoining fires', function()
@@ -121,6 +133,39 @@ test('Player:emit forwards to Obelisk.emitClient with self as the player', funct
     eq(captured[1], 'foo:bar')
     eq(captured[2], 3)
     eq(captured[3], 'x')
+end)
+
+test('Player locale persists by stable license and nil clears to server default', function()
+    local PlayerService, handlers, syncedPlayers = freshPlayerService()
+    _G.source = 7
+    handlers['playerJoining']()
+    _G.source = nil
+
+    local player = PlayerService.get(7)
+    eq(player:getLocale(), nil)
+    eq(player:getEffectiveLocale(), 'en')
+    eq(player:setLocale('fr_CA'), true)
+    eq(player:getLocale(), 'fr-ca')
+    eq(localeKvp['obelisk:locale:license:fake-7'], 'fr-ca')
+    eq(syncedPlayers[1], player)
+
+    _G.source = 7
+    handlers['playerDropped']()
+    handlers['playerJoining']()
+    _G.source = nil
+    local reconnected = PlayerService.get(7)
+    eq(reconnected:getLocale(), 'fr-ca', 'locale survives player/session recreation')
+
+    Translations.serverLocale = 'de'
+    eq(reconnected:setLocale(nil), true)
+    eq(reconnected:getLocale(), nil)
+    eq(localeKvp['obelisk:locale:license:fake-7'], nil)
+    eq(reconnected:getEffectiveLocale(), 'de')
+    eq(syncedPlayers[2], reconnected)
+
+    Translations.serverLocale = nil
+    eq(reconnected:getEffectiveLocale(), 'en')
+    eq(reconnected:setLocale('not a locale'), false)
 end)
 
 --------------------------------------------------------------------------------
