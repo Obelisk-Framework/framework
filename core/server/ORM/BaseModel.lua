@@ -429,52 +429,55 @@ end
 
 local function assertOutsideTransaction(operation)
     if Database.inTransaction() then
-        error('[ORM] BaseModel:' .. operation .. ' is not supported inside Database.transaction; use a model query update/delete.', 3)
+        local message = '[ORM] BaseModel:' .. operation .. ' is not supported inside Database.transaction; use a model query update/delete.'
+        Database.abortCurrentTransaction(message)
+        error(message, 3)
     end
+end
+
+local function transactionGuardError(message)
+    Database.abortCurrentTransaction(message)
+    error(message, 3)
 end
 
 local function deferInstanceUpdate(instance, attributes, options)
     if not instance.exists then
-        error('[ORM] BaseModel:update cannot create a model inside Database.transaction; use tx:add if no insert id is needed.', 3)
+        transactionGuardError('[ORM] BaseModel:update cannot create a model inside Database.transaction; use tx:add if no insert id is needed.')
     end
 
     local updateAttributes = instance:copyTable(attributes)
     local primaryKey = instance.attributes[instance.primaryKey]
     if updateAttributes[instance.primaryKey] ~= nil and updateAttributes[instance.primaryKey] ~= primaryKey then
-        error('[ORM] BaseModel:update cannot change a primary key inside Database.transaction.', 3)
+        transactionGuardError('[ORM] BaseModel:update cannot change a primary key inside Database.transaction.')
     end
     if instance.timestamps then
         updateAttributes.updated_at = Database.now()
     end
 
-    local result, status
     if next(updateAttributes) == nil then
         if options and options.expectedAffectedRows ~= nil then
-            error('[ORM] expectedAffectedRows cannot guard an empty model update.', 3)
+            transactionGuardError('[ORM] expectedAffectedRows cannot guard an empty model update.')
         end
-        result, status = nil, 'deferred'
     else
-        result, status = instance:newQuery()
+        instance:newQuery()
             :where(instance.primaryKey, primaryKey)
             :update(instance:encodeJsonCasts(updateAttributes), options)
     end
 
-    if status == 'deferred' then
-        Database.afterCommit(function()
-            local before = instance:copyTable(instance.original)
-            for key, value in pairs(updateAttributes) do
-                instance.attributes[key] = value
-                instance.original[key] = type(value) == 'table' and instance:copyTable(value) or value
-            end
-            instance:dispatchHooks('afterSave', {
-                action = 'update',
-                before = before,
-                after = instance:copyTable(instance.attributes),
-            })
-        end)
-    end
+    Database.afterCommit(function()
+        local before = instance:copyTable(instance.original)
+        for key, value in pairs(updateAttributes) do
+            instance.attributes[key] = value
+            instance.original[key] = type(value) == 'table' and instance:copyTable(value) or value
+        end
+        instance:dispatchHooks('afterSave', {
+            action = 'update',
+            before = before,
+            after = instance:copyTable(instance.attributes),
+        })
+    end)
 
-    return result, status
+    return nil, 'deferred'
 end
 
 --- Save synchronously
@@ -547,15 +550,13 @@ function BaseModel:delete(options)
 
     if Database.inTransaction() then
         local primaryKey = self.attributes[self.primaryKey]
-        local result, status = self:newQuery():where(self.primaryKey, primaryKey):delete(options)
-        if status == 'deferred' then
-            Database.afterCommit(function()
-                local before = self:copyTable(self.attributes)
-                self.exists = false
-                self:dispatchHooks('afterDelete', { before = before })
-            end)
-        end
-        return result, status
+        self:newQuery():where(self.primaryKey, primaryKey):delete(options)
+        Database.afterCommit(function()
+            local before = self:copyTable(self.attributes)
+            self.exists = false
+            self:dispatchHooks('afterDelete', { before = before })
+        end)
+        return nil, 'deferred'
     end
 
     local pk = self.attributes[self.primaryKey]

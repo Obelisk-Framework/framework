@@ -672,7 +672,7 @@ end
 --- Update data (sync)
 --- @param data table Key-value pairs
 --- @param options table|nil Transaction options, including expectedAffectedRows
---- @return number|nil affectedRows; nil, 'deferred' inside Database.transaction
+--- @return number affectedRows
 function QueryBuilder:update(data, options)
     local sql, values = self:buildUpdateSql(data)
     return Database.update(sql, values, options)
@@ -717,7 +717,7 @@ end
 
 --- Delete records (sync)
 --- @param options table|nil Transaction options, including expectedAffectedRows
---- @return number|nil affectedRows; nil, 'deferred' inside Database.transaction
+--- @return number affectedRows
 function QueryBuilder:delete(options)
     local sql = self:buildDeleteSql()
     return Database.update(sql, self.params, options)

@@ -69,8 +69,10 @@ The runner exits non-zero if any test fails, so it works in CI.
 - `BaseModel:createSync` — `created_at` / `updated_at` are written as
   `DATETIME`-formatted strings
 
-`tests/database_transaction_spec.lua` covers native transaction batches,
-affected-row guards, confirmed outcomes, and ambiguous failures without replay.
+`tests/database_transaction_spec.lua` covers interactive transaction sessions,
+read-your-writes, affected-row guards, confirmed outcomes, and ambiguous
+failures without replay. It also preserves native batch adapter coverage for
+`Database.commitTransaction()`.
 
 The migration and startup regression specs verify that all tracked core
 migrations are registered, plugin streams merge chronologically, migration
