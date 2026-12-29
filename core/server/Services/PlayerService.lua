@@ -107,6 +107,17 @@ function PlayerService.get(source)
     return PlayerService.registry[source]
 end
 
+--- @param player Player
+--- @return vector3|nil coords, number|nil ped, number|nil source
+function PlayerService.getPosition(player)
+    if not player or type(player.getSource) ~= 'function' then return nil end
+    local source = player:getSource()
+    if PlayerService.get(source) ~= player then return nil end
+    local ped = GetPlayerPed(source)
+    if not ped or ped == 0 then return nil end
+    return GetEntityCoords(ped), ped, source
+end
+
 Obelisk.on('playerJoining', function()
     local source = source
     PlayerService.registry[source] = Player.new(source)

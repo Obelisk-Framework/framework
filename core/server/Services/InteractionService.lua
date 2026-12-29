@@ -196,15 +196,6 @@ function InteractionService.setEnabledByDbId(dbId, enabled)
     end
 end
 
-local function playerPosition(player)
-    if not player or type(player.getSource) ~= 'function' then return nil end
-    local source = player:getSource()
-    if not PlayerService or PlayerService.get(source) ~= player then return nil end
-    local ped = GetPlayerPed(source)
-    if not ped or ped == 0 then return nil end
-    return GetEntityCoords(ped), ped, source
-end
-
 local function activeCharacterId(source)
     if CharacterService and type(CharacterService.getActiveCharacterId) == 'function' then
         return CharacterService.getActiveCharacterId(source)
@@ -212,11 +203,10 @@ local function activeCharacterId(source)
     return nil
 end
 
-local function inRange(coords, interaction)
+local function interactionInRange(coords, interaction)
     if not coords or not interaction or not interaction.enabled then return false end
     local range = interaction.range or 2.0
-    local dx, dy, dz = coords.x - interaction.x, coords.y - interaction.y, coords.z - interaction.z
-    return dx * dx + dy * dy + dz * dz <= (range + 1.0) ^ 2
+    return WithinDistancePolicy.isWithinDistance(coords, interaction, range + 1.0)
 end
 
 local function matchesOption(interaction, key, value)
@@ -238,7 +228,7 @@ local function findNearbyInteraction(coords, actionId, optionKey, optionValue, l
         if not liveId or liveId < 1 or liveId % 1 ~= 0 then return nil end
         local interaction = InteractionService.registry[liveId]
         if interaction and interaction.id == liveId and interaction.action == actionId
-            and matchesOption(interaction, optionKey, optionValue) and inRange(coords, interaction) then
+            and matchesOption(interaction, optionKey, optionValue) and interactionInRange(coords, interaction) then
             return interaction
         end
         return nil
@@ -246,7 +236,7 @@ local function findNearbyInteraction(coords, actionId, optionKey, optionValue, l
     local best, bestDistance
     for id, interaction in pairs(InteractionService.registry) do
         if interaction.id == id and interaction.action == actionId and matchesOption(interaction, optionKey, optionValue)
-            and inRange(coords, interaction) then
+            and interactionInRange(coords, interaction) then
             local dx, dy, dz = coords.x - interaction.x, coords.y - interaction.y, coords.z - interaction.z
             local distanceSquared = dx * dx + dy * dy + dz * dz
             if not bestDistance or distanceSquared < bestDistance or (distanceSquared == bestDistance and id < best.id) then
@@ -276,7 +266,7 @@ function InteractionService.authorize(player, actionId, optionKey, optionValue, 
     end
     if optionKey == nil and optionValue ~= nil then return false, 'Invalid interaction target' end
 
-    local coords, initialPed, source = playerPosition(player)
+    local coords, initialPed, source = PlayerService.getPosition(player)
     if not coords then return false, 'Player is unavailable' end
     local initialCharacterId = activeCharacterId(source)
     local interaction = findNearbyInteraction(coords, actionId, optionKey, optionValue, liveId)
@@ -293,13 +283,13 @@ function InteractionService.authorize(player, actionId, optionKey, optionValue, 
     end
 
     local finalPed
-    coords, finalPed = playerPosition(player)
+    coords, finalPed = PlayerService.getPosition(player)
     if InteractionService.registry[interaction.id] ~= interaction
         or interaction.action ~= actionId
         or not matchesOption(interaction, optionKey, optionValue)
         or not coords or finalPed ~= initialPed
         or activeCharacterId(source) ~= initialCharacterId
-        or not inRange(coords, interaction) then
+        or not interactionInRange(coords, interaction) then
         return false, 'Interaction access changed'
     end
     return true, interaction
@@ -321,7 +311,7 @@ function InteractionService.use(player, interactionId)
         return
     end
 
-    if not inRange(playerPosition(player), interaction) then
+    if not interactionInRange(PlayerService.getPosition(player), interaction) then
         print('[InteractionService] Player too far from interaction: ' .. interactionId)
         return
     end
@@ -337,7 +327,7 @@ function InteractionService.use(player, interactionId)
             return
         end
 
-        if InteractionService.registry[interactionId] ~= interaction or not inRange(playerPosition(player), interaction) then
+        if InteractionService.registry[interactionId] ~= interaction or not interactionInRange(PlayerService.getPosition(player), interaction) then
             print('[InteractionService] Interaction changed before use: ' .. tostring(interactionId))
             return
         end
