@@ -41,7 +41,7 @@ export function _(key, params = {}) {
   const template = typeof message === 'string' ? message : translationKey
   const values = params && typeof params === 'object' ? params : {}
 
-  return template.replace(/\{([^{}]+)\}/g, (placeholder, name) => {
+  return template.replace(/\{([a-zA-Z0-9_.-]+)\}/g, (placeholder, name) => {
     if (!Object.prototype.hasOwnProperty.call(values, name)) return placeholder
     return String(values[name])
   })
