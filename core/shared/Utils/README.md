@@ -37,7 +37,7 @@ whose iteration order is unspecified.
 ```lua
 local defaults = { enabled = true }
 local overrides = Table.merge(defaults, { enabled = false })
-local detached = Table.deepCopy(settings)
+local detached = Table.deepCopy(overrides)
 ```
 
 ## String
