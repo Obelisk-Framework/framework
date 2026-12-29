@@ -21,7 +21,8 @@ assert(type(HasAttributes) == 'table', '[ORM] HasAttributes.lua must load before
 local HOOK_NAMES = { afterSave = true, afterDelete = true }
 
 BaseModel = {}
-BaseModel.__index = function(instance, key)
+local function modelIndex(instance, key)
+    local class = getmetatable(instance) or BaseModel
     local attrs = rawget(instance, 'attributes')
     if attrs and attrs[key] ~= nil then
         return attrs[key]
@@ -34,11 +35,12 @@ BaseModel.__index = function(instance, key)
     if loaded and loaded[key] then
         return nil
     end
-    if BaseModel.__relationDefs[key] then
-        return HasRelationships.resolveRelation(BaseModel, instance, key)
+    if class.__relationDefs[key] then
+        return HasRelationships.resolveRelation(class, instance, key)
     end
-    return BaseModel[key]
+    return class[key]
 end
+BaseModel.__index = modelIndex
 
 --- Model configuration (override in child classes)
 BaseModel.table = nil
@@ -62,6 +64,33 @@ local function newInstance(class, attributes)
     return instance
 end
 
+local function configureInstance(instance, class, includeAttributeMetadata)
+    instance.table = class.table
+    instance.primaryKey = class.primaryKey
+    instance.timestamps = class.timestamps
+
+    if includeAttributeMetadata then
+        instance.fillable = class.fillable
+        instance.hidden = class.hidden
+        instance.casts = class.casts
+    end
+
+    return instance
+end
+
+local function initializeHooks(class)
+    class.__hookDefs = { afterSave = {}, afterDelete = {} }
+    class.hooks = setmetatable({}, {
+        __index = function(_, key)
+            assert(HOOK_NAMES[key], ("unknown hook %q"):format(key))
+            return function(_, fn)
+                assert(type(fn) == 'function', ("hook %q must be a function"):format(key))
+                table.insert(class.__hookDefs[key], fn)
+            end
+        end,
+    })
+end
+
 --- Create a new model instance
 --- @param attributes table
 --- @return BaseModel
@@ -77,56 +106,20 @@ end
 function BaseModel:extend(tableName)
     local child = {}
     HasRelationships.initializeClass(child, self)
-
-    child.__index = function(instance, key)
-        local attrs = rawget(instance, 'attributes')
-        if attrs and attrs[key] ~= nil then
-            return attrs[key]
-        end
-        local rels = rawget(instance, 'relations')
-        if rels and rels[key] ~= nil then
-            return rels[key]
-        end
-        local loaded = rawget(instance, '__loaded')
-        if loaded and loaded[key] then
-            return nil
-        end
-        if child.__relationDefs[key] then
-            return HasRelationships.resolveRelation(child, instance, key)
-        end
-        return child[key]
-    end
+    child.__index = modelIndex
     setmetatable(child, { __index = self })
 
     if tableName then
         child.table = tableName
     end
 
-    child.__hookDefs = { afterSave = {}, afterDelete = {} }
-    child.hooks = setmetatable({}, {
-        __index = function(_, key)
-            assert(HOOK_NAMES[key], ("unknown hook %q"):format(key))
-            return function(_, fn)
-                assert(type(fn) == 'function', ("hook %q must be a function"):format(key))
-                table.insert(child.__hookDefs[key], fn)
-            end
-        end,
-    })
+    initializeHooks(child)
 
     --- Create a new instance of the child model
     --- @param attributes table
     --- @return table
     function child.new(attributes)
-        local instance = newInstance(child, attributes)
-
-        instance.table = child.table
-        instance.primaryKey = child.primaryKey
-        instance.timestamps = child.timestamps
-        instance.fillable = child.fillable
-        instance.hidden = child.hidden
-        instance.casts = child.casts
-
-        return instance
+        return configureInstance(newInstance(child, attributes), child, true)
     end
 
     return child
@@ -164,23 +157,13 @@ end
 --- populated via `class.hooks` below. Each `extend()`'d child gets its
 --- own fresh lists (see extend()) -- hooks registered on one model never
 --- fire for another, unlike relations there's no inheritance story here.
-BaseModel.__hookDefs = { afterSave = {}, afterDelete = {} }
-
 --- `Model.hooks:afterSave(fn)` / `Model.hooks:afterDelete(fn)` register a
 --- lifecycle callback, mirroring the `Model.relations:name()` registration
 --- surface. Colon-call `hooks:afterSave(fn)` desugars to
 --- `hooks.afterSave(hooks, fn)`; since no `afterSave`/`afterDelete` key is
 --- ever set directly, `__index` synthesizes a registrar closure per key
 --- rather than declaring two near-identical named functions.
-BaseModel.hooks = setmetatable({}, {
-    __index = function(_, key)
-        assert(HOOK_NAMES[key], ("unknown hook %q"):format(key))
-        return function(_, fn)
-            assert(type(fn) == 'function', ("hook %q must be a function"):format(key))
-            table.insert(BaseModel.__hookDefs[key], fn)
-        end
-    end,
-})
+initializeHooks(BaseModel)
 
 --- Run every hook registered for `event` on this instance's class, in
 --- registration order. Hook errors are caught and logged, never
@@ -245,15 +228,9 @@ end
 --- @return BaseModel
 function BaseModel:newFromQuery(attributes)
     attributes = self:decodeJsonCasts(attributes)
-    local instance = self.new(attributes)
+    local instance = configureInstance(self.new(attributes), self, true)
     instance.exists = true
     instance:syncOriginal()
-    instance.table = self.table
-    instance.primaryKey = self.primaryKey
-    instance.timestamps = self.timestamps
-    instance.fillable = self.fillable
-    instance.hidden = self.hidden
-    instance.casts = self.casts
     return instance
 end
 
@@ -261,10 +238,7 @@ end
 --- @param attributes table
 --- @return BaseModel
 function BaseModel:create(attributes)
-    local instance = self.new(attributes)
-    instance.table = self.table
-    instance.primaryKey = self.primaryKey
-    instance.timestamps = self.timestamps
+    local instance = configureInstance(self.new(attributes), self, false)
     instance:save()
     return instance
 end
@@ -314,11 +288,7 @@ function BaseModel:firstOrNew(attributes, values)
         return found
     end
 
-    local instance = self.new(mergeAttributes(attributes, values))
-    instance.table = self.table
-    instance.primaryKey = self.primaryKey
-    instance.timestamps = self.timestamps
-    return instance
+    return configureInstance(self.new(mergeAttributes(attributes, values)), self, false)
 end
 
 --- Find the first model matching `attributes`, or create and save one from
