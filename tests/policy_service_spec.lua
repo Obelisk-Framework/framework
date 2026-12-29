@@ -14,6 +14,7 @@ dofile(ROOT .. '/core/server/ORM/BaseModel.lua')
 dofile(ROOT .. '/core/server/Models/ActionPolicy.lua')
 dofile(ROOT .. '/core/server/Models/InteractionPolicy.lua')
 dofile(ROOT .. '/core/server/Services/PolicyService.lua')
+dofile(ROOT .. '/core/server/Policies/WithinDistancePolicy.lua')
 
 local makeFakeQueryBuilderModule = dofile(scriptDir .. 'support/fake_query_builder.lua')
 
@@ -206,6 +207,32 @@ test('checkSync: recheck skips only cooldown and still runs access policies', fu
         eq(accessCalls, 2)
         eq(cooldownCalls, 1)
     end)
+end)
+
+test('withinDistance: uses PlayerService position and shared distance checks', function()
+    local originalPlayerService = _G.PlayerService
+    local player = { getSource = function() return 7 end }
+    local observedPlayer
+    _G.PlayerService = {
+        getPosition = function(currentPlayer)
+            observedPlayer = currentPlayer
+            return { x = 0, y = 0, z = 0 }, 107, 7
+        end,
+    }
+    local validator = PolicyService.registry.withinDistance.validator
+    local allowed = validator(player, {}, { coords = { x = 3, y = 4, z = 0 } })
+    eq(allowed, true)
+    eq(observedPlayer, player)
+
+    allowed = validator(player, {}, { coords = { x = 3.01, y = 4, z = 0 } })
+    eq(allowed, false)
+
+    _G.PlayerService = { getPosition = function() return nil end }
+    local reason
+    allowed, reason = validator(player, {}, { coords = { x = 0, y = 0, z = 0 } })
+    eq(allowed, false)
+    eq(reason, 'Player is unavailable')
+    _G.PlayerService = originalPlayerService
 end)
 
 --------------------------------------------------------------------------------

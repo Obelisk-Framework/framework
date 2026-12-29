@@ -19,7 +19,19 @@ local activePlayers, positionsByPed = {}, {}
 local pedsBySource, charactersBySource = {}, {}
 _G.GetPlayerPed = function(source) return pedsBySource[source] or source + 1000 end
 _G.GetEntityCoords = function(ped) return positionsByPed[ped] end
-_G.PlayerService = { get = function(source) return activePlayers[source] end }
+_G.PlayerService = {
+    get = function(source) return activePlayers[source] end,
+    getPosition = function(player)
+        if not player or activePlayers[player:getSource()] ~= player then return nil end
+        local source = player:getSource()
+        local ped = GetPlayerPed(source)
+        if not ped or ped == 0 then return nil end
+        return GetEntityCoords(ped), ped, source
+    end,
+}
+_G.PolicyService = { register = function() end }
+_G.WithinDistancePolicy = nil
+dofile(ROOT .. '/core/server/Policies/WithinDistancePolicy.lua')
 _G.CharacterService = { getActiveCharacterId = function(source) return charactersBySource[source] end }
 _G.PolicyService = {
     checkSync = function() return true end,
@@ -215,6 +227,21 @@ test('authorize: rejects invalid target values, mismatches, disabled and distant
 
         InteractionService.setEnabled(liveId, true)
         positionsByPed[1009] = { x = 20, y = 0, z = 0 }
+        allowed = InteractionService.authorize(player, 'shop:open')
+        eq(allowed, false)
+    end)
+end)
+
+test('authorize: keeps the default interaction range and one-unit tolerance', function()
+    withFreshState(function()
+        local player = playerAt(16, 0, 0, 0)
+        InteractionService.register({ x = 0, y = 0, z = 0, action = 'shop:open' })
+
+        positionsByPed[1016] = { x = 3, y = 0, z = 0 }
+        local allowed = InteractionService.authorize(player, 'shop:open')
+        eq(allowed, true)
+
+        positionsByPed[1016] = { x = 3.01, y = 0, z = 0 }
         allowed = InteractionService.authorize(player, 'shop:open')
         eq(allowed, false)
     end)
