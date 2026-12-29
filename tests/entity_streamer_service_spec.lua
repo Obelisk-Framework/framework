@@ -658,6 +658,41 @@ test('init() restores an explicitly grouped owned row through its owner restorer
     eq(Streamer.entities.object['object_42'], nil, 'reloaded shell object never keys into the flat chunk entities table')
 end)
 
+test('a throwing grouped restorer skips its row and does not block a later valid row', function()
+    local groupKey = 'test:mixed-restorer:group'
+    local Streamer = freshService({ entities = {
+        { id = 15, entity_type = 'object', model = 'failed_object', x = 100.0, y = 200.0, z = 30.0,
+          heading = 0.0, networked = false, enabled = true,
+          owner_type = 'mixed_restorer_object', owner_id = 201,
+          data = json.encode({ streamingGroup = groupKey }) },
+        { id = 16, entity_type = 'object', model = 'valid_object', x = 100.0, y = 200.0, z = 30.0,
+          heading = 0.0, networked = false, enabled = true,
+          owner_type = 'mixed_restorer_object', owner_id = 202,
+          data = json.encode({ streamingGroup = groupKey }) },
+    } }, true)
+    local restoredRows = {}
+    Streamer.registerRestorer('mixed_restorer_object', function(row)
+        restoredRows[#restoredRows + 1] = row.id
+        if row.id == 15 then error('expected restorer failure') end
+        return {
+            entityType = 'object',
+            entityData = { id = row.owner_id, x = row.x, y = row.y, z = row.z, model = row.model },
+        }
+    end)
+
+    Streamer.init()
+
+    eq(restoredRows[1], 15, 'first row reaches the throwing callback')
+    eq(restoredRows[2], 16, 'later row reaches the callback after the failure')
+    eq(Streamer.entities.object.object_15, nil, 'failed row is absent from spatial entities')
+    local chunkKey = Streamer.getChunkKey(100.0, 200.0)
+    eq(Streamer.chunks[chunkKey], nil, 'failed row does not create a spatial chunk')
+
+    local records = Streamer.getGroupEntityRecords(groupKey)
+    eq(#records, 1, 'only the later valid row appears in the group registry')
+    eq(records[1].entityId, groupKey .. ':object_202', 'later valid row is restored into the group')
+end)
+
 test('owner_type and owner_id alone keep an ordinary owned entity in spatial chunks', function()
     local Streamer = freshService({ entities = {
         { id = 12, entity_type = 'object', model = 'prop_door', x = 10.0, y = 20.0, z = 0.0,

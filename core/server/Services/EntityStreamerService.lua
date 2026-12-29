@@ -126,7 +126,7 @@ function EntityStreamerService.init()
         end
     end
 
-    print('[EntityStreamerService] Initialized, loaded ' .. #rows .. ' entities')
+    print('[EntityStreamerService] Initialized, processed ' .. #rows .. ' persisted rows')
 end
 
 --- Get chunk key from coordinates
