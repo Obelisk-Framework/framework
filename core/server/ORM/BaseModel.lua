@@ -433,6 +433,50 @@ local function assertOutsideTransaction(operation)
     end
 end
 
+local function deferInstanceUpdate(instance, attributes, options)
+    if not instance.exists then
+        error('[ORM] BaseModel:update cannot create a model inside Database.transaction; use tx:add if no insert id is needed.', 3)
+    end
+
+    local updateAttributes = instance:copyTable(attributes)
+    local primaryKey = instance.attributes[instance.primaryKey]
+    if updateAttributes[instance.primaryKey] ~= nil and updateAttributes[instance.primaryKey] ~= primaryKey then
+        error('[ORM] BaseModel:update cannot change a primary key inside Database.transaction.', 3)
+    end
+    if instance.timestamps then
+        updateAttributes.updated_at = Database.now()
+    end
+
+    local result, status
+    if next(updateAttributes) == nil then
+        if options and options.expectedAffectedRows ~= nil then
+            error('[ORM] expectedAffectedRows cannot guard an empty model update.', 3)
+        end
+        result, status = nil, 'deferred'
+    else
+        result, status = instance:newQuery()
+            :where(instance.primaryKey, primaryKey)
+            :update(instance:encodeJsonCasts(updateAttributes), options)
+    end
+
+    if status == 'deferred' then
+        Database.afterCommit(function()
+            local before = instance:copyTable(instance.original)
+            for key, value in pairs(updateAttributes) do
+                instance.attributes[key] = value
+                instance.original[key] = type(value) == 'table' and instance:copyTable(value) or value
+            end
+            instance:dispatchHooks('afterSave', {
+                action = 'update',
+                before = before,
+                after = instance:copyTable(instance.attributes),
+            })
+        end)
+    end
+
+    return result, status
+end
+
 --- Save synchronously
 --- @return BaseModel
 function BaseModel:save()
@@ -478,9 +522,13 @@ end
 
 --- Update specific attributes and persist the instance
 --- @param attributes table
---- @return BaseModel self
-function BaseModel:update(attributes)
-    assertOutsideTransaction('update')
+--- @param options table|nil Transaction options, including expectedAffectedRows
+--- @return BaseModel|nil self outside a transaction, nil inside until commit
+--- @return string|nil 'deferred' inside Database.transaction
+function BaseModel:update(attributes, options)
+    if Database.inTransaction() then
+        return deferInstanceUpdate(self, attributes, options)
+    end
 
     for k, v in pairs(attributes) do
         self.attributes[k] = v
@@ -489,13 +537,26 @@ function BaseModel:update(attributes)
 end
 
 --- Delete synchronously
---- @return boolean
-function BaseModel:delete()
+--- @param options table|nil Transaction options, including expectedAffectedRows
+--- @return boolean|nil True outside a transaction, nil inside until commit
+--- @return string|nil 'deferred' inside Database.transaction
+function BaseModel:delete(options)
     if not self.exists then
         return false
     end
 
-    assertOutsideTransaction('delete')
+    if Database.inTransaction() then
+        local primaryKey = self.attributes[self.primaryKey]
+        local result, status = self:newQuery():where(self.primaryKey, primaryKey):delete(options)
+        if status == 'deferred' then
+            Database.afterCommit(function()
+                local before = self:copyTable(self.attributes)
+                self.exists = false
+                self:dispatchHooks('afterDelete', { before = before })
+            end)
+        end
+        return result, status
+    end
 
     local pk = self.attributes[self.primaryKey]
     local before = self:copyTable(self.attributes)

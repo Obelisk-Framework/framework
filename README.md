@@ -186,9 +186,21 @@ local function moveItem(childId, oldOwnerId, newOwnerId, removedItemId)
 end
 ```
 
-Synchronous QueryBuilder `:update()` and `:delete()` calls made in the callback are staged in call order, alongside any `tx:add()` statements. They return `nil, 'deferred'`; only the outer transaction result reports commit status. Returning `false` from the callback aborts before dispatch. `Database.inTransaction()` reports whether the current coroutine is in the callback, and nested transactions abort the outer batch.
+For an ordinary instance write, `find()` remains synchronous inside the callback:
 
-Synchronous reads through `Database.query()`, `executeQuery()`, or QueryBuilder `:get()` / `:first()` are allowed while building the batch and run immediately. They do not see writes already staged by the callback, so there is no read-your-writes guarantee. Raw SQL writes through those immediate APIs also run outside the batch; use `tx:add()` for raw writes. `Database.insert()` is rejected because its generated ID is unavailable until commit. Async operations and `BaseModel:save()`, `:update()`, and `:delete()` are rejected because they move work to another coroutine or change model state and fire hooks before commit. Use QueryBuilder update/delete inside the callback; use `tx:add()` for raw statements when no generated ID or statement result is needed.
+```lua
+Database.transaction(function()
+    local item = Item:find(itemId)
+    if item then
+        local result, status = item:update({ weight = 13 })
+        assert(result == nil and status == 'deferred')
+    end
+end)
+```
+
+Synchronous QueryBuilder `:update()` and `:delete()` calls made in the callback are staged in call order, alongside any `tx:add()` statements. They return `nil, 'deferred'`; only the outer transaction result reports commit status. Existing instances found with `Item:find(id)` can also call `:update(data, options)` and `:delete(options)` inside the callback. Their in-memory attributes, `exists` flag, and lifecycle hooks change only after a successful commit. Empty instance updates queue no SQL and still run the existing after-save hook after the transaction succeeds. `BaseModel:save()` and model creation remain unsupported in a transaction. Returning `false` from the callback aborts before dispatch. `Database.inTransaction()` reports whether the current coroutine is in the callback, and nested transactions abort the outer batch.
+
+Synchronous reads through `Database.query()`, `executeQuery()`, or QueryBuilder `:get()` / `:first()` are allowed while building the batch and run immediately. They do not see writes already staged by the callback, so there is no read-your-writes guarantee. Raw SQL writes through those immediate APIs also run outside the batch; use `tx:add()` for raw writes. `Database.insert()` is rejected because its generated ID is unavailable until commit. Async operations and BaseModel saves/creates are rejected because they move work to another coroutine, or need insert IDs, model state, and hooks before commit. Instance updates and deletes stage by primary key but do not add an affected-row guard by default, matching their existing behavior. You can pass `options.expectedAffectedRows` when a guard is required; only `oblsk_connector` supports it, and a same-value update may report zero affected rows depending on connector semantics. Keep explicit multi-column QueryBuilder predicates for stale-row checks that need them.
 
 The framework adapts native batch keys: `oxmysql` receives `{ query, values }`, `ghmattimysql` receives `{ query, parameters }`, and `oblsk_connector` receives `{ query, values, expectedAffectedRows }`. `expectedAffectedRows` is supported only by `oblsk_connector`; guarded batches on other connectors return `false, 'unsupported'` before dispatch. Omit the guard option for unguarded transactions on oxmysql, ghmattimysql, or a custom connector. A successful boolean-only native call maps to `committed`; a false result without a definitive rollback status throws because the transaction outcome may be unknown. Do not retry such an error automatically.
 

@@ -38,6 +38,28 @@ function Database.inTransaction()
     return currentTransaction() ~= nil
 end
 
+--- Run a callback only after the current transaction commits successfully.
+--- @param callback function
+function Database.afterCommit(callback)
+    local context = currentTransaction()
+    if not context then
+        error('[Database] afterCommit requires an active Database.transaction.', 2)
+    end
+    if type(callback) ~= 'function' then
+        error('[Database] afterCommit requires a function.', 2)
+    end
+    table.insert(context.afterCommit, callback)
+end
+
+local function runAfterCommit(context)
+    for _, callback in ipairs(context.afterCommit) do
+        local ok, err = pcall(callback)
+        if not ok then
+            print('[Database] After-commit callback failed: ' .. tostring(err))
+        end
+    end
+end
+
 -- Default dialect: MySQL, matching Database.config's default host/port. Real
 -- driver selection (from db_driver convar or connection-string scheme)
 -- happens in Database.init(); this default lets QueryBuilder/Schema build
@@ -433,7 +455,7 @@ function Database.transaction(callback)
     end
 
     local tx = Database.newTransaction()
-    local context = { tx = tx }
+    local context = { tx = tx, afterCommit = {} }
     activeTransactions[key] = context
 
     -- If the callback errors, nothing is committed (rollback-before-commit).
@@ -452,10 +474,15 @@ function Database.transaction(callback)
     end
 
     if #tx.queries == 0 then
+        runAfterCommit(context)
         return true, 'committed'
     end
 
-    return Database.commitTransaction(tx.queries)
+    local committed, outcome = Database.commitTransaction(tx.queries)
+    if committed then
+        runAfterCommit(context)
+    end
+    return committed, outcome
 end
 
 --- Commit a list of { query, params } statements atomically.

@@ -2000,6 +2000,142 @@ test('transaction callbacks allow synchronous model reads while staging writes',
     eqList(committed[1].params, {6, 42})
 end)
 
+test('BaseModel find/update/delete defer instance state and hooks until commit', function()
+    local Item = BaseModel:extend('items')
+    Item.timestamps = false
+    local originalQuery, originalCommit = Database.query, Database.commitTransaction
+    local readsInTransaction, committed, hooks = false, nil, {}
+    Database.query = function(query)
+        readsInTransaction = Database.inTransaction()
+        return {{ id = 42, weight = 5 }}
+    end
+    Database.commitTransaction = function(queries)
+        committed = queries
+        return true, 'committed'
+    end
+    Item.hooks:afterSave(function(model, context)
+        hooks[#hooks + 1] = { name = 'save', before = context.before.weight, after = context.after.weight }
+    end)
+    Item.hooks:afterDelete(function(model, context)
+        hooks[#hooks + 1] = { name = 'delete', before = context.before.weight }
+    end)
+
+    local item, updateResult, updateStatus, deleteResult, deleteStatus
+    local ok, outcome = Database.transaction(function()
+        item = Item:find(42)
+        truthy(item)
+        updateResult, updateStatus = item:update({ weight = 6 }, { expectedAffectedRows = 1 })
+        deleteResult, deleteStatus = item:delete()
+        eq(item.weight, 5, 'instance attributes stay unchanged until commit')
+        truthy(item.exists, 'delete does not mark the instance deleted before commit')
+        eq(#hooks, 0, 'lifecycle hooks wait until commit')
+    end)
+
+    Database.query, Database.commitTransaction = originalQuery, originalCommit
+
+    eq(ok, true)
+    eq(outcome, 'committed')
+    truthy(readsInTransaction, 'find() performs its synchronous read inside the callback')
+    eq(updateResult, nil)
+    eq(updateStatus, 'deferred')
+    eq(deleteResult, nil)
+    eq(deleteStatus, 'deferred')
+    eq(#committed, 2)
+    eq(committed[1].query, 'UPDATE `items` SET `weight` = ? WHERE `id` = ?')
+    eqList(committed[1].params, {6, 42})
+    eq(committed[1].expectedAffectedRows, 1, 'explicit instance options reach the transaction batch')
+    eq(committed[2].query, 'DELETE FROM `items` WHERE `id` = ?')
+    eqList(committed[2].params, {42})
+    eq(committed[2].expectedAffectedRows, nil)
+    eq(item.weight, 6)
+    eq(item.original.weight, 6)
+    falsy(item.exists)
+    eq(#hooks, 2)
+    eq(hooks[1].name, 'save')
+    eq(hooks[1].before, 5)
+    eq(hooks[1].after, 6)
+    eq(hooks[2].name, 'delete')
+    eq(hooks[2].before, 6)
+end)
+
+test('BaseModel instance state and hooks stay unchanged when its transaction rolls back', function()
+    local Item = BaseModel:extend('items')
+    Item.timestamps = false
+    local originalQuery, originalCommit = Database.query, Database.commitTransaction
+    local hooks = 0
+    Database.query = function() return {{ id = 42, weight = 5 }} end
+    Database.commitTransaction = function() return false, 'rolled_back' end
+    Item.hooks:afterSave(function() hooks = hooks + 1 end)
+    Item.hooks:afterDelete(function() hooks = hooks + 1 end)
+
+    local item
+    local ok, outcome = Database.transaction(function()
+        item = Item:find(42)
+        eq(select(2, item:update({ weight = 6 })), 'deferred')
+        eq(select(2, item:delete()), 'deferred')
+    end)
+
+    Database.query, Database.commitTransaction = originalQuery, originalCommit
+
+    eq(ok, false)
+    eq(outcome, 'rolled_back')
+    eq(item.weight, 5)
+    eq(item.original.weight, 5)
+    truthy(item.exists)
+    eq(hooks, 0)
+end)
+
+test('BaseModel no-op instance updates do not add affected-row guards', function()
+    local Item = BaseModel:extend('items')
+    Item.timestamps = false
+    local originalQuery, originalCommit = Database.query, Database.commitTransaction
+    local committed
+    Database.query = function() return {{ id = 42, weight = 5 }} end
+    Database.commitTransaction = function(queries) committed = queries return true, 'committed' end
+
+    local ok, outcome = Database.transaction(function()
+        local item = Item:find(42)
+        local result, status = item:update({ weight = 5 })
+        eq(result, nil)
+        eq(status, 'deferred')
+    end)
+
+    Database.query, Database.commitTransaction = originalQuery, originalCommit
+
+    eq(ok, true)
+    eq(outcome, 'committed')
+    eq(#committed, 1)
+    eq(committed[1].expectedAffectedRows, nil,
+        'unchanged-value updates must not depend on changed-row versus matched-row connector semantics')
+end)
+
+test('BaseModel empty instance update does not rewrite a stale model snapshot', function()
+    local Item = BaseModel:extend('items')
+    Item.timestamps = false
+    local originalQuery, originalCommit = Database.query, Database.commitTransaction
+    local commitCalls, hooks = 0, 0
+    Database.query = function() return {{ id = 42, weight = 5 }} end
+    Database.commitTransaction = function() commitCalls = commitCalls + 1 return true, 'committed' end
+    Item.hooks:afterSave(function() hooks = hooks + 1 end)
+
+    local item
+    local ok, outcome = Database.transaction(function()
+        item = Item:find(42)
+        local result, status = item:update({})
+        eq(result, nil)
+        eq(status, 'deferred')
+    end)
+
+    Database.query, Database.commitTransaction = originalQuery, originalCommit
+
+    eq(ok, true)
+    eq(outcome, 'committed')
+    eq(commitCalls, 0, 'an empty update adds no SQL to the native batch')
+    eq(hooks, 1, 'the existing afterSave semantics run after the no-op transaction succeeds')
+    eq(item.weight, 5)
+    eq(item.original.weight, 5)
+end)
+
 test('builder writes keep immediate results outside a transaction', function()
     local Item = BaseModel:extend('items')
     local original, queries = Database.executeQuery, {}
@@ -2124,7 +2260,7 @@ test('transaction context is coroutine-local across yields and errors', function
     Database.commitTransaction, Database.executeQuery = originalCommit, originalExecuteQuery
 end)
 
-test('synchronous reads work while inserts, async work, and BaseModel lifecycle writes fail inside a transaction', function()
+test('synchronous reads work while inserts, async work, and BaseModel save fail inside a transaction', function()
     local Model = BaseModel:extend('items')
     local existing = Model.new({ id = 42, weight = 5 })
     existing.exists = true
@@ -2165,25 +2301,13 @@ test('synchronous reads work while inserts, async work, and BaseModel lifecycle 
     eq(ok, false)
     eq(outcome, 'not_started')
 
-    ok, outcome = Database.transaction(function()
-        existing:delete()
-    end)
-    eq(ok, false)
-    eq(outcome, 'not_started')
-
-    ok, outcome = Database.transaction(function()
-        existing:update({ weight = 6 })
-    end)
-    eq(ok, false)
-    eq(outcome, 'not_started')
-
     exports.project_mysql = nil
     Database.connector = originalConnector
     eq(commits, 0)
     eq(directWrites, 1, 'only the synchronous SELECT should reach the immediate connector path')
     eq(hooks, 0)
     eq(existing.exists, true)
-    eq(existing.weight, 5, 'BaseModel:update rejects before changing in-memory attributes')
+    eq(existing.weight, 5, 'BaseModel:save rejects before changing in-memory attributes')
 end)
 
 test('manual commit inside the callback cannot escape the outer transaction', function()
