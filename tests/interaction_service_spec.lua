@@ -5,6 +5,7 @@ local scriptDir = arg[0]:match('(.*/)') or './'
 local ROOT = scriptDir .. '..'
 
 dofile(scriptDir .. 'support/fivem_stubs.lua')
+dofile(ROOT .. '/core/shared/Utils/Math.lua')
 
 -- InteractionService only needs Obelisk.emitClient (broadcast on
 -- register/unregister/update) to load and run -- no ORM/DB dependency in
@@ -25,10 +26,6 @@ _G.PlayerService = {
         local ped = GetPlayerPed(source)
         if not ped or ped == 0 then return nil end
         return GetEntityCoords(ped), ped, source
-    end,
-    isWithinDistance = function(coords, target, maxDistance)
-        local dx, dy, dz = coords.x - target.x, coords.y - target.y, coords.z - target.z
-        return maxDistance >= 0 and dx * dx + dy * dy + dz * dz <= maxDistance * maxDistance
     end,
 }
 _G.PolicyService = {
@@ -248,6 +245,20 @@ test('use: localizes default denial and preserves custom reason', function()
     InteractionService.registry = originalRegistry
     PolicyService, NotificationService = originalPolicyService, originalNotificationService
     GetPlayerPed, GetEntityCoords, vector3 = originalGetPlayerPed, originalGetEntityCoords, originalVector3
+end)
+
+test('getNearby: honors enabled state and inclusive range overrides', function()
+    withFreshState(function()
+        local onBoundary = InteractionService.register({ x = 3, y = 4, z = 0, range = 1 })
+        local outside = InteractionService.register({ x = 3.01, y = 4, z = 0, range = 10 })
+        local disabled = InteractionService.register({ x = 0, y = 0, z = 0, range = 10 })
+        InteractionService.setEnabled(disabled, false)
+
+        local nearby = InteractionService.getNearby(0, 0, 0, 5)
+        eq(#nearby, 1)
+        eq(nearby[1].id, onBoundary)
+        eq(nearby[1].id ~= outside, true)
+    end)
 end)
 
 test('authorize: matches a nearby live action and numeric target ids canonically', function()

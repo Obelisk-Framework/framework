@@ -118,15 +118,6 @@ function PlayerService.getPosition(player)
     return GetEntityCoords(ped), ped, source
 end
 
---- @param coords vector3
---- @param target table {x, y, z}
---- @param maxDistance number
---- @return boolean
-function PlayerService.isWithinDistance(coords, target, maxDistance)
-    local dx, dy, dz = coords.x - target.x, coords.y - target.y, coords.z - target.z
-    return maxDistance >= 0 and dx * dx + dy * dy + dz * dz <= maxDistance * maxDistance
-end
-
 Obelisk.on('playerJoining', function()
     local source = source
     PlayerService.registry[source] = Player.new(source)
