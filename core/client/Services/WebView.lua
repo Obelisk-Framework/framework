@@ -26,11 +26,11 @@ function WebView.hideCursor()
 end
 
 function WebView.show()
-    SendNUIMessage({ eventname = 'core:client:webview-show', args = {} })
+    WebView.emit('core:client:webview-show')
 end
 
 function WebView.hide()
-    SendNUIMessage({ eventname = 'core:client:webview-hide', args = {} })
+    WebView.emit('core:client:webview-hide')
     setFocus(false, false)
 end
 
@@ -38,28 +38,28 @@ end
 --- releases focus/cursor. There is one persistent webview for the resource's
 --- lifetime; this never tears down the actual browser instance.
 function WebView.destroy()
-    SendNUIMessage({ eventname = 'core:client:webview-destroy', args = {} })
+    WebView.emit('core:client:webview-destroy')
     setFocus(false, false)
 end
 
 --- Navigates without changing the current focus/cursor state.
 function WebView.navigate(page)
-    SendNUIMessage({ eventname = 'core:client:webview-openPage', args = { page } })
+    WebView.emit('core:client:webview-openPage', page)
 end
 
 function WebView.toggleGlobalElement(name)
-    SendNUIMessage({ eventname = 'core:client:webview-toggleGlobalElement', args = { name } })
+    WebView.emit('core:client:webview-toggleGlobalElement', name)
 end
 
 function WebView.showGlobalElement(name)
-    SendNUIMessage({ eventname = 'core:client:webview-showGlobalElement', args = { name } })
+    WebView.emit('core:client:webview-showGlobalElement', name)
 end
 
 function WebView.hideGlobalElement(name)
-    SendNUIMessage({ eventname = 'core:client:webview-hideGlobalElement', args = { name } })
+    WebView.emit('core:client:webview-hideGlobalElement', name)
 end
 
---- Generic escape hatch for any plugin-defined NUI message not covered above.
+--- Sends a message to NUI with positional args for the matching Vue handler.
 function WebView.emit(eventName, ...)
     SendNUIMessage({ eventname = eventName, args = { ... } })
 end
