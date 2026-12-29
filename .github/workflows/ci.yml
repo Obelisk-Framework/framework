@@ -18,5 +18,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y lua5.4
 
+      - name: Install web dependencies
+        run: npm ci --prefix web
+
       - name: Run all tests
         run: npm test
