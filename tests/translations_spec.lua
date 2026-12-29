@@ -26,6 +26,7 @@ test('lookup resolves selected, server, then English per key', function()
     Translations.register('sample', 'en', {
         hello = 'Hello {name}',
         english_only = 'English fallback',
+        placeholders = '{first_name} {user.name} {role-id} { first_name }',
     })
     Translations.register('sample', 'fr', {
         hello = 'Bonjour {name}',
@@ -33,6 +34,12 @@ test('lookup resolves selected, server, then English per key', function()
     })
 
     eq(_('sample.hello', { name = 'Ada' }), 'Bonjour Ada')
+    eq(_('sample.placeholders', {
+        first_name = 'Nia',
+        ['user.name'] = 'Ada',
+        ['role-id'] = 'Admin',
+        [' first_name '] = 'Wrong',
+    }), 'Nia Ada Admin { first_name }')
     eq(_('sample.french_only'), 'Français')
     eq(_('sample.english_only'), 'English fallback')
     eq(_('sample.missing'), 'sample.missing')
@@ -46,6 +53,20 @@ test('explicit locale falls back to server locale and keeps missing params intac
 
     eq(Translations._('sample.greeting', nil, 'de'), 'Salut {name}')
     eq(Translations._('sample.greeting', { name = 'Lin' }, 'de'), 'Salut Lin')
+end)
+
+test('namespace validation matches resolvable keys and preserves nested message keys', function()
+    freshTranslations('en')
+    eq(Translations.register('bad.namespace', 'en', { hello = 'Rejected' }), false)
+    eq(Translations.register('bad namespace', 'en', { hello = 'Rejected' }), false)
+    eq(Translations.dictionaries['bad.namespace'], nil)
+    eq(Translations.dictionaries['bad namespace'], nil)
+
+    local namespace = 'sample_namespace-2'
+    local key = 'forms.profile.display_name'
+    eq(Translations.register(namespace, 'en', { [key] = 'Display name' }), true)
+    eq(_(namespace .. '.' .. key), 'Display name')
+    eq(Translations.getMessages('en')[namespace .. '.' .. key], 'Display name')
 end)
 
 test('getMessages returns a flat per-key resolved payload', function()
