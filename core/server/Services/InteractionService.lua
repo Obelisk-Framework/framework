@@ -3,6 +3,22 @@
 InteractionService = {}
 InteractionService.registry = {}
 InteractionService.nextId = 1
+local accessContextResolver
+
+--- Configure an optional opaque context value to revalidate after access checks.
+--- The resolver should return a stable value or nil when no context applies.
+--- @param resolver function|nil
+function InteractionService.setAccessContextResolver(resolver)
+    if resolver ~= nil and type(resolver) ~= 'function' then
+        error('setAccessContextResolver expects a function or nil', 2)
+    end
+    accessContextResolver = resolver
+end
+
+local function getAccessContext(player)
+    if not accessContextResolver then return nil end
+    return accessContextResolver(player)
+end
 
 --- dbInteractionId -> array of live registry ids. Lets a persisted
 --- `interactions` DB row be found and mutated/removed live, without a
@@ -196,13 +212,6 @@ function InteractionService.setEnabledByDbId(dbId, enabled)
     end
 end
 
-local function activeCharacterId(source)
-    if CharacterService and type(CharacterService.getActiveCharacterId) == 'function' then
-        return CharacterService.getActiveCharacterId(source)
-    end
-    return nil
-end
-
 local function interactionInRange(coords, interaction)
     if not coords or not interaction or not interaction.enabled then return false end
     local range = interaction.range or 2.0
@@ -266,9 +275,9 @@ function InteractionService.authorize(player, actionId, optionKey, optionValue, 
     end
     if optionKey == nil and optionValue ~= nil then return false, 'Invalid interaction target' end
 
-    local coords, initialPed, source = PlayerService.getPosition(player)
+    local coords, initialPed = PlayerService.getPosition(player)
     if not coords then return false, 'Player is unavailable' end
-    local initialCharacterId = activeCharacterId(source)
+    local initialAccessContext = getAccessContext(player)
     local interaction = findNearbyInteraction(coords, actionId, optionKey, optionValue, liveId)
     if not interaction then return false, 'No matching interaction is nearby' end
 
@@ -288,7 +297,7 @@ function InteractionService.authorize(player, actionId, optionKey, optionValue, 
         or interaction.action ~= actionId
         or not matchesOption(interaction, optionKey, optionValue)
         or not coords or finalPed ~= initialPed
-        or activeCharacterId(source) ~= initialCharacterId
+        or getAccessContext(player) ~= initialAccessContext
         or not interactionInRange(coords, interaction) then
         return false, 'Interaction access changed'
     end

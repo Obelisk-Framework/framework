@@ -16,7 +16,7 @@ _G.Obelisk.emitClient = function() end
 _G.Obelisk.onClient = function() end
 
 local activePlayers, positionsByPed = {}, {}
-local pedsBySource, charactersBySource = {}, {}
+local pedsBySource = {}
 _G.GetPlayerPed = function(source) return pedsBySource[source] or source + 1000 end
 _G.GetEntityCoords = function(ped) return positionsByPed[ped] end
 _G.PlayerService = {
@@ -32,7 +32,6 @@ _G.PlayerService = {
 _G.PolicyService = { register = function() end }
 _G.WithinDistancePolicy = nil
 dofile(ROOT .. '/core/server/Policies/WithinDistancePolicy.lua')
-_G.CharacterService = { getActiveCharacterId = function(source) return charactersBySource[source] end }
 _G.PolicyService = {
     checkSync = function() return true end,
     check = function(_, _, _, callback) callback(true) end,
@@ -60,8 +59,8 @@ local function withFreshState(fn)
     InteractionService.byDbId = {}
     InteractionService.nextId = 1
     activePlayers, positionsByPed = {}, {}
-    pedsBySource, charactersBySource = {}, {}
-    CharacterService = { getActiveCharacterId = function(source) return charactersBySource[source] end }
+    pedsBySource = {}
+    InteractionService.setAccessContextResolver(nil)
     PolicyService = {
         checkSync = function() return true end,
         check = function(_, _, _, callback) callback(true) end,
@@ -271,21 +270,35 @@ test('authorize: requires the active player and rechecks the live entry after po
     end)
 end)
 
+test('authorize: works when no access context resolver is registered', function()
+    withFreshState(function()
+        CharacterService = nil
+        local player = playerAt(17, 0, 0, 0)
+        InteractionService.register({ x = 1, y = 0, z = 0, action = 'shop:open' })
+
+        local allowed = InteractionService.authorize(player, 'shop:open')
+        eq(allowed, true)
+    end)
+end)
+
 test('authorize: rejects a changed active character or ped after policy checks yield', function()
     withFreshState(function()
         local player = playerAt(13, 0, 0, 0)
-        charactersBySource[13] = 100
+        local accessContexts = { [13] = 100 }
+        InteractionService.setAccessContextResolver(function(currentPlayer)
+            return accessContexts[currentPlayer:getSource()]
+        end)
         local liveId = InteractionService.register({ x = 1, y = 0, z = 0, action = 'shop:open' })
 
         PolicyService.checkSync = function(_, resourceType)
-            if resourceType == 'action' then charactersBySource[13] = 101 end
+            if resourceType == 'action' then accessContexts[13] = 101 end
             return true
         end
         local allowed = InteractionService.authorize(player, 'shop:open')
         eq(allowed, false)
         eq(InteractionService.registry[liveId] ~= nil, true)
 
-        charactersBySource[13] = 100
+        accessContexts[13] = 100
         PolicyService.checkSync = function(_, resourceType)
             if resourceType == 'action' then
                 pedsBySource[13] = 1300
