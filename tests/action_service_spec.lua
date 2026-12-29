@@ -42,6 +42,8 @@ local function truthy(v, msg)
     if not v then error(msg or 'expected a truthy value', 2) end
 end
 
+local translatedPlayer = dofile(scriptDir .. 'support/translated_player.lua')(ROOT)
+
 --- Fakes the `actions` table as an in-memory list, so ActionService.register's
 --- upsert logic (SELECT-then-INSERT-or-UPDATE) can be tested without a real
 --- database. Resets between tests.
@@ -145,6 +147,31 @@ end)
 
 test('resolveDbId: returns nil for an unknown integer id', function()
     eq(ActionService.resolveDbId(999999), nil)
+end)
+
+test('execute: localizes default denial and preserves custom reason', function()
+    local originalRegistry = ActionService.registry
+    local originalPolicyService, originalNotificationService = PolicyService, NotificationService
+    local denialReason, notifications, handlerCalls = nil, {}, 0
+
+    PolicyService = { check = function(_, _, _, callback) callback(false, denialReason) end }
+    NotificationService = { notify = function(_, notification) notifications[#notifications + 1] = notification end }
+    ActionService.registry = {
+        ['test:denied'] = { handler = function() handlerCalls = handlerCalls + 1 end },
+    }
+
+    local player = translatedPlayer('de')
+    ActionService.execute(player, 'test:denied', {})
+    eq(notifications[1].title, 'Zugriff verweigert')
+    eq(notifications[1].description, 'Du kannst diese Aktion nicht ausführen')
+
+    denialReason = 'Membership required'
+    ActionService.execute(player, 'test:denied', {})
+    eq(notifications[2].description, 'Membership required')
+    eq(handlerCalls, 0, 'denied action handler must not run')
+
+    ActionService.registry = originalRegistry
+    PolicyService, NotificationService = originalPolicyService, originalNotificationService
 end)
 
 --------------------------------------------------------------------------------
