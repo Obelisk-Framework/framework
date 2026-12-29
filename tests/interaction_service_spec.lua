@@ -1,6 +1,4 @@
---- Unit tests for InteractionService's DB-id tracking additions:
---- registerFromDb / unregisterById / updateByDbId / setEnabledByDbId, plus
---- unregister()'s byDbId bookkeeping cleanup.
+--- Unit tests for InteractionService DB-id tracking and use-hook behavior.
 --- Run from the repository root:  lua5.4 tests/interaction_service_spec.lua
 
 local scriptDir = arg[0]:match('(.*/)') or './'
@@ -360,7 +358,7 @@ test('use: checks the persisted interaction id once before handing action to Act
             callback(true)
         end
         PolicyService.checkSync = function() syncChecks = syncChecks + 1; return true end
-        ActionService.execute = function() actionCount = actionCount + 1 end
+        ActionService.execute = function() actionCount = actionCount + 1; return true end
         Hooks.runHook = function() hookCount = hookCount + 1 end
 
         InteractionService.use(player, liveId)
@@ -435,6 +433,41 @@ test('use: rejects an interaction changed while policy check is pending', functi
             eq(hookCount, 0, case.name .. ': stale interaction dispatched hook')
         end)
     end
+end)
+
+test('use: interaction:use runs only after a successful associated action', function()
+    withFreshState(function()
+        local player = playerAt(12, 0, 0, 0)
+        local interactionId = InteractionService.register({x = 0, y = 0, z = 0, action = 'test:open'})
+        local hookCalls = 0
+        Hooks.runHook = function(name, callback)
+            if name == 'interaction:use' then hookCalls = hookCalls + 1 end
+            callback({})
+        end
+
+        ActionService.execute = function() return false, 'error' end
+        InteractionService.use(player, interactionId)
+        eq(hookCalls, 0)
+
+        ActionService.execute = function() return true, 'ok' end
+        InteractionService.use(player, interactionId)
+        eq(hookCalls, 1)
+    end)
+end)
+
+test('use: interaction without an action still runs interaction:use', function()
+    withFreshState(function()
+        local player = playerAt(12, 0, 0, 0)
+        local interactionId = InteractionService.register({x = 0, y = 0, z = 0})
+        local hookCalls = 0
+        Hooks.runHook = function(name, callback)
+            if name == 'interaction:use' then hookCalls = hookCalls + 1 end
+            callback({})
+        end
+
+        InteractionService.use(player, interactionId)
+        eq(hookCalls, 1)
+    end)
 end)
 
 test('use: localizes default denial and preserves custom reason', function()
