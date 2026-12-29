@@ -1109,21 +1109,28 @@ test('BaseModel load: belongsTo with a non-primary-key ownerKey matches on that 
 
     function ScheduledJob:action() return self:belongsTo(Action, 'action_id', 'name') end
 
+    local actionSql, actionParams
     local original = Database.query
     Database.query = function(sql, params)
         if sql:find('FROM `scheduled_jobs`') then
             return {{ id = 1, action_id = 'give_item' }}
         elseif sql:find('FROM `actions`') then
-            eqList(params, {'give_item'}, 'belongsTo: queried by ownerKey value, not the jobs.id row id')
+            actionSql, actionParams = sql, params
             return {{ id = 99, name = 'give_item', label = 'Give Item' }}
         end
         return {}
     end
 
-    local job = ScheduledJob:find(1)
-    local action = job:load('action')
+    local ok, action = pcall(function()
+        local job = ScheduledJob:find(1)
+        return job:load('action')
+    end)
     Database.query = original
+    if not ok then error(action, 2) end
 
+    truthy(actionSql, 'belongsTo: related row query issued')
+    truthy(actionSql:find('WHERE `name` = ?', 1, true), 'belongsTo: queried by configured ownerKey')
+    eqList(actionParams, {'give_item'}, 'belongsTo: bound the foreign key value')
     truthy(action, 'belongsTo: related row found via ownerKey match')
     eq(action.label, 'Give Item', 'belongsTo: correct row returned despite id (99) != foreignValue (give_item)')
 end)
@@ -1311,24 +1318,6 @@ test('BaseModel.with: single-level eager load batches into one query per relatio
     eq(#orders, 2, 'with: base rows returned')
     eq(orders[1].customer.name, 'Alice', 'with: relation attached and .field-readable')
     eq(orders[2].customer.name, 'Bob', 'with: relation attached and .field-readable')
-end)
-
-test('BaseModel.load: belongsTo uses the configured owner key', function()
-    local Customer = BaseModel:extend('customers')
-    local Order = BaseModel:extend('orders')
-    function Order:customer() return self:belongsTo(Customer, 'customer_code', 'code') end
-
-    local original = Database.query
-    Database.query = function(sql, params)
-        truthy(sql:find('WHERE `code` = ?', 1, true), 'belongsTo queries the owner key')
-        eqList(params, {'cust-1'}, 'belongsTo binds the local foreign key')
-        return {{id = 10, code = 'cust-1'}}
-    end
-
-    local customer = Order.new({customer_code = 'cust-1'}):load('customer')
-    Database.query = original
-
-    eq(customer.id, 10, 'belongsTo returns the matching model')
 end)
 
 test('BaseModel.with: nested dot-path batches one query per segment', function()
