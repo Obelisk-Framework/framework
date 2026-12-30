@@ -40,16 +40,6 @@ local function withFreshState(fn)
     InteractionService.setAccessContextResolver(nil)
     GetPlayerPed = function(source) return pedsBySource[source] or source + 1000 end
     GetEntityCoords = function(ped) return positionsByPed[ped] end
-    PlayerService = {
-        get = function(source) return activePlayers[source] end,
-        getPosition = function(player)
-            if not player or activePlayers[player:getSource()] ~= player then return nil end
-            local source = player:getSource()
-            local ped = GetPlayerPed(source)
-            if not ped or ped == 0 then return nil end
-            return GetEntityCoords(ped), ped, source
-        end,
-    }
     PolicyService = {
         checkSync = function() return true end,
         check = function(_, _, _, callback) callback(true) end,
@@ -65,6 +55,12 @@ local function playerAt(source, x, y, z)
         getSource = function() return source end,
         _ = function(_, key) return key end,
     }
+    function player:getPosition()
+        if activePlayers[source] ~= self then return nil end
+        local ped = GetPlayerPed(source)
+        if not ped or ped == 0 then return nil end
+        return GetEntityCoords(ped), ped
+    end
     activePlayers[source] = player
     positionsByPed[source + 1000] = { x = x, y = y, z = z }
     return player
@@ -254,6 +250,9 @@ end)
 
 test('authorize: requires the active player and rechecks the live entry after policies', function()
     withFreshState(function()
+        eq(InteractionService.authorize(nil, 'shop:open'), false)
+        eq(InteractionService.authorize(42, 'shop:open'), false)
+
         local player = playerAt(10, 0, 0, 0)
         local liveId = InteractionService.register({ x = 1, y = 0, z = 0, action = 'shop:open' })
 
@@ -460,8 +459,7 @@ test('use: localizes default denial and preserves custom reason', function()
         }
 
         local player = translatedPlayer('de')
-        activePlayers[player:getSource()] = player
-        positionsByPed[player:getSource() + 1000] = { x = 0, y = 0, z = 0 }
+        player.getPosition = function() return { x = 0, y = 0, z = 0 }, player:getSource() + 1000 end
         InteractionService.use(player, 1)
         eq(notifications[1].title, 'Zugriff verweigert')
         eq(notifications[1].description, 'Du kannst diese Interaktion nicht verwenden')

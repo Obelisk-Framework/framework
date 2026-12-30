@@ -274,7 +274,10 @@ function InteractionService.authorize(player, actionId, optionKey, optionValue, 
     end
     if optionKey == nil and optionValue ~= nil then return false, 'Invalid interaction target' end
 
-    local coords, initialPed = PlayerService.getPosition(player)
+    if type(player) ~= 'table' or type(player.getPosition) ~= 'function' then
+        return false, 'Player is unavailable'
+    end
+    local coords, initialPed = player:getPosition()
     if not coords then return false, 'Player is unavailable' end
     local initialAccessContext = getAccessContext(player)
     local interaction = findNearbyInteraction(coords, actionId, optionKey, optionValue, liveId)
@@ -291,7 +294,7 @@ function InteractionService.authorize(player, actionId, optionKey, optionValue, 
     end
 
     local finalPed
-    coords, finalPed = PlayerService.getPosition(player)
+    coords, finalPed = player:getPosition()
     if InteractionService.registry[interaction.id] ~= interaction
         or interaction.action ~= actionId
         or not matchesOption(interaction, optionKey, optionValue)
@@ -319,7 +322,8 @@ function InteractionService.use(player, interactionId)
         return
     end
 
-    if not interactionInRange(PlayerService.getPosition(player), interaction) then
+    if type(player) ~= 'table' or type(player.getPosition) ~= 'function'
+        or not interactionInRange(player:getPosition(), interaction) then
         print('[InteractionService] Player too far from interaction: ' .. interactionId)
         return
     end
@@ -335,7 +339,7 @@ function InteractionService.use(player, interactionId)
             return
         end
 
-        if InteractionService.registry[interactionId] ~= interaction or not interactionInRange(PlayerService.getPosition(player), interaction) then
+        if InteractionService.registry[interactionId] ~= interaction or not interactionInRange(player:getPosition(), interaction) then
             print('[InteractionService] Interaction changed before use: ' .. tostring(interactionId))
             return
         end

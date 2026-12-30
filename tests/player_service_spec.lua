@@ -63,7 +63,7 @@ test('get: returns nil before playerJoining fires', function()
     eq(PlayerService.get(7), nil)
 end)
 
-test('getPosition: returns coordinates, ped, and source for the registered player', function()
+test('Player:getPosition: returns coordinates and ped for the registered player', function()
     local PlayerService, handlers = freshPlayerService()
     _G.GetPlayerPed = function(source) return source + 100 end
     local expectedCoords = { x = 1, y = 2, z = 3 }
@@ -76,16 +76,15 @@ test('getPosition: returns coordinates, ped, and source for the registered playe
     _G.source = nil
 
     local player = PlayerService.get(7)
-    local coords, ped, source = PlayerService.getPosition(player)
+    local coords, ped = player:getPosition()
     eq(coords, expectedCoords)
     eq(ped, 107)
-    eq(source, 7)
 
     PlayerService.registry[7] = {}
-    eq(PlayerService.getPosition(player), nil, 'stale Player wrappers must not resolve a position')
+    eq(player:getPosition(), nil, 'stale Player wrappers must not resolve a position')
 end)
 
-test('getPosition: rejects a missing ped', function()
+test('Player:getPosition: rejects a missing ped', function()
     local PlayerService, handlers = freshPlayerService()
     _G.GetPlayerPed = function() return 0 end
     _G.GetEntityCoords = function() error('coordinates must not be requested for ped 0') end
@@ -93,7 +92,7 @@ test('getPosition: rejects a missing ped', function()
     handlers['playerJoining']()
     _G.source = nil
 
-    eq(PlayerService.getPosition(PlayerService.get(8)), nil)
+    eq(PlayerService.get(8):getPosition(), nil)
 end)
 
 test('playerJoining: creates a Player with source, name, identifiers', function()
