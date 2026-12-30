@@ -41,7 +41,7 @@ async function main() {
 
     await withPrompts([{ actionId: 'core_greet', location: 'Core' }], () => makeAction('Greet'));
     const coreActionContent = await fs.readFile(path.join(projectRoot, 'core', 'server', 'actions', 'Greet.lua'), 'utf8');
-    await withPrompts([{ actionId: 'core_greet', location: 'Core' }], () => makeAction('Greet'));
+    await withPrompts([{ actionId: 'different_id', location: 'Core' }], () => makeAction('Greet'));
     assert.strictEqual(
       await fs.readFile(path.join(projectRoot, 'core', 'server', 'actions', 'Greet.lua'), 'utf8'),
       coreActionContent,
@@ -51,22 +51,22 @@ async function main() {
       { policyId: 'can_use_terminal', description: 'Checks terminal access', location: 'Plugin' },
       { plugin: 'PolicyHost' },
     ], () => makePolicy('CanUseTerminal'));
-    await withPrompts([{ features: ['actions'] }], () => makeModule('Townhall'));
+    await withPrompts([{ features: ['actions'] }], () => makeModule('Shop'));
     await withPrompts([
       { description: 'Shop example', author: 'Test', features: ['actions'] },
     ], () => makePlugin('Shop'));
     await withPrompts([
       { label: 'Use terminal', actionId: 'terminal_use', location: 'Module' },
-      { module: 'Townhall' },
+      { module: 'Shop' },
     ], () => makeInteraction('Terminal'));
 
     const generated = {
       coreAction: path.join(projectRoot, 'core', 'server', 'actions', 'Greet.lua'),
-      moduleAction: path.join(projectRoot, 'modules', 'Townhall', 'server', 'actions', 'Example.lua'),
+      moduleAction: path.join(projectRoot, 'modules', 'Shop', 'server', 'actions', 'Example.lua'),
       pluginAction: path.join(projectRoot, 'plugins', 'Shop', 'server', 'actions', 'ExampleAction.lua'),
       policy: path.join(projectRoot, 'plugins', 'PolicyHost', 'server', 'policies', 'CanUseTerminalPolicy.lua'),
       pluginMain: path.join(projectRoot, 'plugins', 'Shop', 'server', 'main.lua'),
-      interaction: path.join(projectRoot, 'modules', 'Townhall', 'server', 'interactions', 'TerminalInteraction.lua'),
+      interaction: path.join(projectRoot, 'modules', 'Shop', 'server', 'interactions', 'TerminalInteraction.lua'),
     };
     for (const file of Object.values(generated)) assert(await fs.pathExists(file), `missing generated file: ${file}`);
 
@@ -97,14 +97,14 @@ dofile(arg[1])
 dofile(arg[2])
 dofile(arg[3])
 assert(registered.core_greet, 'core action was not registered')
-assert(registered.townhall_example, 'module action was not registered')
-assert(registered.shop_example, 'plugin action was not registered')
+assert(registered.module_shop_example, 'module action was not registered')
+assert(registered.plugin_shop_example, 'plugin action was not registered')
 assert(registered.core_greet(player, {}) == true)
-assert(registered.townhall_example(player, {}) == true)
-assert(registered.shop_example(player, {}) == true)
+assert(registered.module_shop_example(player, {}) == true)
+assert(registered.plugin_shop_example(player, {}) == true)
 assert(registered.core_greet({}, {}) == false, 'core action must reject non-Player inputs')
-assert(registered.townhall_example({}, {}) == false, 'module action must reject non-Player inputs')
-assert(registered.shop_example({}, {}) == false, 'plugin action must reject non-Player inputs')
+assert(registered.module_shop_example({}, {}) == false, 'module action must reject non-Player inputs')
+assert(registered.plugin_shop_example({}, {}) == false, 'plugin action must reject non-Player inputs')
 assert(notificationCount == 0, 'placeholder actions should not perform unrelated notification work')
 
 dofile(arg[4])

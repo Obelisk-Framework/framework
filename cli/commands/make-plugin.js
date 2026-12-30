@@ -231,7 +231,7 @@ async function generatePluginActions(pluginDir, pluginName) {
   await fs.ensureDir(path.join(pluginDir, 'server', 'actions'));
   
   const actionContent = `-- Example action for ${pluginName}
-ActionService.register('${pluginName.toLowerCase()}_example', function(player, data)
+ActionService.register('plugin_${pluginName.toLowerCase()}_example', function(player, data)
     if not player or type(player.getSource) ~= 'function' then return false, 'Player not found' end
     local source = player:getSource()
     print('[${pluginName}] Example action triggered by player ' .. tostring(source))
