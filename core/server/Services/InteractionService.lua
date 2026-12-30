@@ -257,8 +257,8 @@ end
 
 --- Authorize a server-side operation against a live, nearby interaction.
 --- A caller-provided live id only narrows the server registry lookup; no
---- client-supplied interaction record is accepted. Recheck mode preserves
---- access policies while avoiding a second cooldown charge.
+--- client-supplied interaction record is accepted. This revalidates access
+--- policies without charging action or interaction cooldowns.
 --- @param player Player
 --- @param actionId string Registered physical interaction action
 --- @param optionKey string|nil Optional key in the server interaction options
@@ -286,10 +286,10 @@ function InteractionService.authorize(player, actionId, optionKey, optionValue, 
     if not PolicyService or type(PolicyService.checkSync) ~= 'function' then
         return false, 'Access checks are unavailable'
     end
-    local allowed, policyReason = PolicyService.checkSync(player, 'action', actionId, true)
+    local allowed, policyReason = PolicyService.checkSync(player, 'action', actionId)
     if not allowed then return false, policyReason or 'Action access denied' end
     if interaction.dbInteractionId then
-        allowed, policyReason = PolicyService.checkSync(player, 'interaction', interaction.dbInteractionId, true)
+        allowed, policyReason = PolicyService.checkSync(player, 'interaction', interaction.dbInteractionId)
         if not allowed then return false, policyReason or 'Interaction access denied' end
     end
 

@@ -9,7 +9,6 @@ dofile(ROOT .. '/core/server/ORM/Dialects/Init.lua')
 dofile(ROOT .. '/core/server/ORM/Dialects/MySQL.lua')
 dofile(ROOT .. '/core/server/ORM/Dialects/Postgres.lua')
 dofile(ROOT .. '/core/server/ORM/Database.lua')
-dofile(ROOT .. '/core/server/ORM/Collection.lua')
 dofile(ROOT .. '/core/server/ORM/QueryBuilder.lua')
 dofile(ROOT .. '/core/server/ORM/BaseModel.lua')
 dofile(ROOT .. '/core/server/Models/ActionPolicy.lua')
@@ -183,6 +182,37 @@ test('check: denies when an attached policy validator returns false', function()
     end)
 end)
 
+test('checkSync: access revalidation skips cooldown while execution checks still enforce it', function()
+    withFakeDb(function()
+        local accessCalls, cooldownCalls = 0, 0
+        PolicyService.register('access', function()
+            accessCalls = accessCalls + 1
+            return true
+        end)
+        PolicyService.register('cooldown', function()
+            cooldownCalls = cooldownCalls + 1
+            return false, 'cooldown active'
+        end)
+        PolicyService.attach('action', 'shop:open', 'access', {})
+        PolicyService.attach('action', 'shop:open', 'cooldown', {})
+
+        local player = { getSource = function() return 1 end }
+        local allowed, reason = PolicyService.checkSync(player, 'action', 'shop:open')
+        eq(allowed, true)
+        eq(reason, nil)
+        eq(accessCalls, 1)
+        eq(cooldownCalls, 0)
+
+        PolicyService.check(player, 'action', 'shop:open', function(ok, denialReason)
+            allowed, reason = ok, denialReason
+        end)
+        eq(allowed, false)
+        eq(reason, 'cooldown active')
+        eq(accessCalls, 2)
+        eq(cooldownCalls, 1)
+    end)
+end)
+
 test('check and checkSync: translate policy defaults and preserve custom reasons', function()
     local scenarios = {
         {
@@ -223,34 +253,6 @@ test('check and checkSync: translate policy defaults and preserve custom reasons
             eq(actualReason, scenario.expected, method .. ' ' .. scenario.name .. ' reason')
         end
     end
-end)
-
-test('checkSync: recheck skips only cooldown and still runs access policies', function()
-    withFakeDb(function()
-        local accessCalls, cooldownCalls = 0, 0
-        PolicyService.register('access', function()
-            accessCalls = accessCalls + 1
-            return true
-        end)
-        PolicyService.register('cooldown', function()
-            cooldownCalls = cooldownCalls + 1
-            return false, 'cooldown active'
-        end)
-        PolicyService.attach('action', 'shop:open', 'access', {})
-        PolicyService.attach('action', 'shop:open', 'cooldown', {})
-
-        local allowed, reason = PolicyService.checkSync({ getSource = function() return 1 end }, 'action', 'shop:open', true)
-        eq(allowed, true)
-        eq(reason, nil)
-        eq(accessCalls, 1)
-        eq(cooldownCalls, 0)
-
-        allowed, reason = PolicyService.checkSync({ getSource = function() return 1 end }, 'action', 'shop:open')
-        eq(allowed, false)
-        eq(reason, 'cooldown active')
-        eq(accessCalls, 2)
-        eq(cooldownCalls, 1)
-    end)
 end)
 
 --------------------------------------------------------------------------------
