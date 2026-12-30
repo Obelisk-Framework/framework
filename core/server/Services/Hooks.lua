@@ -1,9 +1,11 @@
 Hooks = {}
 local registeredHooks = {}
 
+Hooks.ASYNC_TIMEOUT_MS = 5000
+
 --- Register a hook callback for a specific hook event.
--- @param hookName string: Event name to hook into.
--- @param callback function: Function to call when hook runs.
+-- @param hookName string Event name to hook into.
+-- @param callback function Function to call when hook runs.
 function Hooks.registerHook(hookName, callback)
     if not registeredHooks[hookName] then
         registeredHooks[hookName] = {}
@@ -11,15 +13,13 @@ function Hooks.registerHook(hookName, callback)
     table.insert(registeredHooks[hookName], callback)
 end
 
---- Run all registered hook callbacks for a hook event.
--- Collect results in order of registration.
--- Supports synchronous and asynchronous (callback-based) hooks.
--- @param hookName string: Event name.
--- @param ... any: Arguments to pass to each hook callback.
--- @param finalCallback function(results): Called after all hooks run, with array of results.
+--- Run registered hooks sequentially; async hooks return a function(done).
+-- The timeout applies only to returned starter functions; synchronous hooks run inline.
+-- Errors and timeouts settle as false; each hook and the chain complete once.
+-- @param hookName string Event name.
+-- @param finalCallback function Called after every hook settles.
 function Hooks.runHook(hookName, finalCallback, ...)
     local hooks = registeredHooks[hookName] or {}
-
     local results = {}
     local index = 1
     local args = {...}
@@ -32,28 +32,51 @@ function Hooks.runHook(hookName, finalCallback, ...)
 
         local hook = hooks[index]
         index = index + 1
+        local settled = false
 
-        -- Try to run hook; handle sync or async style
+        local function settle(result)
+            if settled then
+                print("Hook '" .. hookName .. "' completed more than once")
+                return
+            end
+
+            settled = true
+            if result ~= nil then
+                results[#results + 1] = result
+            end
+            runNext()
+        end
+
         local ok, result = pcall(hook, table.unpack(args))
         if not ok then
             print(("Hook '%s' handler error: %s"):format(hookName, result))
-            results[#results + 1] = nil
-            runNext()
+            settle(false)
             return
         end
 
-        if type(result) == "function" then
-            -- Assume async style: hook received a callback to call with result
-            -- e.g. function(..., cb) return function(result) cb(result) end end
-            result(function(res)
-                results[#results + 1] = res
-                runNext()
-            end)
-        else
-            -- Synchronous result
-            results[#results + 1] = result
-            runNext()
+        if type(result) ~= 'function' then
+            settle(result)
+            return
         end
+
+        SetTimeout(Hooks.ASYNC_TIMEOUT_MS, function()
+            if not settled then
+                print("Hook '" .. hookName .. "' timed out")
+                settle(false)
+            end
+        end)
+
+        -- Run the async starter separately so a yielding hook cannot block the
+        -- timeout or keep an ActionService.execute waiter from being released.
+        Citizen.CreateThread(function()
+            if settled then return end
+
+            local started, startError = pcall(result, settle)
+            if not started then
+                print(("Hook '%s' async handler error: %s"):format(hookName, startError))
+                settle(false)
+            end
+        end)
     end
 
     runNext()

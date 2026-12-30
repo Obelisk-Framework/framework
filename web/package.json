@@ -7,15 +7,15 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "node src/lib/hudLayout.test.js"
+    "test": "node src/lib/hudLayout.test.js && node src/lib/translations.test.js"
   },
   "dependencies": {
     "dompurify": "^3.5.0",
-    "vue": "^3.5.22",
+    "vue": "^3.5.48",
     "vue-router": "^4.5.1"
   },
   "devDependencies": {
-    "@vitejs/plugin-vue": "^6.0.1",
+    "@vitejs/plugin-vue": "^6.1.2",
     "autoprefixer": "^10.4.21",
     "postcss": "^8.5.26",
     "tailwindcss": "^4.3.3",

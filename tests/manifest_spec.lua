@@ -43,6 +43,10 @@ end
 
 local filesBlock = assert(manifest:match('files%s*{(.-)}'), 'fxmanifest.lua must declare a files block')
 local sharedScriptsBlock = assert(manifest:match('shared_scripts%s*{(.-)}'), 'fxmanifest.lua must declare shared_scripts')
+assert(sharedScriptsBlock:find("'core/locales/*.lua'", 1, true),
+    'core locale files must load as shared scripts')
+assert(sharedScriptsBlock:find("'plugins/*?/locales/*.lua'", 1, true),
+    'plugin locale files must load as shared scripts')
 for _, pattern in ipairs(sharedExamples) do
     assert(filesBlock:find("'" .. pattern .. "'", 1, true),
         'fxmanifest.lua must package shared config examples: ' .. pattern)
@@ -75,8 +79,11 @@ assert(moduleServer < serverBootstrap and pluginServer < serverBootstrap,
 
 local moduleClient = assert(manifest:find("'modules/*?/client/**/*.lua'", 1, true))
 local pluginClient = assert(manifest:find("'plugins/*?/client/**/*.lua'", 1, true))
+local clientTranslations = assert(manifest:find("'core/client/TranslationsService.lua'", 1, true))
 local clientBootstrap = assert(manifest:find("'core/client/bootstrap.lua'", 1, true))
 assert(moduleClient < clientBootstrap and pluginClient < clientBootstrap,
     'module and plugin client scripts must load before client bootstrap')
+assert(clientTranslations < clientBootstrap,
+    'client translation callbacks must register before client bootstrap')
 
 print('manifest glob and load-order checks passed')
