@@ -126,10 +126,6 @@ local function chain(methodName)
             relationQueryBuilders[self] = NO_QUERY
         end
         rawset(self, '__queryModified', true)
-        if methodName == 'where' or methodName == 'whereIn'
-            or methodName == 'whereNull' or methodName == 'whereNotNull' then
-            rawset(self, '__queryFiltered', true)
-        end
         return self
     end
 end
