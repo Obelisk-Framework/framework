@@ -101,7 +101,7 @@ Add usage instructions here.
     await fs.ensureDir(path.join(moduleDir, 'server', 'actions'));
     await fs.writeFile(
       path.join(moduleDir, 'server', 'actions', 'Example.lua'),
-      `-- Example action for ${moduleName}\nreturn function(source, data)\n    print('[${moduleName}] Example action triggered by player ' .. source)\nend\n`
+      `-- Example action for ${moduleName}\nreturn function(player, data)\n    print('[${moduleName}] Example action triggered by player ' .. player:getSource())\nend\n`
     );
   }
   

@@ -25,6 +25,8 @@ files {
 -- Shared scripts (load order matters)
 shared_scripts {
     'core/shared/**/*.lua',
+    'core/locales/*.lua',
+    'plugins/*?/locales/*.lua',
     -- Cfx's MatchFiles strips the character immediately before a slash when
     -- it enters the recursive wildcard path. The trailing ? keeps the * in
     -- the directory prefix, so every provisioned module/plugin is expanded.
@@ -83,6 +85,7 @@ client_scripts {
     'core/client/Services/NotificationService.lua',
     'core/client/Services/ProgressService.lua',
     'core/client/Services/**/*.lua',
+    'core/client/TranslationsService.lua',
     'core/server/Services/storage/sha256.lua',
 
     -- Client Actions
