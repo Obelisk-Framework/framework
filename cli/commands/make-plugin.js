@@ -231,11 +231,11 @@ async function generatePluginActions(pluginDir, pluginName) {
   await fs.ensureDir(path.join(pluginDir, 'server', 'actions'));
   
   const actionContent = `-- Example action for ${pluginName}
-return function(source, data)
-    print('[${pluginName}] Example action triggered by player ' .. source)
+return function(player, data)
+    print('[${pluginName}] Example action triggered by player ' .. player:getSource())
     
     -- Add your action logic here
-    NotificationService.success(source, '${pluginName}', 'Action executed successfully!')
+    NotificationService.success(player, '${pluginName}', 'Action executed successfully!')
 end
 `;
   
@@ -247,9 +247,7 @@ async function generatePluginCommands(pluginDir, pluginName) {
   await fs.ensureDir(path.join(pluginDir, 'server', 'commands'));
   
   const commandContent = `-- Example command for ${pluginName}
-RegisterCommand('${pluginName.toLowerCase()}', function(source, args, rawCommand)
-    local player = source
-    
+Obelisk.registerCommand('${pluginName.toLowerCase()}', function(player, args, rawCommand)
     -- Add your command logic here
     NotificationService.info(player, '${pluginName}', 'Command executed!')
 end, false)
@@ -321,8 +319,8 @@ Citizen.CreateThread(function()
 end)
 
 -- Register actions
-${features.includes('actions') ? `ActionService.register('${pluginName.toLowerCase()}_example', function(source, data)
-    print('[${pluginName}] Action triggered')
+${features.includes('actions') ? `ActionService.register('${pluginName.toLowerCase()}_example', function(player, data)
+    print('[${pluginName}] Action triggered by player ' .. player:getSource())
 end)` : ''}
 `;
   

@@ -73,14 +73,9 @@ async function makeAction(name) {
 --- Action ID: ${details.actionId}
 --- Triggered by: keybinds, interactions, or manual calls
 
-return function(source, data)
+return function(player, data)
+    local source = player:getSource()
     print('[${actionName}] Triggered by player ' .. source)
-    
-    -- Validate player exists
-    if not source or source == 0 then
-        print('[${actionName}] Invalid player source')
-        return
-    end
     
     -- Get player data
     local playerPed = GetPlayerPed(source)
@@ -94,7 +89,7 @@ return function(source, data)
     local canPerformAction = true
     
     if not canPerformAction then
-        NotificationService.error(source, '${actionName}', 'Cannot perform this action')
+        NotificationService.error(player, '${actionName}', 'Cannot perform this action')
         return
     end
     
@@ -102,7 +97,7 @@ return function(source, data)
     -- Add your logic here
     
     -- Send success notification
-    NotificationService.success(source, '${actionName}', 'Action completed successfully')
+    NotificationService.success(player, '${actionName}', 'Action completed successfully')
     
     -- Trigger client-side effects if needed
     -- TriggerClientEvent('obelisk:${details.actionId}:execute', source, data)
