@@ -179,6 +179,7 @@ test('getAsync waits for hydration and nested eager-load I/O before completion',
     end
     Parent:with('children.detail'):getAsync(function(models)
         completed = completed + 1
+        eq(type(models.map), 'function')
         eq(models[1].metadata.ready, true)
         eq(models[1].children[1].detail.id, 3)
     end)

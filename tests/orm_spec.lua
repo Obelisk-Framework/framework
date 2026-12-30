@@ -1278,13 +1278,122 @@ test('BaseModel: where(...):get() (filtered) also decodes and wraps', function()
     eq(results[1].fields.color, 'blue', 'where():get(): decoded value correct')
 end)
 
-test('QueryBuilder.get(): bare QueryBuilder (no model) returns raw rows', function()
+test('QueryBuilder.get(): bare QueryBuilder wraps raw rows in a collection', function()
     local original = Database.query
     Database.query = function(sql, params) return {{id = 1, fields = '{"a":1}'}} end
     local results = QueryBuilder.new('categories'):get()
     Database.query = original
 
     eq(type(results[1].fields), 'string', 'bare QueryBuilder: no decoding, still a string')
+    truthy(type(results.map) == 'function', 'bare QueryBuilder: returns a Collection')
+end)
+
+test('QueryBuilder results are ordered table-backed collections with chainable list helpers', function()
+    local original = Database.query
+    Database.query = function()
+        return {
+            { id = 1, name = 'Alpha' },
+            { id = 2, name = 'Beta' },
+            { id = 3, name = 'Gamma' },
+        }
+    end
+
+    local rows = QueryBuilder.new('widgets'):get()
+    Database.query = original
+
+    eq(#rows, 3)
+    eq(rows[2].id, 2)
+    local visited = {}
+    eq(rows:each(function(row, index) visited[index] = row.id end), rows)
+    eq(visited[1], 1)
+    eq(visited[2], 2)
+    eq(visited[3], 3)
+
+    local names = rows
+        :filter(function(row) return row.id ~= 2 end)
+        :map(function(row) return { label = row.name } end)
+        :pluck('label')
+    eq(#names, 2)
+    eq(names[1], 'Alpha')
+    eq(names[2], 'Gamma')
+    local mapped = rows:map(function(row)
+        if row.id ~= 2 then return row.name end
+    end)
+    eq(#mapped, 2, 'map omits nil values and compacts the result list')
+    eq(mapped[1], 'Alpha')
+    eq(mapped[2], 'Gamma')
+
+    local query = Database.query
+    Database.query = function()
+        return {{ id = 1, value = Database.NULL }, { id = 2 }, { id = 3, value = 'kept' }}
+    end
+    local nullable = QueryBuilder.new('widgets'):get():pluck('value')
+    Database.query = query
+    eq(#nullable, 2, 'nil pluck values are omitted')
+    eq(nullable[1], Database.NULL, 'Database.NULL is retained by pluck')
+    eq(nullable[2], 'kept')
+
+    local ids = {}
+    for _, row in ipairs(rows) do table.insert(ids, row.id) end
+    eqList(ids, { 1, 2, 3 })
+end)
+
+test('Collection keyBy and groupBy return plain dictionaries', function()
+    local original = Database.query
+    Database.query = function()
+        return {
+            { id = 1, key = 'map', group = 'map', value = Database.NULL },
+            { id = 2, key = 7, group = 7, value = 'seven' },
+            { id = 3, key = 'map', group = 'map', value = 'last wins' },
+            { id = 4, value = 'missing key' },
+            { id = 5, key = Database.NULL, group = Database.NULL, value = 'null key' },
+        }
+    end
+
+    local rows = QueryBuilder.new('widgets'):get()
+    Database.query = original
+
+    local keyed = rows:keyBy('key')
+    eq(keyed.map.id, 3, 'duplicate key uses last row; data key named like a method is retained')
+    eq(keyed[7].id, 2, 'numeric keys are retained')
+    eq(keyed[Database.NULL].id, 5, 'Database.NULL is a usable key')
+    eq(keyed[4], nil, 'keyBy does not synthesize a key for a nil field')
+    eq(keyed.each, nil, 'missing dictionary keys do not resolve to collection methods')
+    eq(getmetatable(keyed), nil, 'keyBy returns a plain table')
+    local keyedCount = 0
+    for _ in pairs(keyed) do keyedCount = keyedCount + 1 end
+    eq(keyedCount, 3, 'duplicate keys overwrite earlier rows')
+
+    local groups = rows:groupBy('group')
+    eq(#groups.map, 2)
+    eq(groups.map:pluck('id')[2], 3)
+    eq(groups[7][1].id, 2)
+    eq(groups[Database.NULL][1].id, 5)
+    eq(groups[4], nil, 'groupBy omits rows whose group key is nil')
+    eq(getmetatable(groups), nil, 'groupBy returns a plain table')
+end)
+
+test('Collection helpers handle empty query results', function()
+    local original = Database.query
+    Database.query = function() return {} end
+    local rows = QueryBuilder.new('widgets'):get()
+    Database.query = original
+
+    eq(#rows, 0)
+    eq(rows:each(function() error('empty each must not call back') end), rows)
+    eq(#rows:map(function() error('empty map must not call back') end), 0)
+    eq(#rows:filter(function() error('empty filter must not call back') end), 0)
+    eq(#rows:pluck('id'), 0)
+    eq(next(rows:keyBy('id')), nil)
+    eq(next(rows:groupBy('id')), nil)
+end)
+
+test('raw QueryBuilder:get preserves non-table database results', function()
+    local original = Database.query
+    Database.query = function() return nil end
+    local result = QueryBuilder.new('widgets'):get()
+    Database.query = original
+    eq(result, nil)
 end)
 
 test('BaseModel.with: single-level eager load batches into one query per relation', function()
@@ -2469,6 +2578,7 @@ test('BaseModel:all() runs the same query as an unfiltered get()', function()
     Database.query = original
 
     eq(#widgets, 1)
+    eq(type(widgets.map), 'function')
     truthy(capturedSql:find('FROM `widgets`'), 'all() should query the model\'s table')
     falsy(capturedSql:find('WHERE'), 'all() should carry no WHERE clause')
 end)
@@ -2486,6 +2596,7 @@ test('BaseModel:allAsync() calls back with every row', function()
     Database.query = original
 
     eq(#result, 2, 'allAsync should call back with all rows')
+    eq(type(result.map), 'function', 'allAsync should call back with a Collection')
 end)
 
 test('whereHas: hasMany wraps a correlated EXISTS subquery on the related table', function()
