@@ -656,7 +656,9 @@ local LOAD_STRATEGIES = {
     end,
     belongsTo = function(self, relationName, relation)
         local foreignValue = self.attributes[relation.foreignKey]
-        self.relations[relationName] = relation.relatedModel:find(foreignValue)
+        self.relations[relationName] = relation.relatedModel:newQuery()
+            :where(relation.ownerKey, foreignValue)
+            :first()
     end,
     belongsToMany = function(self, relationName, relation)
         local localId = self.attributes[self.primaryKey]
@@ -1073,6 +1075,8 @@ end
 --- @param t table
 --- @return table
 function BaseModel:copyTable(t)
+    if t == Database.NULL then return t end
+
     local copy = {}
     for k, v in pairs(t) do
         if type(v) == 'table' then
@@ -1091,7 +1095,7 @@ end
 function BaseModel:encodeJsonCasts(attributes)
     local encoded = self:copyTable(attributes)
     for key, castType in pairs(self.casts or {}) do
-        if castType == 'json' and type(encoded[key]) == 'table' then
+        if castType == 'json' and type(encoded[key]) == 'table' and encoded[key] ~= Database.NULL then
             encoded[key] = json.encode(encoded[key])
         end
     end

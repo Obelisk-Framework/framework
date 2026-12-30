@@ -228,21 +228,23 @@ function InteractionService.use(player, interactionId)
         if not allowed then
             NotificationService.notify(player, {
                 type = 'error',
-                title = 'Access Denied',
-                description = reason or 'You cannot use this interaction'
+                title = player:_('core.access_denied_title'),
+                description = reason or player:_('core.interaction_denied')
             })
             return
         end
 
-        -- Execute associated action
+        -- Execute the associated action and emit interaction:use only when
+        -- its policy, before-hooks, and handler all report success.
         if interaction.action then
-            ActionService.execute(player, interaction.action, {
+            local succeeded = ActionService.execute(player, interaction.action, {
                 interactionId = interactionId,
                 interaction = interaction
             })
+            if not succeeded then return end
         end
 
-        -- Run hook for extensibility
+        -- Interactions without an action still reach this extension point.
         Hooks.runHook('interaction:use', function() end, player, interaction)
     end)
 end

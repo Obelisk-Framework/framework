@@ -150,7 +150,8 @@ end
 --- @param columnName string
 --- @return table|nil { type, length, nullable, default }
 function PostgresDialect.introspectColumn(tableName, columnName)
-    local sql = 'SELECT data_type, character_maximum_length, is_nullable, column_default ' ..
+    local sql = 'SELECT data_type, character_maximum_length, numeric_precision, numeric_scale, ' ..
+                'is_nullable, column_default ' ..
                 'FROM information_schema.columns WHERE ' ..
                 PostgresDialect.tableExistsPredicate() ..
                 ' AND table_name = $1 AND column_name = $2'
@@ -161,6 +162,8 @@ function PostgresDialect.introspectColumn(tableName, columnName)
     return {
         type = row.data_type,
         length = row.character_maximum_length and tonumber(row.character_maximum_length) or nil,
+        precision = row.numeric_precision and tonumber(row.numeric_precision) or nil,
+        scale = row.numeric_scale and tonumber(row.numeric_scale) or nil,
         nullable = row.is_nullable == 'YES',
         default = row.column_default,
     }

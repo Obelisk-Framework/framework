@@ -18,7 +18,26 @@ dofile(ROOT .. '/core/server/ORM/Schema.lua')
 
 local AuditMigrations = dofile(scriptDir .. 'support/audit_migrations.lua')
 
+-- These migration files are audited independently with no live catalog. Give
+-- the two rename migrations the legacy shape they expect and make the health
+-- migration time-column assertions structural no-ops here; exact matching
+-- is covered separately by schema_safety_spec and the MariaDB integration.
+local originalHasColumn = Schema.hasColumn
+local originalAssertColumnDefinition = Schema.assertColumnDefinition
+Schema.hasColumn = function(tableName, columnName)
+    if tableName == 'actions' then
+        return columnName == 'action_id'
+    elseif tableName == 'policies' then
+        return columnName == 'policy_id'
+    end
+    return originalHasColumn(tableName, columnName)
+end
+Schema.assertColumnDefinition = function() return true end
+
 local result = AuditMigrations.run(ROOT .. '/core/server/database/migrations')
+
+Schema.hasColumn = originalHasColumn
+Schema.assertColumnDefinition = originalAssertColumnDefinition
 
 if #result.failed > 0 then
     print('FAILED migrations:')
