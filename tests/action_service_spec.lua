@@ -13,11 +13,19 @@ dofile(ROOT .. '/core/server/ORM/QueryBuilder.lua')
 dofile(ROOT .. '/core/server/ORM/BaseModel.lua')
 dofile(ROOT .. '/core/server/Models/Action.lua')
 dofile(ROOT .. '/core/server/Services/Hooks.lua')
+dofile(ROOT .. '/core/shared/Settings.lua')
 
 -- ActionService.lua registers a net event handler via Obelisk.onClient at
 -- module load time. These tests don't exercise the event handler, so a
 -- minimal stub is enough to let the file load.
-_G.Obelisk = _G.Obelisk or {onClient = function() end}
+local eventHandlers = {}
+_G.Obelisk = _G.Obelisk or {}
+_G.Obelisk.onClient = _G.Obelisk.onClient or function() end
+local originalOn = _G.Obelisk.on
+_G.Obelisk.on = function(name, handler)
+    eventHandlers[name] = handler
+    if originalOn then return originalOn(name, handler) end
+end
 
 dofile(ROOT .. '/core/server/Services/ActionService.lua')
 
@@ -49,11 +57,35 @@ local function withRestoredExecutionGlobals(fn)
     local savedPolicyService, savedNotificationService = PolicyService, NotificationService
     local savedSetTimeout = SetTimeout
     local savedAwait, savedCreateThread = Citizen.Await, Citizen.CreateThread
+    local savedSettings, savedGetGameTimer = Settings, GetGameTimer
+    local savedCooldowns, savedRegistry = ActionService.cooldowns, ActionService.registry
+    local savedRunHook = Hooks.runHook
     local ok, err = pcall(fn)
     PolicyService, NotificationService = savedPolicyService, savedNotificationService
     SetTimeout = savedSetTimeout
     Citizen.Await, Citizen.CreateThread = savedAwait, savedCreateThread
+    Settings, GetGameTimer = savedSettings, savedGetGameTimer
+    ActionService.cooldowns, ActionService.registry = savedCooldowns, savedRegistry
+    Hooks.runHook = savedRunHook
     if not ok then error(err, 2) end
+end
+
+local function withCooldownState(fn)
+    withRestoredExecutionGlobals(function()
+        local now = 1000
+        Settings = { actions = { defaultCooldown = 1000 } }
+        GetGameTimer = function() return now end
+        ActionService.cooldowns = {}
+        ActionService.registry = {}
+        PolicyService = nil
+        NotificationService = nil
+        Hooks.runHook = function(_, callback) callback({}) end
+        fn(function(value) now = value end)
+    end)
+end
+
+local function cooldownPlayer(source)
+    return { getSource = function() return source end }
 end
 
 --- Fakes the `actions` table as an in-memory list, so ActionService.register's
@@ -454,6 +486,89 @@ test('execute: after-hook timeout keeps the successful outcome after late callba
         eq(awaitCalls, 1)
         eq(ok, true)
         eq(reason, 'ok')
+    end)
+end)
+
+test('execute: cooldown charges once per player and action after a successful invocation', function()
+    withCooldownState(function()
+        local calls = 0
+        ActionService.registry['test:cooldown-default'] = {
+            handler = function() calls = calls + 1; return true end,
+        }
+        local firstPlayer, secondPlayer = cooldownPlayer(101), cooldownPlayer(102)
+
+        local ok, reason = ActionService.execute(firstPlayer, 'test:cooldown-default', {})
+        eq(ok, true)
+        eq(reason, 'ok')
+        ok, reason = ActionService.execute(firstPlayer, 'test:cooldown-default', {})
+        eq(ok, false)
+        eq(reason, 'denied')
+        eq(calls, 1)
+
+        ok = ActionService.execute(secondPlayer, 'test:cooldown-default', {})
+        eq(ok, true, 'a different player has an independent cooldown')
+        ActionService.registry['test:other-action'] = {
+            handler = function() calls = calls + 1; return true end,
+        }
+        ok = ActionService.execute(firstPlayer, 'test:other-action', {})
+        eq(ok, true, 'a different action has an independent cooldown')
+        eq(calls, 3)
+    end)
+end)
+
+test('execute: action cooldown overrides the default and zero disables it', function()
+    withCooldownState(function(setNow)
+        local calls = 0
+        ActionService.registry['test:cooldown-override'] = {
+            handler = function() calls = calls + 1; return true end,
+            options = { cooldown = 250 },
+        }
+        ActionService.registry['test:cooldown-disabled'] = {
+            handler = function() calls = calls + 1; return true end,
+            options = { cooldown = 0 },
+        }
+        local player = cooldownPlayer(103)
+
+        eq(ActionService.execute(player, 'test:cooldown-override', {}), true)
+        eq(ActionService.execute(player, 'test:cooldown-override', {}), false)
+        eq(ActionService.execute(player, 'test:cooldown-disabled', {}), true)
+        eq(ActionService.execute(player, 'test:cooldown-disabled', {}), true)
+        setNow(1250)
+        eq(ActionService.execute(player, 'test:cooldown-override', {}), true)
+        eq(calls, 4)
+    end)
+end)
+
+test('execute: policy denial does not charge the action cooldown', function()
+    withCooldownState(function()
+        local calls = 0
+        local player = cooldownPlayer(105)
+        ActionService.registry['test:cooldown-access'] = {
+            handler = function() calls = calls + 1; return true end,
+        }
+        PolicyService = { check = function(_, _, _, callback) callback(false, 'restricted') end }
+        local ok, reason = ActionService.execute(player, 'test:cooldown-access', {})
+        eq(ok, false)
+        eq(reason, 'denied')
+        PolicyService = nil
+        ok = ActionService.execute(player, 'test:cooldown-access', {})
+        eq(ok, true)
+        eq(calls, 1)
+    end)
+end)
+
+test('playerDropped: clears that player cooldown state', function()
+    withCooldownState(function()
+        local player = cooldownPlayer(106)
+        ActionService.registry['test:cooldown-disconnect'] = {
+            handler = function() return true end,
+        }
+        eq(ActionService.execute(player, 'test:cooldown-disconnect', {}), true)
+        eq(ActionService.execute(player, 'test:cooldown-disconnect', {}), false)
+        _G.source = 106
+        eventHandlers.playerDropped()
+        _G.source = nil
+        eq(ActionService.execute(player, 'test:cooldown-disconnect', {}), true)
     end)
 end)
 

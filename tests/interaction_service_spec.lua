@@ -174,8 +174,8 @@ test('authorize: matches a nearby live action and numeric target ids canonically
             x = 1, y = 0, z = 0, action = 'shop:open', options = { shopId = 12 },
         })
         local checks = {}
-        PolicyService.checkSync = function(_, resourceType, resourceId, recheck)
-            checks[#checks + 1] = { resourceType, resourceId, recheck }
+        PolicyService.checkSync = function(_, resourceType, resourceId)
+            checks[#checks + 1] = { resourceType, resourceId }
             return true
         end
 
@@ -185,10 +185,8 @@ test('authorize: matches a nearby live action and numeric target ids canonically
         eq(#checks, 2)
         eq(checks[1][1], 'action')
         eq(checks[1][2], 'shop:open')
-        eq(checks[1][3], true)
         eq(checks[2][1], 'interaction')
         eq(checks[2][2], 42)
-        eq(checks[2][3], true)
     end)
 end)
 

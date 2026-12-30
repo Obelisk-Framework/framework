@@ -189,7 +189,7 @@ local function initializeServer()
     ActionService.register('use_interaction', function(player, data)
         -- This is handled by InteractionService
         print('[Action] use_interaction called by player ' .. player:getSource())
-    end, { label = 'Interact', default_key = 'E' })
+    end, { label = 'Interact', default_key = 'E', cooldown = 0 })
 
     -- This action is registered after the initial migration-time flush while
     -- Database.isReady() is still false. Persist it before plugins proceed.

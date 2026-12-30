@@ -182,7 +182,7 @@ test('check: denies when an attached policy validator returns false', function()
     end)
 end)
 
-test('checkSync: recheck skips only cooldown and still runs access policies', function()
+test('checkSync: access revalidation skips cooldown while execution checks still enforce it', function()
     withFakeDb(function()
         local accessCalls, cooldownCalls = 0, 0
         PolicyService.register('access', function()
@@ -196,13 +196,16 @@ test('checkSync: recheck skips only cooldown and still runs access policies', fu
         PolicyService.attach('action', 'shop:open', 'access', {})
         PolicyService.attach('action', 'shop:open', 'cooldown', {})
 
-        local allowed, reason = PolicyService.checkSync({ getSource = function() return 1 end }, 'action', 'shop:open', true)
+        local player = { getSource = function() return 1 end }
+        local allowed, reason = PolicyService.checkSync(player, 'action', 'shop:open')
         eq(allowed, true)
         eq(reason, nil)
         eq(accessCalls, 1)
         eq(cooldownCalls, 0)
 
-        allowed, reason = PolicyService.checkSync({ getSource = function() return 1 end }, 'action', 'shop:open')
+        PolicyService.check(player, 'action', 'shop:open', function(ok, denialReason)
+            allowed, reason = ok, denialReason
+        end)
         eq(allowed, false)
         eq(reason, 'cooldown active')
         eq(accessCalls, 2)

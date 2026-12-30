@@ -174,16 +174,14 @@ function PolicyService.check(player, resourceType, resourceId, callback)
     checkNext()
 end
 
---- Synchronous version of check (for use in sync contexts)
+--- Synchronous access-only version of check. Cooldown policies are evaluated
+--- by the full check used for action execution, not during access revalidation.
 --- @param player Player
 --- @param resourceType string
 --- @param resourceId any
---- @param recheck boolean When true, skip only the cooldown policy. Use
----   this when revalidating access after the initial action has already
----   passed its cooldown check.
 --- @return boolean allowed
 --- @return string reason
-function PolicyService.checkSync(player, resourceType, resourceId, recheck)
+function PolicyService.checkSync(player, resourceType, resourceId)
     local policies = PolicyService.getPolicies(resourceType, resourceId)
 
     if #policies == 0 then
@@ -191,7 +189,7 @@ function PolicyService.checkSync(player, resourceType, resourceId, recheck)
     end
 
     for _, attachment in ipairs(policies) do
-        if not recheck or attachment.policyId ~= 'cooldown' then
+        if attachment.policyId ~= 'cooldown' then
             local policy = PolicyService.registry[attachment.policyId]
 
             if policy then
