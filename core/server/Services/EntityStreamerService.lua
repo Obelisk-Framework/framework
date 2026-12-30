@@ -620,19 +620,19 @@ function EntityStreamerService.updatePlayerChunks(player, x, y, facingChunk)
         EntityStreamerService.playerLoad[src] = { ped = 0, object = 0, pickup = 0 }
     end
 
-    if not EntityStreamerService.playerChunks[player:getSource()] then
-        EntityStreamerService.playerChunks[player:getSource()] = {
+    if not EntityStreamerService.playerChunks[src] then
+        EntityStreamerService.playerChunks[src] = {
             currentChunk = currentChunk,
             activeChunks = {},
             pendingTier = nil,
             pendingTierTicks = 0,
         }
     end
-    local playerData = EntityStreamerService.playerChunks[player:getSource()]
+    local playerData = EntityStreamerService.playerChunks[src]
 
     local oldActiveChunks = playerData.activeChunks
     local newActiveChunks = selectTierWithHysteresis(
-        playerData, currentChunk, facingChunk, player:getSource())
+        playerData, currentChunk, facingChunk, src)
     local chunksToLoad, chunksToUnload = getChunkDeltas(oldActiveChunks, newActiveChunks, x, y)
 
     for _, chunk in ipairs(chunksToLoad) do
