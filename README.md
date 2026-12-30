@@ -206,24 +206,6 @@ The framework adapts native batch keys: `oxmysql` receives `{ query, values }`, 
 
 To select a custom MySQL resource, set `db_connector` to its resource name. It must export `executeSync(query, params)` and a native atomic `transactionSync(batch)` accepting `{ query, values }` entries. A compatible custom transaction may return `(true, 'committed')` or `(false, 'rolled_back'|'not_started'|'unsupported')`; `true` without a status also means committed. A false result without a definitive status or a thrown error is treated as unknown. Custom connectors do not support `expectedAffectedRows` through this framework API. The built-in `mysql-async` adapter does not expose this native transaction contract, so `Database.transaction` returns unsupported for it. PostgreSQL remains supported only through `oblsk_connector`.
 
-Direct relation methods return scoped, chainable read queries:
-
-```lua
-function Character:shells()
-    return self:belongsToMany(Shell, 'shell_owners', 'character_id', 'shell_id')
-end
-
-local shells = character:shells()
-    :where('object_budget', '>', 500)
-    :orderBy('name')
-    :limit(10)
-    :get()
-```
-
-Relation reads support `where`, `whereIn`, null filters, ordering, limits, offsets, `with`, `get`, `first`, `count`, and `exists`. Direct methods stay callable after `with()` or `load()`; read their eager or cached value with `character:load('shells')`.
-
-Keep relation definitions bare: return the relationship descriptor without chaining query methods. Apply filters and eager loads at the call site, such as `character:shells():where('enabled', true):get()`. `:load()`, `:with()`, and `whereHas()` use the relationship metadata and reject definitions that already chain filters or `with()`.
-
 #### Relation-scoped writes
 
 Direct relationship methods and `model:relation(name)` return scoped descriptors for one model instance. Query methods keep the relationship's owner condition and add filters to it:
@@ -243,6 +225,24 @@ end
 `create(attrs)` is available on `hasOne`, `hasMany`, `morphOne`, and `morphMany` relationships. The relationship's owner keys override matching input keys. Creation uses the related model's normal save path, including timestamps, JSON casts, and after-save hooks, and clears cached relation data after a successful insert. `belongsToMany:create()` is unsupported because creating the related row and its pivot row cannot be made atomic with the current insert API.
 
 For `belongsToMany`, `delete()` deletes related model rows found through the pivot relationship. A related row shared by multiple owners is deleted for all of them. Pivot cleanup follows the database's foreign-key delete rules.
+
+Direct relation methods return scoped, chainable read queries:
+
+```lua
+function Character:shells()
+    return self:belongsToMany(Shell, 'shell_owners', 'character_id', 'shell_id')
+end
+
+local shells = character:shells()
+    :where('object_budget', '>', 500)
+    :orderBy('name')
+    :limit(10)
+    :get()
+```
+
+Relation reads support `where`, `whereIn`, null filters, ordering, limits, offsets, `with`, `get`, `first`, `count`, and `exists`. Direct methods stay callable after `with()` or `load()`; read their eager or cached value with `character:load('shells')`.
+
+Keep relation definitions bare: return the relationship descriptor without chaining query methods. Apply filters and eager loads at the call site, such as `character:shells():where('enabled', true):get()`. `:load()`, `:with()`, and `whereHas()` use the relationship metadata and reject definitions that already chain filters or `with()`.
 
 ### Actions and interactions
 
