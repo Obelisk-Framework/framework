@@ -27,6 +27,10 @@ local function modelIndex(instance, key)
     if attrs and attrs[key] ~= nil then
         return attrs[key]
     end
+    local method = class[key]
+    if type(method) == 'function' then
+        return method
+    end
     local rels = rawget(instance, 'relations')
     if rels and rels[key] ~= nil then
         return rels[key]

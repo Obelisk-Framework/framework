@@ -31,14 +31,175 @@ function HasRelationships.initializeClass(class, parent)
 end
 
 function HasRelationships.install(BaseModel)
+local Relation = {}
+local relationQueryBuilders = setmetatable({}, { __mode = 'k' })
+
+local function relationIsEmpty(value)
+    return value == nil or (Database and value == Database.NULL)
+end
+
+local function morphModel(name)
+    if type(name) ~= 'string' then return nil end
+    local model = _G[name]
+    if type(model) ~= 'table' or type(model.newQuery) ~= 'function'
+        or type(model.table) ~= 'string' or type(model.primaryKey) ~= 'string' then
+        return nil
+    end
+    return model
+end
+
+--- Build and cache the scoped query for one relation descriptor. Keep the
+--- builder private so relation filters cannot escape the owner scope.
+local function relationQuery(relation)
+    local cached = relationQueryBuilders[relation]
+    if cached then return cached end
+
+    local parent = relation.parent
+    local attributes = type(parent) == 'table' and rawget(parent, 'attributes')
+    if type(attributes) ~= 'table' then return nil end
+
+    local related = relation.relatedModel
+    local ownerValue
+    if relation.type == 'morphTo' then
+        related = morphModel(attributes[relation.ownerTypeKey])
+        ownerValue = attributes[relation.ownerIdKey]
+    elseif relation.type == 'belongsTo' then
+        ownerValue = attributes[relation.foreignKey]
+    elseif relation.type == 'belongsToMany' then
+        ownerValue = attributes[parent.primaryKey]
+    else
+        ownerValue = attributes[relation.localKey]
+    end
+
+    if relationIsEmpty(ownerValue) or type(related) ~= 'table'
+        or type(related.newQuery) ~= 'function' then
+        return nil
+    end
+
+    local query = related:newQuery()
+    if relation.type == 'hasOne' or relation.type == 'hasMany' then
+        query:where(relation.foreignKey, ownerValue)
+    elseif relation.type == 'belongsTo' then
+        query:where(relation.ownerKey, ownerValue)
+    elseif relation.type == 'belongsToMany' then
+        local pivot = QueryBuilder.new(relation.pivotTable)
+            :selectRaw('1')
+            :whereRaw(
+                QueryBuilder.quoteIdentifier(relation.pivotTable .. '.' .. relation.relatedPivotKey) .. ' = ' ..
+                QueryBuilder.quoteIdentifier(related.table .. '.' .. related.primaryKey)
+            )
+            :where(relation.foreignPivotKey, ownerValue)
+        query:whereExists(pivot)
+    elseif relation.type == 'morphOne' or relation.type == 'morphMany' then
+        if type(relation.ownerTypeValue) ~= 'string' then return nil end
+        query:where(relation.ownerTypeKey, relation.ownerTypeValue)
+            :where(relation.ownerIdKey, ownerValue)
+    elseif relation.type == 'morphTo' then
+        query:where(related.primaryKey, ownerValue)
+    else
+        error(("relation query: unsupported relation type %q"):format(tostring(relation.type)))
+    end
+
+    relationQueryBuilders[relation] = query
+    return query
+end
+
+local function chain(methodName)
+    return function(self, ...)
+        local query = relationQuery(self)
+        if query then
+            if methodName == 'whereIn' then
+                local _, values = ...
+                if type(values) == 'table' and #values == 0 then
+                    query:whereRaw('1 = 0')
+                else
+                    query:whereIn(...)
+                end
+            else
+                query[methodName](query, ...)
+            end
+        end
+        if methodName ~= 'with' then rawset(self, '__queryModified', true) end
+        if methodName == 'where' or methodName == 'whereIn'
+            or methodName == 'whereNull' or methodName == 'whereNotNull' then
+            rawset(self, '__queryFiltered', true)
+        end
+        return self
+    end
+end
+
+for _, methodName in ipairs({ 'select', 'where', 'whereIn', 'whereNull', 'whereNotNull',
+    'orderBy', 'limit', 'offset', 'with' }) do
+    Relation[methodName] = chain(methodName)
+end
+
+function Relation:get()
+    local query = relationQuery(self)
+    return query and query:get() or {}
+end
+function Relation:getSync() return self:get() end
+function Relation:getAsync(callback) return Database.runAsync(function() return self:get() end, callback) end
+
+function Relation:first()
+    local query = relationQuery(self)
+    if not query then return nil end
+    local limit, result = query.limitValue, query:first()
+    query.limitValue = limit
+    return result
+end
+function Relation:firstAsync(callback) return Database.runAsync(function() return self:first() end, callback) end
+
+function Relation:count()
+    local query = relationQuery(self)
+    if not query then return 0 end
+    local limit, result = query.limitValue, query:count()
+    query.limitValue = limit
+    return result
+end
+function Relation:countAsync(callback) return Database.runAsync(function() return self:count() end, callback) end
+function Relation:exists() return self:first() ~= nil end
+function Relation:existsAsync(callback) return Database.runAsync(function() return self:exists() end, callback) end
+
+function Relation:invalidate()
+    local parent = self.parent
+    if type(parent) ~= 'table' or type(rawget(parent, 'attributes')) ~= 'table'
+        or type(rawget(parent, 'relations')) ~= 'table' then return end
+    if self.name then
+        parent.relations[self.name] = nil
+        parent.__loaded[self.name] = nil
+    else
+        parent.relations = {}
+        parent.__loaded = {}
+    end
+end
+
+Relation.__index = Relation
+
+local function newRelation(parent, fields)
+    fields.parent = parent
+    return setmetatable(fields, Relation)
+end
+
     --- Explicit accessor for the relation definer.
     --- @param key string
     --- @return table relation descriptor
     function BaseModel:relation(key)
         local relationDefs = rawget(self, '__relationDefs') or getmetatable(self).__relationDefs
         local def = relationDefs[key]
-        assert(def, ("no relation %q"):format(key))
-        return def(self)
+        if not def then
+            local class = rawget(self, '__relationDefs') and self or getmetatable(self)
+            while class and class ~= BaseModel do
+                def = rawget(class, key)
+                if def then break end
+                local metatable = getmetatable(class)
+                class = metatable and metatable.__index
+            end
+        end
+        assert(type(def) == 'function', ("no relation %q"):format(key))
+        local relation = def(self)
+        assert(getmetatable(relation) == Relation, ("%q is not a relation"):format(key))
+        relation.name = key
+        return relation
     end
 
 local function singularize(tableName)
@@ -53,12 +214,12 @@ end
 function BaseModel:hasOne(relatedModel, foreignKey, localKey)
     foreignKey = foreignKey or (singularize(self.table) .. '_id')
     localKey = localKey or self.primaryKey
-    return {
+    return newRelation(self, {
         type = 'hasOne',
         relatedModel = relatedModel,
         foreignKey = foreignKey,
         localKey = localKey
-    }
+    })
 end
 
 --- Define a hasMany relationship
@@ -69,12 +230,12 @@ end
 function BaseModel:hasMany(relatedModel, foreignKey, localKey)
     foreignKey = foreignKey or (singularize(self.table) .. '_id')
     localKey = localKey or self.primaryKey
-    return {
+    return newRelation(self, {
         type = 'hasMany',
         relatedModel = relatedModel,
         foreignKey = foreignKey,
         localKey = localKey
-    }
+    })
 end
 
 --- Define a belongsTo relationship
@@ -84,12 +245,12 @@ end
 --- @return table
 function BaseModel:belongsTo(relatedModel, foreignKey, ownerKey)
     ownerKey = ownerKey or relatedModel.primaryKey
-    return {
+    return newRelation(self, {
         type = 'belongsTo',
         relatedModel = relatedModel,
         foreignKey = foreignKey,
         ownerKey = ownerKey
-    }
+    })
 end
 
 --- Define a manyToMany relationship
@@ -99,49 +260,49 @@ end
 --- @param relatedPivotKey string
 --- @return table
 function BaseModel:belongsToMany(relatedModel, pivotTable, foreignPivotKey, relatedPivotKey)
-    return {
+    return newRelation(self, {
         type = 'belongsToMany',
         relatedModel = relatedModel,
         pivotTable = pivotTable,
         foreignPivotKey = foreignPivotKey,
         relatedPivotKey = relatedPivotKey
-    }
+    })
 end
 
 --- Define a morphOne relationship (this model owns one related row via owner_type/owner_id)
 --- owner_type value must equal the Lua global name of this model class.
 function BaseModel:morphOne(relatedModel, ownerIdKey, ownerTypeKey, ownerTypeValue)
-    return {
+    return newRelation(self, {
         type = 'morphOne',
         relatedModel = relatedModel,
         ownerIdKey = ownerIdKey,
         ownerTypeKey = ownerTypeKey,
         ownerTypeValue = ownerTypeValue,
         localKey = self.primaryKey,
-    }
+    })
 end
 
 --- Define a morphMany relationship (this model owns many related rows via owner_type/owner_id)
 function BaseModel:morphMany(relatedModel, ownerIdKey, ownerTypeKey, ownerTypeValue)
-    return {
+    return newRelation(self, {
         type = 'morphMany',
         relatedModel = relatedModel,
         ownerIdKey = ownerIdKey,
         ownerTypeKey = ownerTypeKey,
         ownerTypeValue = ownerTypeValue,
         localKey = self.primaryKey,
-    }
+    })
 end
 
 --- Define a morphTo relationship (resolve this row's polymorphic owner)
 --- Reads self.attributes[ownerTypeKey] as a _G key to find the model class,
 --- then calls :find(self.attributes[ownerIdKey]) on it.
 function BaseModel:morphTo(ownerTypeKey, ownerIdKey)
-    return {
+    return newRelation(self, {
         type = 'morphTo',
         ownerTypeKey = ownerTypeKey,
         ownerIdKey = ownerIdKey,
-    }
+    })
 end
 
 --- Load relationship synchronously
@@ -418,6 +579,7 @@ function BaseModel:eagerLoad(instances, path)
     -- instance would re-enter the lazy-relation __index hook for `segment`
     -- and recurse; the class's registry is unaffected by instance state.
     local relation = (self.__relationDefs[segment] or self[segment])(instances[1])
+    relation.name = segment
     local related = relation.relatedModel
 
     local strategy = EAGER_LOAD_STRATEGIES[relation.type]

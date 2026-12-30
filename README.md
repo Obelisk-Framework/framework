@@ -206,6 +206,22 @@ The framework adapts native batch keys: `oxmysql` receives `{ query, values }`, 
 
 To select a custom MySQL resource, set `db_connector` to its resource name. It must export `executeSync(query, params)` and a native atomic `transactionSync(batch)` accepting `{ query, values }` entries. A compatible custom transaction may return `(true, 'committed')` or `(false, 'rolled_back'|'not_started'|'unsupported')`; `true` without a status also means committed. A false result without a definitive status or a thrown error is treated as unknown. Custom connectors do not support `expectedAffectedRows` through this framework API. The built-in `mysql-async` adapter does not expose this native transaction contract, so `Database.transaction` returns unsupported for it. PostgreSQL remains supported only through `oblsk_connector`.
 
+Direct relation methods return scoped, chainable read queries:
+
+```lua
+function Character:shells()
+    return self:belongsToMany(Shell, 'shell_owners', 'character_id', 'shell_id')
+end
+
+local shells = character:shells()
+    :where('enabled', true)
+    :orderBy('name')
+    :limit(10)
+    :get()
+```
+
+Relation reads support `where`, `whereIn`, null filters, ordering, limits, offsets, `with`, `get`, `first`, `count`, and `exists`. Direct methods stay callable after `with()` or `load()`; read their eager or cached value with `character:load('shells')`.
+
 ### Actions and interactions
 
 An **action** can be invoked from UI, a keybind, or another script. An **interaction** associates behavior with a position or entity in the game world. Both use a small execution contract:

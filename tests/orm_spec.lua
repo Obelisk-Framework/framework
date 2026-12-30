@@ -1307,6 +1307,193 @@ test('BaseModel eagerLoad: morphTo with no owner is cached', function()
     eq(cached, true, 'missing morph owner is marked loaded')
 end)
 
+test('direct hasMany relation methods expose a scoped, chainable read query', function()
+    local Character = BaseModel:extend('characters')
+    local Shell = BaseModel:extend('shells')
+    Character.timestamps, Shell.timestamps = false, false
+    function Character:shells() return self:hasMany(Shell, 'character_id') end
+
+    local character = Character.new({ id = 7 })
+    local captured
+    local original = Database.query
+    Database.query = function(sql, params)
+        captured = { sql = sql, params = params }
+        return {{ id = 11, character_id = 7, enabled = true }}
+    end
+
+    local relation = character:shells()
+    local shells = relation:where('enabled', true):whereIn('id', {11, 12})
+        :orderBy('id', 'DESC'):limit(1):get()
+    Database.query = original
+
+    eq(relation.parent, character, 'descriptor carries its owning instance')
+    eq(relation.type, 'hasMany', 'descriptor type is preserved')
+    eq(#shells, 1, 'query returns model instances')
+    eq(shells[1].id, 11, 'model hydration is preserved')
+    truthy(captured.sql:find('WHERE `character_id` = ? AND `enabled` = ? AND `id` IN (?, ?)', 1, true),
+        'relation scope precedes caller filters')
+    truthy(captured.sql:find('ORDER BY `id` DESC LIMIT 1', 1, true), 'order and limit are applied')
+    eqList(captured.params, {7, true, 11, 12}, 'relation and caller values are bound')
+    falsy(relation.builder, 'the relation does not expose its raw builder')
+    falsy(relation.query, 'the relation does not expose a raw query accessor')
+    falsy(relation.orWhere, 'relations do not expose orWhere')
+    falsy(relation.whereRaw, 'relations do not expose whereRaw')
+end)
+
+test('relation reads use the declared key for belongsTo and correlated exists for belongsToMany', function()
+    local Character = BaseModel:extend('characters')
+    local Action = BaseModel:extend('actions')
+    local Shell = BaseModel:extend('shells')
+    Character.timestamps, Action.timestamps, Shell.timestamps = false, false, false
+    function Character:action() return self:belongsTo(Action, 'action_name', 'name') end
+    function Character:shells()
+        return self:belongsToMany(Shell, 'shell_owners', 'character_id', 'shell_id')
+    end
+
+    local captured, original = {}, Database.query
+    Database.query = function(sql, params)
+        table.insert(captured, { sql = sql, params = params })
+        return {{ id = 6, name = 'move' }}
+    end
+    Character.new({ id = 7, action_name = 'move' }):action():first()
+    Character.new({ id = 7 }):shells():where('enabled', true):get()
+    Database.query = original
+
+    truthy(captured[1].sql:find('WHERE `name` = ?', 1, true), 'belongsTo filters by ownerKey')
+    eqList(captured[1].params, {'move'}, 'belongsTo binds the local foreign value')
+    truthy(captured[2].sql:find('EXISTS (SELECT 1 FROM `shell_owners`', 1, true),
+        'belongsToMany scopes through a correlated pivot subquery')
+    truthy(captured[2].sql:find('`shell_owners`%.`shell_id` = `shells`%.`id`'),
+        'pivot subquery correlates the related primary key')
+    truthy(captured[2].sql:find('`character_id` = ?', 1, true),
+        'pivot subquery filters the owner key')
+    falsy(captured[2].sql:find('JOIN', 1, true), 'pivot reads do not depend on a join')
+    eqList(captured[2].params, {7, true}, 'pivot and caller values are bound')
+end)
+
+test('relation reads cover morphOne, morphMany and safe morphTo scopes', function()
+    local Character = BaseModel:extend('characters')
+    local Note = BaseModel:extend('notes')
+    local Interaction = BaseModel:extend('interactions')
+    Character.timestamps, Note.timestamps, Interaction.timestamps = false, false, false
+    _G.__RelationReadOwner = Character
+    function Character:note() return self:morphOne(Note, 'owner_id', 'owner_type', 'Character') end
+    function Character:notes() return self:morphMany(Note, 'owner_id', 'owner_type', 'Character') end
+    function Interaction:owner() return self:morphTo('owner_type', 'owner_id') end
+
+    local captured, original = {}, Database.query
+    Database.query = function(sql, params)
+        table.insert(captured, { sql = sql, params = params })
+        return {{ id = 2, owner_id = 8, owner_type = 'Character' }}
+    end
+    Character.new({ id = 8 }):note():first()
+    Character.new({ id = 8 }):notes():get()
+    Interaction.new({ id = 1, owner_type = '__RelationReadOwner', owner_id = 8 }):owner():first()
+    local empty = Interaction.new({ id = 2, owner_type = 'string', owner_id = 8 }):owner():get()
+    Database.query = original
+    _G.__RelationReadOwner = nil
+
+    eq(captured[1].sql:find('WHERE `owner_type` = ? AND `owner_id` = ?', 1, true) ~= nil, true,
+        'morphOne scopes on both owner columns')
+    eqList(captured[1].params, {'Character', 8})
+    truthy(captured[2].sql:find('WHERE `owner_type` = ? AND `owner_id` = ?', 1, true),
+        'morphMany scopes on both owner columns')
+    eqList(captured[2].params, {'Character', 8})
+    truthy(captured[3].sql:find('FROM `characters` WHERE `id` = ?', 1, true),
+        'morphTo resolves a registered model table and primary key')
+    eqList(captured[3].params, {8})
+    eq(#empty, 0, 'a global that is not a model resolves to an empty relation')
+    eq(#captured, 3, 'invalid morph targets do not issue a query')
+end)
+
+test('relation reads with a null owner return empty results without querying', function()
+    local Character = BaseModel:extend('characters')
+    local Shell = BaseModel:extend('shells')
+    function Character:shells() return self:hasMany(Shell, 'character_id') end
+    local original, queries = Database.query, 0
+    Database.query = function() queries = queries + 1; return {} end
+
+    local relation = Character.new({ id = nil }):shells()
+    local empty = relation:get()
+    local first = relation:first()
+    local count = relation:count()
+    local exists = relation:exists()
+    Database.query = original
+
+    eq(#empty, 0)
+    eq(first, nil)
+    eq(count, 0)
+    eq(exists, false)
+    eq(queries, 0, 'null owners do not issue an invalid equality query')
+end)
+
+test('direct hasOne relation reads honor a non-primary local key', function()
+    local Owner, Detail = BaseModel:extend('owners'), BaseModel:extend('details')
+    function Owner:detail() return self:hasOne(Detail, 'owner_slug', 'slug') end
+    local captured, original = nil, Database.query
+    Database.query = function(sql, params)
+        captured = { sql = sql, params = params }
+        return {{ id = 3, owner_slug = 'west' }}
+    end
+
+    local detail = Owner.new({ id = 99, slug = 'west' }):detail():first()
+    Database.query = original
+
+    eq(detail.id, 3)
+    truthy(captured.sql:find('WHERE `owner_slug` = ?', 1, true), 'hasOne uses its foreign key')
+    eqList(captured.params, {'west'}, 'hasOne uses its declared local key')
+end)
+
+test('direct relation methods remain callable after eager load and support whereHas', function()
+    local Character = BaseModel:extend('characters')
+    local Shell = BaseModel:extend('shells')
+    function Character:shells() return self:hasMany(Shell, 'character_id') end
+
+    local sql = Character:whereHas('shells'):toSql()
+    truthy(sql:find('EXISTS %(SELECT 1 FROM `shells`'), 'whereHas resolves a direct relation method')
+
+    local original = Database.query
+    Database.query = function(query)
+        if query:find('FROM `shells`') then return {{ id = 3, character_id = 7 }} end
+        return {}
+    end
+    local character = Character.new({ id = 7 })
+    Character:eagerLoad({ character }, 'shells')
+    local descriptor = character:shells()
+    local cached = character:load('shells')
+    Database.query = original
+
+    eq(descriptor.type, 'hasMany', 'direct method still returns a descriptor after eager loading')
+    eq(cached, character.relations.shells, ':load returns the cached eager result')
+    eq(#cached, 1)
+end)
+
+test('relation invalidation clears a named cached relation without affecting reads', function()
+    local Character = BaseModel:extend('characters')
+    local Shell = BaseModel:extend('shells')
+    function Character:shells() return self:hasMany(Shell, 'character_id') end
+
+    local character = Character.new({ id = 7 })
+    local cachedShells, cachedNotes = {}, {}
+    character.relations.shells = cachedShells
+    character.relations.notes = cachedNotes
+    character.__loaded.shells, character.__loaded.notes = true, true
+
+    local original = Database.query
+    Database.query = function() return {{ count = 1 }} end
+    local relation = character:relation('shells')
+    eq(relation.name, 'shells', 'named relation access records its cache key')
+    relation:where('id', 11):count()
+    Database.query = original
+    eq(character.relations.shells, cachedShells, 'read queries leave loaded values intact')
+    relation:invalidate()
+
+    eq(character.relations.shells, nil, 'the named relation value is cleared')
+    eq(character.__loaded.shells, nil, 'the named loaded marker is cleared')
+    eq(character.relations.notes, cachedNotes, 'other cached relations are preserved')
+    eq(character.__loaded.notes, true, 'other loaded markers are preserved')
+end)
+
 test('BaseModel hasMany/hasOne: foreignKey defaults to singularize(self.table) .. "_id"', function()
     local Character = BaseModel:extend('characters')
     local ShellOwner = BaseModel:extend('shell_owners')
@@ -1397,7 +1584,7 @@ test('BaseModel.relations: old-style (function directly on the model) relations 
     end
 
     local customers = Customer:with('ordersRelation'):get()
-    eq(#customers[1].ordersRelation, 1, 'old-style definer still eager-loads via :with()')
+    eq(#customers[1]:load('ordersRelation'), 1, 'old-style definer still eager-loads via :with()')
 end)
 
 test('BaseModel instance: .field reads attributes directly', function()
@@ -1488,8 +1675,8 @@ test('BaseModel.with: single-level eager load batches into one query per relatio
     Database.query = original
 
     eq(#orders, 2, 'with: base rows returned')
-    eq(orders[1].customer.name, 'Alice', 'with: relation attached and .field-readable')
-    eq(orders[2].customer.name, 'Bob', 'with: relation attached and .field-readable')
+    eq(orders[1]:load('customer').name, 'Alice', 'with: relation is cached for :load()')
+    eq(orders[2]:load('customer').name, 'Bob', 'with: relation is cached for :load()')
 end)
 
 test('BaseModel.with: nested dot-path batches one query per segment', function()
@@ -1517,7 +1704,7 @@ test('BaseModel.with: nested dot-path batches one query per segment', function()
     Database.query = original
 
     eq(queryCount, 3, 'with nested: exactly 3 queries (base + 2 segments)')
-    eq(orders[1].customer.address.city, 'Metropolis', 'with nested: deep .field access resolves')
+    eq(orders[1]:load('customer'):load('address').city, 'Metropolis', 'with nested: deep :load() resolves')
 end)
 
 test('BaseModel.with: hasMany batches into an array per instance via .field access', function()
@@ -1546,11 +1733,11 @@ test('BaseModel.with: hasMany batches into an array per instance via .field acce
     Database.query = original
 
     eq(queryCount, 2, 'with hasMany: exactly 2 queries (base + relation)')
-    eq(#customers[1].orders, 2, 'with hasMany: first customer gets both matching orders')
-    eq(#customers[2].orders, 1, 'with hasMany: second customer gets only its own order')
-    eq(customers[1].orders[1].total, 5, 'with hasMany: .field access on nested order')
-    eq(customers[1].orders[2].total, 7, 'with hasMany: .field access on nested order')
-    eq(customers[2].orders[1].total, 9, 'with hasMany: .field access on nested order')
+    eq(#customers[1]:load('orders'), 2, 'with hasMany: first customer gets both matching orders')
+    eq(#customers[2]:load('orders'), 1, 'with hasMany: second customer gets only its own order')
+    eq(customers[1]:load('orders')[1].total, 5, 'with hasMany: loaded order is accessible')
+    eq(customers[1]:load('orders')[2].total, 7, 'with hasMany: loaded order is accessible')
+    eq(customers[2]:load('orders')[1].total, 9, 'with hasMany: loaded order is accessible')
 end)
 
 test('BaseModel.with: belongsToMany assigns each instance only its own related rows', function()
@@ -1576,11 +1763,11 @@ test('BaseModel.with: belongsToMany assigns each instance only its own related r
     Database.query = original
 
     eq(#posts, 3, 'belongsToMany: base rows returned')
-    eq(#posts[1].tags, 1, 'belongsToMany: post 1 gets only its own tag')
-    eq(posts[1].tags[1].name, 'A', 'belongsToMany: post 1 tag is A')
-    eq(#posts[2].tags, 1, 'belongsToMany: post 2 gets only its own tag')
-    eq(posts[2].tags[1].name, 'B', 'belongsToMany: post 2 tag is B')
-    eq(#posts[3].tags, 0, 'belongsToMany: post 3 has no tags')
+    eq(#posts[1]:load('tags'), 1, 'belongsToMany: post 1 gets only its own tag')
+    eq(posts[1]:load('tags')[1].name, 'A', 'belongsToMany: post 1 tag is A')
+    eq(#posts[2]:load('tags'), 1, 'belongsToMany: post 2 gets only its own tag')
+    eq(posts[2]:load('tags')[1].name, 'B', 'belongsToMany: post 2 tag is B')
+    eq(#posts[3]:load('tags'), 0, 'belongsToMany: post 3 has no tags')
 end)
 
 test('BaseModel.load: belongsToMany keeps the related ID when the pivot also has an id', function()
@@ -1638,9 +1825,9 @@ test('BaseModel.with: belongsToMany interns one shared instance per related row 
     eq(#posts, 2, 'shared tag: both base posts returned')
     eq(creatorQueryCount, 1, 'shared tag: creator segment batched into exactly one query')
     eqList(creatorWhereInParams, {100}, 'shared tag: dedup collapses both pivot rows to the one shared tag id')
-    eq(posts[1].tags[1].creator.name, 'Ada', 'shared tag: post 1 tag creator populated')
-    eq(posts[2].tags[1].creator.name, 'Ada', 'shared tag: post 2 tag creator populated')
-    eq(posts[1].tags[1], posts[2].tags[1], 'shared tag: both posts reference the SAME interned tag instance')
+    eq(posts[1]:load('tags')[1]:load('creator').name, 'Ada', 'shared tag: post 1 tag creator populated')
+    eq(posts[2]:load('tags')[1]:load('creator').name, 'Ada', 'shared tag: post 2 tag creator populated')
+    eq(posts[1]:load('tags')[1], posts[2]:load('tags')[1], 'shared tag: both posts reference the SAME interned tag instance')
 end)
 
 test('BaseModel.with: nested dot-path dedups shared related instances before the next batch', function()
@@ -1674,8 +1861,8 @@ test('BaseModel.with: nested dot-path dedups shared related instances before the
 
     eq(#orders, 3, 'dedup: all 3 base orders returned')
     eqList(addressWhereInParams, {10}, 'dedup: address query received the shared customer id only once')
-    eq(orders[1].customer.address.city, 'Metropolis', 'dedup: deep .field access still resolves')
-    eq(orders[3].customer.address.city, 'Metropolis', 'dedup: deep .field access still resolves for all orders')
+    eq(orders[1]:load('customer'):load('address').city, 'Metropolis', 'dedup: deep :load() still resolves')
+    eq(orders[3]:load('customer'):load('address').city, 'Metropolis', 'dedup: deep :load() resolves for all orders')
 end)
 
 --------------------------------------------------------------------------------
