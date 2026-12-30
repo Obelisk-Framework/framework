@@ -656,7 +656,9 @@ local LOAD_STRATEGIES = {
     end,
     belongsTo = function(self, relationName, relation)
         local foreignValue = self.attributes[relation.foreignKey]
-        self.relations[relationName] = relation.relatedModel:find(foreignValue)
+        self.relations[relationName] = relation.relatedModel:newQuery()
+            :where(relation.ownerKey, foreignValue)
+            :first()
     end,
     belongsToMany = function(self, relationName, relation)
         local localId = self.attributes[self.primaryKey]

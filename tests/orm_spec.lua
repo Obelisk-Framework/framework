@@ -1109,21 +1109,28 @@ test('BaseModel load: belongsTo with a non-primary-key ownerKey matches on that 
 
     function ScheduledJob:action() return self:belongsTo(Action, 'action_id', 'name') end
 
+    local actionSql, actionParams
     local original = Database.query
     Database.query = function(sql, params)
         if sql:find('FROM `scheduled_jobs`') then
             return {{ id = 1, action_id = 'give_item' }}
         elseif sql:find('FROM `actions`') then
-            eqList(params, {'give_item'}, 'belongsTo: queried by ownerKey value, not the jobs.id row id')
+            actionSql, actionParams = sql, params
             return {{ id = 99, name = 'give_item', label = 'Give Item' }}
         end
         return {}
     end
 
-    local job = ScheduledJob:find(1)
-    local action = job:load('action')
+    local ok, action = pcall(function()
+        local job = ScheduledJob:find(1)
+        return job:load('action')
+    end)
     Database.query = original
+    if not ok then error(action, 2) end
 
+    truthy(actionSql, 'belongsTo: related row query issued')
+    truthy(actionSql:find('WHERE `name` = ?', 1, true), 'belongsTo: queried by configured ownerKey')
+    eqList(actionParams, {'give_item'}, 'belongsTo: bound the foreign key value')
     truthy(action, 'belongsTo: related row found via ownerKey match')
     eq(action.label, 'Give Item', 'belongsTo: correct row returned despite id (99) != foreignValue (give_item)')
 end)
