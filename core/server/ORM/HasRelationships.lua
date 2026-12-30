@@ -628,59 +628,218 @@ function BaseModel:eagerLoad(instances, path)
     end
 end
 
---- Attach a many-to-many relationship
---- @param relationName string
---- @param id any
---- @param pivotData table Optional pivot attributes
---- @param callback function
-function BaseModel:attach(relationName, id, pivotData, callback)
-    -- getmetatable(self).__relationDefs, not self[relationName] -- an
-    -- instance property lookup for relationName would re-enter the lazy-
-    -- relation __index hook and recurse; the class registry is unaffected.
-    local class = getmetatable(self)
-    local relation = (class.__relationDefs[relationName] or class[relationName])(self)
-    
-    if relation.type ~= 'belongsToMany' then
-        error('attach() only works with belongsToMany relationships')
-    end
-    
-    local data = {
-        [relation.foreignPivotKey] = self.attributes[self.primaryKey],
-        [relation.relatedPivotKey] = id
-    }
-    
-    if pivotData then
-        for k, v in pairs(pivotData) do
-            data[k] = v
-        end
-    end
-    
-    QueryBuilder.new(relation.pivotTable):insertAsync(data, callback)
+local function validRelationshipId(id)
+    if type(id) == 'string' then return id ~= '' end
+    return type(id) == 'number' and id == id and id % 1 == 0 and id ~= math.huge and id ~= -math.huge
 end
 
---- Detach a many-to-many relationship
---- @param relationName string
---- @param id any Optional, detaches all if nil
---- @param callback function
-function BaseModel:detach(relationName, id, callback)
-    -- getmetatable(self).__relationDefs, not self[relationName] -- an
-    -- instance property lookup for relationName would re-enter the lazy-
-    -- relation __index hook and recurse; the class registry is unaffected.
-    local class = getmetatable(self)
-    local relation = (class.__relationDefs[relationName] or class[relationName])(self)
-    
+local function normalizeRelationshipIds(value, operation, allowEmpty)
+    if Database and value == Database.NULL then
+        error(operation .. '() requires an ID array, not Database.NULL', 3)
+    end
+    if type(value) ~= 'table' then
+        if validRelationshipId(value) then return { value } end
+        error(operation .. '() requires a non-empty string or integer ID', 3)
+    end
+
+    local count, maxIndex = 0, 0
+    for key in pairs(value) do
+        if type(key) ~= 'number' or key < 1 or key % 1 ~= 0 then
+            error(operation .. '() requires a dense array of IDs', 3)
+        end
+        count = count + 1
+        if key > maxIndex then maxIndex = key end
+    end
+    if maxIndex ~= count then
+        error(operation .. '() requires a dense array of IDs', 3)
+    end
+    if count == 0 then
+        if allowEmpty then return {} end
+        error(operation .. '() requires at least one ID', 3)
+    end
+
+    local ids, seen = {}, {}
+    for index = 1, maxIndex do
+        local id = value[index]
+        if not validRelationshipId(id) then
+            error(operation .. '() requires non-empty string or integer IDs', 3)
+        end
+        local key = tostring(id)
+        if not seen[key] then
+            seen[key] = true
+            ids[#ids + 1] = id
+        end
+    end
+    return ids
+end
+
+local function pivotParentId(relation, operation)
     if relation.type ~= 'belongsToMany' then
-        error('detach() only works with belongsToMany relationships')
+        error(operation .. '() only works with belongsToMany relationships', 3)
     end
-    
-    local query = QueryBuilder.new(relation.pivotTable)
-        :where(relation.foreignPivotKey, self.attributes[self.primaryKey])
-    
-    if id then
-        query:where(relation.relatedPivotKey, id)
+    if rawget(relation, '__queryModified') then
+        error(operation .. '() cannot discard relation query modifiers', 3)
     end
-    
-    query:deleteAsync(callback)
+    local parent = relation.parent
+    local attributes = type(parent) == 'table' and rawget(parent, 'attributes')
+    local parentId = type(attributes) == 'table' and attributes[parent.primaryKey]
+    if not validRelationshipId(parentId) then
+        error(operation .. '() requires a parent with a primary key', 3)
+    end
+    return parentId
+end
+
+local function pivotRow(relation, parentId, relatedId, extra)
+    local data = {}
+    for key, value in pairs(extra or {}) do data[key] = value end
+    -- Pivot keys always come from this relationship; metadata cannot redirect
+    -- an attach to a different parent or related row.
+    data[relation.foreignPivotKey] = parentId
+    data[relation.relatedPivotKey] = relatedId
+    return data
+end
+
+local function queuePivotInsert(relation, parentId, relatedId, pivotData)
+    local sql, values = QueryBuilder.new(relation.pivotTable)
+        :buildInsertSql(pivotRow(relation, parentId, relatedId, pivotData))
+    Database.update(sql, values)
+end
+
+local function stagePivotWrite(relation, stage)
+    local function stageAndInvalidate()
+        stage()
+        Database.afterCommit(function() relation:invalidate() end)
+    end
+    if Database.inTransaction() then
+        stageAndInvalidate()
+        return nil, 'deferred'
+    end
+    return Database.transaction(stageAndInvalidate)
+end
+
+--- Attach one or more IDs; duplicate IDs in an array are inserted once.
+--- Multi-ID attaches are atomic.
+--- @param id any Related ID or dense array of related IDs
+--- @param pivotData table|nil Optional pivot attributes
+--- @return number|boolean|nil result Insert ID, transaction success, or deferred
+--- @return string|nil outcome Transaction status for arrays
+function Relation:attach(id, pivotData)
+    local parentId = pivotParentId(self, 'attach')
+    if pivotData ~= nil and type(pivotData) ~= 'table' then
+        error('attach() pivot data must be a table', 2)
+    end
+    local ids = normalizeRelationshipIds(id, 'attach', false)
+    if #ids == 1 and not Database.inTransaction() then
+        local sql, values = QueryBuilder.new(self.pivotTable)
+            :buildInsertSql(pivotRow(self, parentId, ids[1], pivotData))
+        local insertedId = Database.insert(sql, values)
+        self:invalidate()
+        return insertedId
+    end
+
+    return stagePivotWrite(self, function()
+        for _, relatedId in ipairs(ids) do
+            queuePivotInsert(self, parentId, relatedId, pivotData)
+        end
+    end)
+end
+
+--- Detach one or more related IDs, or all rows when id is nil.
+--- @param id any|nil Related ID, dense array of IDs, or nil for all
+--- @return number|nil affectedRows
+--- @return string|nil status 'deferred' inside an outer transaction
+function Relation:detach(id)
+    local parentId = pivotParentId(self, 'detach')
+    local ids = id ~= nil and normalizeRelationshipIds(id, 'detach', true) or nil
+    if ids and #ids == 0 then return 0 end
+
+    local query = QueryBuilder.new(self.pivotTable)
+        :where(self.foreignPivotKey, parentId)
+    if ids then
+        if #ids == 1 then
+            query:where(self.relatedPivotKey, ids[1])
+        else
+            query:whereIn(self.relatedPivotKey, ids)
+        end
+    end
+    local affectedRows, status = query:delete()
+    if status == 'deferred' then
+        Database.afterCommit(function() self:invalidate() end)
+    else
+        self:invalidate()
+    end
+    return affectedRows, status
+end
+
+--- Sync IDs while retaining metadata on existing pivot rows.
+--- @param ids table Dense array; empty clears this parent's pivot rows
+--- @return boolean|nil success Nil when staged inside an outer transaction
+--- @return string outcome
+function Relation:sync(ids)
+    local parentId = pivotParentId(self, 'sync')
+    if type(ids) ~= 'table' then error('sync() requires a dense array of IDs', 2) end
+    local wanted = normalizeRelationshipIds(ids, 'sync', true)
+    local quotedTable = QueryBuilder.quoteIdentifier(self.pivotTable)
+    local quotedForeign = QueryBuilder.quoteIdentifier(self.foreignPivotKey)
+    local quotedRelated = QueryBuilder.quoteIdentifier(self.relatedPivotKey)
+    local seedTable = QueryBuilder.quoteIdentifier('seed')
+    local existingTable = QueryBuilder.quoteIdentifier('existing')
+    local existingForeign = QueryBuilder.quoteIdentifier('existing.' .. self.foreignPivotKey)
+    local existingRelated = QueryBuilder.quoteIdentifier('existing.' .. self.relatedPivotKey)
+    local deleteSql = 'DELETE FROM ' .. quotedTable .. ' WHERE ' .. quotedForeign .. ' = ?'
+    local deleteParams = { parentId }
+    if #wanted > 0 then
+        local placeholders = {}
+        for index, id in ipairs(wanted) do
+            placeholders[index] = '?'
+            deleteParams[#deleteParams + 1] = id
+        end
+        deleteSql = deleteSql .. ' AND ' .. quotedRelated .. ' NOT IN (' .. table.concat(placeholders, ', ') .. ')'
+    end
+
+    return stagePivotWrite(self, function()
+        Database.update(deleteSql, deleteParams)
+        for _, id in ipairs(wanted) do
+            local sql = 'INSERT INTO ' .. quotedTable .. ' (' .. quotedForeign .. ', ' .. quotedRelated ..
+                ') SELECT ?, ? FROM (SELECT 1) AS ' .. seedTable .. ' LEFT JOIN ' .. quotedTable .. ' AS ' ..
+                existingTable .. ' ON ' .. existingForeign .. ' = ? AND ' .. existingRelated ..
+                ' = ? WHERE ' .. existingForeign .. ' IS NULL'
+            local params = { parentId, id, parentId, id }
+            Database.update(sql, params)
+        end
+    end)
+end
+
+--- Legacy named callback wrapper for Relation:attach().
+--- @param relationName string
+--- @param id any Related ID or dense array of IDs
+--- @param pivotData table|nil Optional pivot attributes
+--- @param callback function|nil Receives the insert ID or transaction success
+function BaseModel:attach(relationName, id, pivotData, callback)
+    if callback ~= nil and type(callback) ~= 'function' then
+        error('attach() callback must be a function', 2)
+    end
+    if pivotData ~= nil and type(pivotData) ~= 'table' then
+        error('attach() pivot data must be a table', 2)
+    end
+    local relation = self:relation(relationName)
+    pivotParentId(relation, 'attach')
+    normalizeRelationshipIds(id, 'attach', false)
+    Database.runAsync(function() return relation:attach(id, pivotData) end, callback)
+end
+
+--- Legacy named callback wrapper for Relation:detach().
+--- @param relationName string
+--- @param id any|nil Related ID, dense array of IDs, or nil for all
+--- @param callback function|nil Receives affected row count
+function BaseModel:detach(relationName, id, callback)
+    if callback ~= nil and type(callback) ~= 'function' then
+        error('detach() callback must be a function', 2)
+    end
+    local relation = self:relation(relationName)
+    pivotParentId(relation, 'detach')
+    if id ~= nil then normalizeRelationshipIds(id, 'detach', true) end
+    Database.runAsync(function() return relation:detach(id) end, callback)
 end
 end
 
