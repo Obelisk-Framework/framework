@@ -125,7 +125,7 @@ local function chain(methodName)
         else
             relationQueryBuilders[self] = NO_QUERY
         end
-        if methodName ~= 'with' then rawset(self, '__queryModified', true) end
+        rawset(self, '__queryModified', true)
         if methodName == 'where' or methodName == 'whereIn'
             or methodName == 'whereNull' or methodName == 'whereNotNull' then
             rawset(self, '__queryFiltered', true)
@@ -186,6 +186,12 @@ local function newRelation(parent, fields)
     return setmetatable(fields, Relation)
 end
 
+local function assertUnconstrainedRelation(relation, name)
+    assert(getmetatable(relation) == Relation, ("%q is not a relation"):format(name))
+    assert(not rawget(relation, '__queryModified'),
+        ("relation %q must return a bare descriptor; chain query methods after resolving it"):format(name))
+end
+
     --- Explicit accessor for the relation definer.
     --- @param key string
     --- @return table relation descriptor
@@ -203,7 +209,7 @@ end
         end
         assert(type(def) == 'function', ("no relation %q"):format(key))
         local relation = def(self)
-        assert(getmetatable(relation) == Relation, ("%q is not a relation"):format(key))
+        assertUnconstrainedRelation(relation, key)
         relation.name = key
         return relation
     end
@@ -585,6 +591,7 @@ function BaseModel:eagerLoad(instances, path)
     -- instance would re-enter the lazy-relation __index hook for `segment`
     -- and recurse; the class's registry is unaffected by instance state.
     local relation = (self.__relationDefs[segment] or self[segment])(instances[1])
+    assertUnconstrainedRelation(relation, segment)
     relation.name = segment
     local related = relation.relatedModel
 

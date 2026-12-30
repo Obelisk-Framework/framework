@@ -222,6 +222,8 @@ local shells = character:shells()
 
 Relation reads support `where`, `whereIn`, null filters, ordering, limits, offsets, `with`, `get`, `first`, `count`, and `exists`. Direct methods stay callable after `with()` or `load()`; read their eager or cached value with `character:load('shells')`.
 
+Keep relation definitions bare: return the relationship descriptor without chaining query methods. Apply filters and eager loads at the call site, such as `character:shells():where('enabled', true):get()`. `:load()`, `:with()`, and `whereHas()` use the relationship metadata and reject definitions that already chain filters or `with()`.
+
 ### Actions and interactions
 
 An **action** can be invoked from UI, a keybind, or another script. An **interaction** associates behavior with a position or entity in the game world. Both use a small execution contract:

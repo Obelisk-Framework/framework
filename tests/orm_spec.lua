@@ -1584,6 +1584,40 @@ test('BaseModel:relation() returns the descriptor, both from a class and an inst
     eq(fromInstance.relatedModel, Order)
 end)
 
+test('relation definitions stay bare while runtime relation queries remain chainable', function()
+    local Owner, Child = BaseModel:extend('owners'), BaseModel:extend('children')
+    function Owner.relations:children() return self:hasMany(Child, 'owner_id') end
+    function Owner.relations:filteredChildren()
+        return self:hasMany(Child, 'owner_id'):where('active', true)
+    end
+    function Owner.relations:withChildren()
+        return self:hasMany(Child, 'owner_id'):with('children')
+    end
+
+    local owner = Owner.new({ id = 7 })
+    local original, captured = Database.query, nil
+    Database.query = function(sql, params)
+        captured = { sql = sql, params = params }
+        return {}
+    end
+
+    local function rejectsDefinition(fn)
+        local ok, err = pcall(fn)
+        falsy(ok, 'constrained relation definitions must be rejected')
+        truthy(tostring(err):find('bare descriptor', 1, true))
+    end
+    rejectsDefinition(function() owner:relation('filteredChildren') end)
+    rejectsDefinition(function() Owner:eagerLoad({ owner }, 'filteredChildren') end)
+    rejectsDefinition(function() owner:relation('withChildren') end)
+    rejectsDefinition(function() Owner:eagerLoad({ owner }, 'withChildren') end)
+
+    local children = owner:relation('children'):where('active', true):get()
+    Database.query = original
+    eq(#children, 0)
+    truthy(captured.sql:find('WHERE `owner_id` = ? AND `active` = ?', 1, true))
+    eqList(captured.params, {7, true})
+end)
+
 test('BaseModel.relations: old-style (function directly on the model) relations still work via :with()', function()
     -- Backward compatibility: `function Model:xRelation() return
     -- self:hasOne(...) end` (not registered via `Model.relations`) must
