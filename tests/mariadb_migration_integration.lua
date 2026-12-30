@@ -522,15 +522,15 @@ local function testLegacyForeignKeyDropOrder()
         0, 'convention unique index remained after drop')
 end
 
-local function testMedicTimestampColumnContracts()
-    selectDatabase('obelisk_migrations_medic_contract')
+local function testCharacterHealthTimestampColumnContracts()
+    selectDatabase('obelisk_migrations_character_health_contract')
     createMigrationLedger()
-    local core = onlyMigrations(packagesByLabel.core, {
+    local characters = onlyMigrations(assert(packagesByLabel.oblsk_characters), {
         '2026_08_17_010000_create_player_injuries_table',
         '2026_08_17_010001_create_player_illnesses_table',
         '2026_08_17_010002_create_player_states_table',
     })
-    run({core}, 'core medic timestamp column contracts')
+    run({characters}, 'character health timestamp column contracts')
 
     assertEqual(Schema.assertColumnDefinition('player_injuries', 'created_at', 'timestamp', {}, false), true,
         'injury created_at timestamp contract failed')
@@ -552,7 +552,7 @@ local testCases = {
     {name = 'restock_backfill', run = testRestockBackfillAndRepeat},
     {name = 'dealer_owner_backfill', run = testDealerOwnerBackfill},
     {name = 'legacy_fk_drop_order', run = testLegacyForeignKeyDropOrder},
-    {name = 'medic_timestamp_contract', run = testMedicTimestampColumnContracts},
+    {name = 'character_health_timestamp_contract', run = testCharacterHealthTimestampColumnContracts},
 }
 local selectedCases = {}
 local selection = os.getenv('OBELISK_TEST_MARIADB_CASES') or ''
