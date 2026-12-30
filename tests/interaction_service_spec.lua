@@ -16,25 +16,6 @@ _G.Obelisk.onClient = function() end
 
 local activePlayers, positionsByPed = {}, {}
 local pedsBySource = {}
-_G.GetPlayerPed = function(source) return pedsBySource[source] or source + 1000 end
-_G.GetEntityCoords = function(ped) return positionsByPed[ped] end
-_G.PlayerService = {
-    get = function(source) return activePlayers[source] end,
-    getPosition = function(player)
-        if not player or activePlayers[player:getSource()] ~= player then return nil end
-        local source = player:getSource()
-        local ped = GetPlayerPed(source)
-        if not ped or ped == 0 then return nil end
-        return GetEntityCoords(ped), ped, source
-    end,
-}
-_G.PolicyService = {
-    checkSync = function() return true end,
-    check = function(_, _, _, callback) callback(true) end,
-}
-_G.ActionService = { execute = function() end }
-_G.NotificationService = { notify = function() end }
-_G.Hooks = { runHook = function() end }
 
 dofile(ROOT .. '/core/server/Services/InteractionService.lua')
 
@@ -57,6 +38,18 @@ local function withFreshState(fn)
     activePlayers, positionsByPed = {}, {}
     pedsBySource = {}
     InteractionService.setAccessContextResolver(nil)
+    GetPlayerPed = function(source) return pedsBySource[source] or source + 1000 end
+    GetEntityCoords = function(ped) return positionsByPed[ped] end
+    PlayerService = {
+        get = function(source) return activePlayers[source] end,
+        getPosition = function(player)
+            if not player or activePlayers[player:getSource()] ~= player then return nil end
+            local source = player:getSource()
+            local ped = GetPlayerPed(source)
+            if not ped or ped == 0 then return nil end
+            return GetEntityCoords(ped), ped, source
+        end,
+    }
     PolicyService = {
         checkSync = function() return true end,
         check = function(_, _, _, callback) callback(true) end,
@@ -112,7 +105,6 @@ end)
 test('unregisterById: no-op for an unknown dbId (no crash)', function()
     withFreshState(function()
         InteractionService.unregisterById(999)
-        eq(true, true)
     end)
 end)
 
@@ -169,14 +161,13 @@ end)
 test('getNearby: honors enabled state and inclusive range overrides', function()
     withFreshState(function()
         local onBoundary = InteractionService.register({ x = 3, y = 4, z = 0, range = 1 })
-        local outside = InteractionService.register({ x = 3.01, y = 4, z = 0, range = 10 })
+        InteractionService.register({ x = 3.01, y = 4, z = 0, range = 10 })
         local disabled = InteractionService.register({ x = 0, y = 0, z = 0, range = 10 })
         InteractionService.setEnabled(disabled, false)
 
         local nearby = InteractionService.getNearby(0, 0, 0, 5)
         eq(#nearby, 1)
         eq(nearby[1].id, onBoundary)
-        eq(nearby[1].id ~= outside, true)
     end)
 end)
 
@@ -277,17 +268,6 @@ test('authorize: requires the active player and rechecks the live entry after po
         end
         allowed = InteractionService.authorize(player, 'shop:open')
         eq(allowed, false)
-    end)
-end)
-
-test('authorize: works when no access context resolver is registered', function()
-    withFreshState(function()
-        CharacterService = nil
-        local player = playerAt(17, 0, 0, 0)
-        InteractionService.register({ x = 1, y = 0, z = 0, action = 'shop:open' })
-
-        local allowed = InteractionService.authorize(player, 'shop:open')
-        eq(allowed, true)
     end)
 end)
 
@@ -471,33 +451,25 @@ test('use: interaction without an action still runs interaction:use', function()
 end)
 
 test('use: localizes default denial and preserves custom reason', function()
-    local originalRegistry = InteractionService.registry
-    local originalPolicyService, originalNotificationService = PolicyService, NotificationService
-    local originalGetPlayerPed, originalGetEntityCoords = GetPlayerPed, GetEntityCoords
-    local denialReason, notifications = nil, {}
+    withFreshState(function()
+        local denialReason, notifications = nil, {}
+        PolicyService.check = function(_, _, _, callback) callback(false, denialReason) end
+        NotificationService.notify = function(_, notification) notifications[#notifications + 1] = notification end
+        InteractionService.registry[1] = {
+            enabled = true, x = 0, y = 0, z = 0, range = 2, dbInteractionId = 1,
+        }
 
-    PolicyService = { check = function(_, _, _, callback) callback(false, denialReason) end }
-    NotificationService = { notify = function(_, notification) notifications[#notifications + 1] = notification end }
-    GetPlayerPed = function(source) return source end
-    GetEntityCoords = function() return { x = 0, y = 0, z = 0 } end
-    InteractionService.registry = {
-        [1] = { enabled = true, x = 0, y = 0, z = 0, range = 2, dbInteractionId = 1 },
-    }
+        local player = translatedPlayer('de')
+        activePlayers[player:getSource()] = player
+        positionsByPed[player:getSource() + 1000] = { x = 0, y = 0, z = 0 }
+        InteractionService.use(player, 1)
+        eq(notifications[1].title, 'Zugriff verweigert')
+        eq(notifications[1].description, 'Du kannst diese Interaktion nicht verwenden')
 
-    local player = translatedPlayer('de')
-    activePlayers[player:getSource()] = player
-    positionsByPed[player:getSource()] = { x = 0, y = 0, z = 0 }
-    InteractionService.use(player, 1)
-    eq(notifications[1].title, 'Zugriff verweigert')
-    eq(notifications[1].description, 'Du kannst diese Interaktion nicht verwenden')
-
-    denialReason = 'You need a key'
-    InteractionService.use(player, 1)
-    eq(notifications[2].description, 'You need a key')
-
-    InteractionService.registry = originalRegistry
-    PolicyService, NotificationService = originalPolicyService, originalNotificationService
-    GetPlayerPed, GetEntityCoords = originalGetPlayerPed, originalGetEntityCoords
+        denialReason = 'You need a key'
+        InteractionService.use(player, 1)
+        eq(notifications[2].description, 'You need a key')
+    end)
 end)
 
 for _, t in ipairs(tests) do

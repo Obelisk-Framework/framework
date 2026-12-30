@@ -228,21 +228,24 @@ local function matchesOption(interaction, key, value)
 end
 
 local function findNearbyInteraction(coords, actionId, optionKey, optionValue, liveId)
+    local function isEligible(id, interaction)
+        return interaction and interaction.id == id and interaction.action == actionId
+            and matchesOption(interaction, optionKey, optionValue) and interactionInRange(coords, interaction)
+    end
+
     if liveId ~= nil then
         if type(liveId) ~= 'number' and type(liveId) ~= 'string' then return nil end
         liveId = tonumber(liveId)
         if not liveId or liveId < 1 or liveId % 1 ~= 0 then return nil end
         local interaction = InteractionService.registry[liveId]
-        if interaction and interaction.id == liveId and interaction.action == actionId
-            and matchesOption(interaction, optionKey, optionValue) and interactionInRange(coords, interaction) then
+        if isEligible(liveId, interaction) then
             return interaction
         end
         return nil
     end
     local best, bestDistance
     for id, interaction in pairs(InteractionService.registry) do
-        if interaction.id == id and interaction.action == actionId and matchesOption(interaction, optionKey, optionValue)
-            and interactionInRange(coords, interaction) then
+        if isEligible(id, interaction) then
             local distanceSquared = Math.distanceSquared(coords, interaction)
             if not bestDistance or distanceSquared < bestDistance or (distanceSquared == bestDistance and id < best.id) then
                 best, bestDistance = interaction, distanceSquared
