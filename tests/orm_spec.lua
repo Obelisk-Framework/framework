@@ -1427,6 +1427,22 @@ test('relation reads with a null owner return empty results without querying', f
     eq(queries, 0, 'null owners do not issue an invalid equality query')
 end)
 
+test('relation filters stay empty if chained before the owner key exists', function()
+    local Owner, Detail = BaseModel:extend('owners'), BaseModel:extend('details')
+    function Owner:details() return self:hasMany(Detail, 'owner_id') end
+    local original, queries = Database.query, 0
+    Database.query = function() queries = queries + 1; return {{id = 1, owner_id = 7}} end
+
+    local owner = Owner.new()
+    local relation = owner:details():where('id', 2)
+    owner.attributes.id = 7
+    local details = relation:get()
+    Database.query = original
+
+    eq(#details, 0, 'missing owner scope remains empty after the key changes')
+    eq(queries, 0, 'the discarded owner scope never becomes an unfiltered query')
+end)
+
 test('direct hasOne relation reads honor a non-primary local key', function()
     local Owner, Detail = BaseModel:extend('owners'), BaseModel:extend('details')
     function Owner:detail() return self:hasOne(Detail, 'owner_slug', 'slug') end

@@ -33,6 +33,7 @@ end
 function HasRelationships.install(BaseModel)
 local Relation = {}
 local relationQueryBuilders = setmetatable({}, { __mode = 'k' })
+local NO_QUERY = {}
 
 local function relationIsEmpty(value)
     return value == nil or (Database and value == Database.NULL)
@@ -52,7 +53,10 @@ end
 --- builder private so relation filters cannot escape the owner scope.
 local function relationQuery(relation)
     local cached = relationQueryBuilders[relation]
-    if cached then return cached end
+    if cached ~= nil then
+        if cached == NO_QUERY then return nil end
+        return cached
+    end
 
     local parent = relation.parent
     local attributes = type(parent) == 'table' and rawget(parent, 'attributes')
@@ -118,6 +122,8 @@ local function chain(methodName)
             else
                 query[methodName](query, ...)
             end
+        else
+            relationQueryBuilders[self] = NO_QUERY
         end
         if methodName ~= 'with' then rawset(self, '__queryModified', true) end
         if methodName == 'where' or methodName == 'whereIn'

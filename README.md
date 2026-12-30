@@ -214,7 +214,7 @@ function Character:shells()
 end
 
 local shells = character:shells()
-    :where('enabled', true)
+    :where('object_budget', '>', 500)
     :orderBy('name')
     :limit(10)
     :get()
