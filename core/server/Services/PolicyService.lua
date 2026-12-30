@@ -190,30 +190,24 @@ function PolicyService.checkSync(player, resourceType, resourceId, recheck)
         return true
     end
 
-    if recheck then
-        local checkedPolicies = {}
-        for _, attachment in ipairs(policies) do
-            if attachment.policyId ~= 'cooldown' then checkedPolicies[#checkedPolicies + 1] = attachment end
-        end
-        policies = checkedPolicies
-    end
-
     for _, attachment in ipairs(policies) do
-        local policy = PolicyService.registry[attachment.policyId]
+        if not recheck or attachment.policyId ~= 'cooldown' then
+            local policy = PolicyService.registry[attachment.policyId]
 
-        if policy then
-            local success, allowed, reason = pcall(policy.validator, player, {
-                type = resourceType,
-                id = resourceId
-            }, attachment.config)
+            if policy then
+                local success, allowed, reason = pcall(policy.validator, player, {
+                    type = resourceType,
+                    id = resourceId
+                }, attachment.config)
 
-            if not success then
-                print('[PolicyService] Error in policy ' .. attachment.policyId .. ': ' .. tostring(allowed))
-                return false, player and player:_('core.policy_check_failed') or 'Policy check failed'
-            end
+                if not success then
+                    print('[PolicyService] Error in policy ' .. attachment.policyId .. ': ' .. tostring(allowed))
+                    return false, player and player:_('core.policy_check_failed') or 'Policy check failed'
+                end
 
-            if not allowed then
-                return false, reason or (player and player:_('core.policy_denied')) or 'Access denied by policy'
+                if not allowed then
+                    return false, reason or (player and player:_('core.policy_denied')) or 'Access denied by policy'
+                end
             end
         end
     end

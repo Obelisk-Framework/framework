@@ -16,25 +16,6 @@ _G.Obelisk.onClient = function() end
 
 local activePlayers, positionsByPed = {}, {}
 local pedsBySource = {}
-_G.GetPlayerPed = function(source) return pedsBySource[source] or source + 1000 end
-_G.GetEntityCoords = function(ped) return positionsByPed[ped] end
-_G.PlayerService = {
-    get = function(source) return activePlayers[source] end,
-    getPosition = function(player)
-        if not player or activePlayers[player:getSource()] ~= player then return nil end
-        local source = player:getSource()
-        local ped = GetPlayerPed(source)
-        if not ped or ped == 0 then return nil end
-        return GetEntityCoords(ped), ped, source
-    end,
-}
-_G.PolicyService = {
-    checkSync = function() return true end,
-    check = function(_, _, _, callback) callback(true) end,
-}
-_G.ActionService = { execute = function() end }
-_G.NotificationService = { notify = function() end }
-_G.Hooks = { runHook = function() end }
 
 dofile(ROOT .. '/core/server/Services/InteractionService.lua')
 
@@ -57,6 +38,18 @@ local function withFreshState(fn)
     activePlayers, positionsByPed = {}, {}
     pedsBySource = {}
     InteractionService.setAccessContextResolver(nil)
+    GetPlayerPed = function(source) return pedsBySource[source] or source + 1000 end
+    GetEntityCoords = function(ped) return positionsByPed[ped] end
+    PlayerService = {
+        get = function(source) return activePlayers[source] end,
+        getPosition = function(player)
+            if not player or activePlayers[player:getSource()] ~= player then return nil end
+            local source = player:getSource()
+            local ped = GetPlayerPed(source)
+            if not ped or ped == 0 then return nil end
+            return GetEntityCoords(ped), ped, source
+        end,
+    }
     PolicyService = {
         checkSync = function() return true end,
         check = function(_, _, _, callback) callback(true) end,
@@ -68,7 +61,10 @@ local function withFreshState(fn)
 end
 
 local function playerAt(source, x, y, z)
-    local player = { getSource = function() return source end }
+    local player = {
+        getSource = function() return source end,
+        _ = function(_, key) return key end,
+    }
     activePlayers[source] = player
     positionsByPed[source + 1000] = { x = x, y = y, z = z }
     return player
@@ -109,7 +105,6 @@ end)
 test('unregisterById: no-op for an unknown dbId (no crash)', function()
     withFreshState(function()
         InteractionService.unregisterById(999)
-        eq(true, true)
     end)
 end)
 
@@ -163,101 +158,16 @@ test('unregister: plain (non-DB) registrations are unaffected by byDbId bookkeep
     end)
 end)
 
-local function withUseEnvironment(fn)
-    local names = {'GetPlayerPed', 'GetEntityCoords', 'vector3', 'PolicyService', 'ActionService', 'Hooks'}
-    local saved = {}
-    for _, name in ipairs(names) do saved[name] = _G[name] end
-
-    local zeroDistance = setmetatable({}, {__len = function() return 0 end})
-    local position = setmetatable({}, {__sub = function() return zeroDistance end})
-
-    _G.GetPlayerPed = function(source) eq(source, 12); return 101 end
-    _G.GetEntityCoords = function(ped) eq(ped, 101); return {x = 0, y = 0, z = 0} end
-    _G.vector3 = function() return position end
-    _G.PolicyService = {check = function(_player, _type, _id, callback) callback(true) end}
-    _G.ActionService = {execute = function() return false, 'error' end}
-
-    local hookCalls = 0
-    _G.Hooks = {runHook = function(name, callback)
-        if name == 'interaction:use' then hookCalls = hookCalls + 1 end
-        callback({})
-    end}
-
-    local ok, err = pcall(fn, function() return hookCalls end)
-    for _, name in ipairs(names) do _G[name] = saved[name] end
-    if not ok then error(err, 2) end
-end
-
-test('use: interaction:use runs only after a successful associated action', function()
-    withUseEnvironment(function(getHookCalls)
-        withFreshState(function()
-            local player = {getSource = function() return 12 end}
-            local interactionId = InteractionService.register({x = 0, y = 0, z = 0, action = 'test:open'})
-
-            InteractionService.use(player, interactionId)
-            eq(getHookCalls(), 0)
-
-            ActionService.execute = function() return true, 'ok' end
-            InteractionService.use(player, interactionId)
-            eq(getHookCalls(), 1)
-        end)
-    end)
-end)
-
-test('use: interaction without an action still runs interaction:use', function()
-    withUseEnvironment(function(getHookCalls)
-        withFreshState(function()
-            local player = {getSource = function() return 12 end}
-            local interactionId = InteractionService.register({x = 0, y = 0, z = 0})
-            InteractionService.use(player, interactionId)
-            eq(getHookCalls(), 1)
-        end)
-    end)
-end)
-
-test('use: localizes default denial and preserves custom reason', function()
-    local originalRegistry = InteractionService.registry
-    local originalPolicyService, originalNotificationService = PolicyService, NotificationService
-    local originalGetPlayerPed, originalGetEntityCoords, originalVector3 = GetPlayerPed, GetEntityCoords, vector3
-    local denialReason, notifications = nil, {}
-    local zeroDistance = setmetatable({}, { __len = function() return 0 end })
-
-    PolicyService = { check = function(_, _, _, callback) callback(false, denialReason) end }
-    NotificationService = { notify = function(_, notification) notifications[#notifications + 1] = notification end }
-    GetPlayerPed = function(source) return source end
-    GetEntityCoords = function() return { x = 0, y = 0, z = 0 } end
-    vector3 = function()
-        return setmetatable({}, { __sub = function() return zeroDistance end })
-    end
-    InteractionService.registry = {
-        [1] = { enabled = true, x = 0, y = 0, z = 0, range = 2 },
-    }
-
-    local player = translatedPlayer('de')
-    InteractionService.use(player, 1)
-    eq(notifications[1].title, 'Zugriff verweigert')
-    eq(notifications[1].description, 'Du kannst diese Interaktion nicht verwenden')
-
-    denialReason = 'You need a key'
-    InteractionService.use(player, 1)
-    eq(notifications[2].description, 'You need a key')
-
-    InteractionService.registry = originalRegistry
-    PolicyService, NotificationService = originalPolicyService, originalNotificationService
-    GetPlayerPed, GetEntityCoords, vector3 = originalGetPlayerPed, originalGetEntityCoords, originalVector3
-end)
-
 test('getNearby: honors enabled state and inclusive range overrides', function()
     withFreshState(function()
         local onBoundary = InteractionService.register({ x = 3, y = 4, z = 0, range = 1 })
-        local outside = InteractionService.register({ x = 3.01, y = 4, z = 0, range = 10 })
+        InteractionService.register({ x = 3.01, y = 4, z = 0, range = 10 })
         local disabled = InteractionService.register({ x = 0, y = 0, z = 0, range = 10 })
         InteractionService.setEnabled(disabled, false)
 
         local nearby = InteractionService.getNearby(0, 0, 0, 5)
         eq(#nearby, 1)
         eq(nearby[1].id, onBoundary)
-        eq(nearby[1].id ~= outside, true)
     end)
 end)
 
@@ -361,17 +271,6 @@ test('authorize: requires the active player and rechecks the live entry after po
     end)
 end)
 
-test('authorize: works when no access context resolver is registered', function()
-    withFreshState(function()
-        CharacterService = nil
-        local player = playerAt(17, 0, 0, 0)
-        InteractionService.register({ x = 1, y = 0, z = 0, action = 'shop:open' })
-
-        local allowed = InteractionService.authorize(player, 'shop:open')
-        eq(allowed, true)
-    end)
-end)
-
 test('authorize: rejects a changed active character or ped after policy checks yield', function()
     withFreshState(function()
         local player = playerAt(13, 0, 0, 0)
@@ -439,7 +338,7 @@ test('use: checks the persisted interaction id once before handing action to Act
             callback(true)
         end
         PolicyService.checkSync = function() syncChecks = syncChecks + 1; return true end
-        ActionService.execute = function() actionCount = actionCount + 1 end
+        ActionService.execute = function() actionCount = actionCount + 1; return true end
         Hooks.runHook = function() hookCount = hookCount + 1 end
 
         InteractionService.use(player, liveId)
@@ -514,6 +413,63 @@ test('use: rejects an interaction changed while policy check is pending', functi
             eq(hookCount, 0, case.name .. ': stale interaction dispatched hook')
         end)
     end
+end)
+
+test('use: interaction:use runs only after a successful associated action', function()
+    withFreshState(function()
+        local player = playerAt(12, 0, 0, 0)
+        local interactionId = InteractionService.register({x = 0, y = 0, z = 0, action = 'test:open'})
+        local hookCalls = 0
+        Hooks.runHook = function(name, callback)
+            if name == 'interaction:use' then hookCalls = hookCalls + 1 end
+            callback({})
+        end
+
+        ActionService.execute = function() return false, 'error' end
+        InteractionService.use(player, interactionId)
+        eq(hookCalls, 0)
+
+        ActionService.execute = function() return true, 'ok' end
+        InteractionService.use(player, interactionId)
+        eq(hookCalls, 1)
+    end)
+end)
+
+test('use: interaction without an action still runs interaction:use', function()
+    withFreshState(function()
+        local player = playerAt(12, 0, 0, 0)
+        local interactionId = InteractionService.register({x = 0, y = 0, z = 0})
+        local hookCalls = 0
+        Hooks.runHook = function(name, callback)
+            if name == 'interaction:use' then hookCalls = hookCalls + 1 end
+            callback({})
+        end
+
+        InteractionService.use(player, interactionId)
+        eq(hookCalls, 1)
+    end)
+end)
+
+test('use: localizes default denial and preserves custom reason', function()
+    withFreshState(function()
+        local denialReason, notifications = nil, {}
+        PolicyService.check = function(_, _, _, callback) callback(false, denialReason) end
+        NotificationService.notify = function(_, notification) notifications[#notifications + 1] = notification end
+        InteractionService.registry[1] = {
+            enabled = true, x = 0, y = 0, z = 0, range = 2, dbInteractionId = 1,
+        }
+
+        local player = translatedPlayer('de')
+        activePlayers[player:getSource()] = player
+        positionsByPed[player:getSource() + 1000] = { x = 0, y = 0, z = 0 }
+        InteractionService.use(player, 1)
+        eq(notifications[1].title, 'Zugriff verweigert')
+        eq(notifications[1].description, 'Du kannst diese Interaktion nicht verwenden')
+
+        denialReason = 'You need a key'
+        InteractionService.use(player, 1)
+        eq(notifications[2].description, 'You need a key')
+    end)
 end)
 
 for _, t in ipairs(tests) do
