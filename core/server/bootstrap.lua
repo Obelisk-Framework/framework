@@ -214,6 +214,8 @@ local function initializeServer()
     local booted, bootError = LifecycleService.run('boot')
     if not booted then return false, bootError end
 
+    InteractionService.restoreFromDatabase()
+
     -- Start the scheduler's poll loop last, once every other boot step
     -- (migrations, seeders, core actions) has completed -- scheduled jobs
     -- may reference actions that were only just registered above.
