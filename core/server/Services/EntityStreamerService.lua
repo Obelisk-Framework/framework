@@ -21,10 +21,43 @@ EntityStreamerService.playerLoad = {} -- {[source]={ped=N, object=N, pickup=N}}
 --- budget, no tier, no hysteresis; a group's caller is responsible for
 --- knowing who should see it (see `registerGroupEntity`'s `targetSources`).
 EntityStreamerService.groups = {} -- {groupKey: {entityType: {entityId: record}}}
+EntityStreamerService.restorers = {} -- {ownerType: callback(row, decodedData) -> descriptor}
+EntityStreamerService.initialized = false
+
+--- Register a package-owned restore callback for explicitly group-scoped
+--- persisted entities. Ownership metadata alone does not change streaming:
+--- only `row.data.streamingGroup` selects this path, so ordinary owned
+--- doors, vehicles, and other entities continue through spatial chunks.
+--- Register callbacks while server scripts load, before bootstrap calls init.
+--- Callback result: { entityType = string, entityData = table }.
+--- @param ownerType string persisted Entity.owner_type
+--- @param callback function(row, decodedData) -> descriptor|nil, reason
+function EntityStreamerService.registerRestorer(ownerType, callback)
+    if EntityStreamerService.initialized then
+        error('EntityStreamerService.registerRestorer must run before init')
+    end
+    if type(ownerType) ~= 'string' or ownerType == '' then
+        error('EntityStreamerService.registerRestorer requires a non-empty owner type')
+    end
+    if type(callback) ~= 'function' then
+        error('EntityStreamerService.registerRestorer requires a callback')
+    end
+    if EntityStreamerService.restorers[ownerType] then
+        error('EntityStreamerService restorer already registered for owner type ' .. ownerType)
+    end
+
+    EntityStreamerService.restorers[ownerType] = callback
+    return true
+end
+
+local function skipGroupRestore(row, reason)
+    print('[EntityStreamerService] Skipping grouped entity row #' .. tostring(row.id) .. ': ' .. reason)
+end
 
 --- Initialize the streamer: reset in-memory state, then load every
 --- currently-enabled entity from the database and register it.
 function EntityStreamerService.init()
+    EntityStreamerService.initialized = true
     for _, entityType in ipairs(EntityStreamerService.entityTypes) do
         EntityStreamerService.entities[entityType] = {}
     end
@@ -50,32 +83,37 @@ function EntityStreamerService.init()
             decodedData = {}
         end
 
-        if row.owner_type == 'shellbuilder_shell_object' and decodedData.shellId then
-            -- Shell furniture was mirrored into `entities` by
-            -- ShellObjectService.place purely for persistence -- it belongs
-            -- in the group registry, keyed by shell, not the spatial chunk
-            -- registry every other entity uses. Loading it through the
-            -- ordinary register() path would put it in the chunk at the
-            -- shared shell anchor coordinate, visible to every player in
-            -- every shell regardless of bucket.
-            --
-            -- `id = row.owner_id` (the shell_objects.id), NOT `row.id` (this
-            -- entities row's own primary key) -- registerGroupEntity mints
-            -- the runtime entityId off this id, and it must match what
-            -- ShellObjectService.remove looks up ('object_' .. shell_objects.id).
-            -- `data = decodedData` so buildEntityRecord spreads type-specific
-            -- fields (e.g. `freeze`, set by ShellObjectService.place) onto
-            -- the record the same way the live placement path does; the
-            -- reload and live paths must agree or a restart would silently
-            -- lose the freeze flag on every pre-existing piece of furniture.
-            EntityStreamerService.registerGroupEntity(
-                'shellbuilder:shell:' .. decodedData.shellId,
-                row.entity_type,
-                {
-                    id = row.owner_id, x = row.x, y = row.y, z = row.z, heading = row.heading,
-                    model = row.model, networked = row.networked, data = decodedData,
-                }
-            )
+        if decodedData.streamingGroup ~= nil then
+            -- A persisted group marker is authoritative. Malformed metadata,
+            -- a missing plugin, or a failed restorer must never fall through
+            -- into spatial registration at a shared anchor coordinate.
+            local groupKey = decodedData.streamingGroup
+            if type(groupKey) ~= 'string' or groupKey == '' then
+                skipGroupRestore(row, 'invalid streamingGroup marker')
+            elseif type(row.owner_type) ~= 'string' or row.owner_type == '' or row.owner_id == nil then
+                skipGroupRestore(row, 'owner_type and owner_id are required')
+            else
+                local restorer = EntityStreamerService.restorers[row.owner_type]
+                if not restorer then
+                    skipGroupRestore(row, 'no restorer registered for owner type ' .. row.owner_type)
+                else
+                    local ok, descriptor, reason = pcall(restorer, row, decodedData)
+                    if not ok then
+                        skipGroupRestore(row, 'restorer failed: ' .. tostring(descriptor))
+                    elseif type(descriptor) ~= 'table' then
+                        skipGroupRestore(row, tostring(reason or 'restorer returned no descriptor'))
+                    elseif type(descriptor.entityType) ~= 'string' or
+                           not EntityStreamerService.entities[descriptor.entityType] then
+                        skipGroupRestore(row, 'restorer returned an invalid entity type')
+                    elseif type(descriptor.entityData) ~= 'table' or descriptor.entityData.id == nil then
+                        skipGroupRestore(row, 'restorer must return entityData with a stable id')
+                    else
+                        EntityStreamerService.registerGroupEntity(
+                            groupKey, descriptor.entityType, descriptor.entityData
+                        )
+                    end
+                end
+            end
         else
             -- `id = row.id` keys the runtime entity id off the real DB primary key
             -- rather than a timestamp+random pair, which collided in practice when
@@ -88,7 +126,7 @@ function EntityStreamerService.init()
         end
     end
 
-    print('[EntityStreamerService] Initialized, loaded ' .. #rows .. ' entities')
+    print('[EntityStreamerService] Initialized, processed ' .. #rows .. ' persisted rows')
 end
 
 --- Get chunk key from coordinates
