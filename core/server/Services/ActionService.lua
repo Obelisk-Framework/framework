@@ -78,70 +78,92 @@ function ActionService.resolveDbId(dbId)
     return ActionService.idToActionId[dbId]
 end
 
---- Execute a registered action, running its policy checks and hook chain.
---- @param player Player
---- @param actionId string Action to execute
---- @param data table Optional data passed to handler
+--- Execute an action and return its final outcome, awaiting asynchronous work.
+--- @param player Player|nil
+--- @param actionId string
+--- @param data table|nil
+--- @return boolean ok
+--- @return string reason
 function ActionService.execute(player, actionId, data)
     local action = ActionService.registry[actionId]
 
     if not action then
         print('[ActionService] Error: Action not found: ' .. actionId)
-        return false
+        return false, 'error'
     end
 
-    -- Runs the hook chain and the action handler. Only reached once the
-    -- action's policies (if any) have passed.
+    local result
+    local pending = promise.new()
+
+    local function finish(ok, reason)
+        if result then return end
+        result = {ok = ok, reason = reason}
+        pending:resolve(result)
+    end
+
     local function runAction()
         Hooks.runHook('action:before:' .. actionId, function(results)
-            -- Check if any hook cancelled the action
             for _, result in ipairs(results) do
                 if result == false then
                     print('[ActionService] Action cancelled by hook: ' .. actionId)
+                    finish(false, 'veto')
                     return
                 end
             end
 
-            -- Execute the action handler
-            local success, err = pcall(action.handler, player, data)
-
+            local success, result, reason = pcall(action.handler, player, data)
             if not success then
-                print('[ActionService] Error executing action ' .. actionId .. ': ' .. tostring(err))
+                print('[ActionService] Error executing action ' .. actionId .. ': ' .. tostring(result))
+                finish(false, 'error')
                 return
             end
 
-            -- Run after hooks
+            if result == false then
+                print('[ActionService] Action handler reported failure: ' .. actionId .. ': ' .. tostring(reason))
+                finish(false, 'error')
+                return
+            end
+
+            -- After-hook errors/timeouts do not undo a handler that already
+            -- ran successfully. Hooks logs those failures independently.
             Hooks.runHook('action:after:' .. actionId, function()
-                -- After hooks complete
+                finish(true, 'ok')
             end, player, data)
         end, player, data)
     end
 
-    -- Enforce any policies attached to this action BEFORE running it. This is
-    -- the authorization gate for client-triggered actions (the
-    -- core:client:action-execute / core:client:keybinds-pressed net events): without
-    -- it, any client could invoke any registered action with arbitrary data.
-    -- Actions with no attached policies are allowed by default.
+    -- Preserve the policy callback contract; it can complete synchronously
+    -- today and remain asynchronous for alternate policy backends.
     if PolicyService then
-        PolicyService.check(player, 'action', actionId, function(allowed, reason)
+        local checkOk, checkError = pcall(PolicyService.check, player, 'action', actionId, function(allowed, reason)
             if not allowed then
-                print('[ActionService] Action denied by policy: ' .. actionId .. ' for player ' .. tostring(player:getSource()))
-                if NotificationService then
+                local source = player and player:getSource() or 'system'
+                print('[ActionService] Action denied by policy: ' .. actionId .. ' for player ' .. tostring(source))
+                if NotificationService and player then
                     NotificationService.notify(player, {
                         type = 'error',
                         title = player:_('core.access_denied_title'),
                         description = reason or player:_('core.action_denied')
                     })
                 end
+                finish(false, 'denied')
                 return
             end
             runAction()
         end)
+        if not checkOk then
+            print('[ActionService] Policy check failed for ' .. actionId .. ': ' .. tostring(checkError))
+            finish(false, 'error')
+        end
     else
         runAction()
     end
 
-    return true
+    if not result then
+        result = Citizen.Await(pending)
+    end
+
+    return result.ok, result.reason
 end
 
 --- Get action by ID

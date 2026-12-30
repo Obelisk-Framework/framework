@@ -24,7 +24,7 @@ end
 --- Register one namespace/locale dictionary. Re-registering a locale merges keys.
 function Translations.register(namespace, locale, messages)
     locale = normalizeLocale(locale)
-    if type(namespace) ~= 'string' or namespace == '' or not locale or type(messages) ~= 'table' then
+    if type(namespace) ~= 'string' or not namespace:match('^[%w_-]+$') or not locale or type(messages) ~= 'table' then
         return false
     end
 
