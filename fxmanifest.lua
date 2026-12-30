@@ -60,7 +60,7 @@ server_scripts {
     'core/server/actions/*.lua',
 
     -- Config
-    'core/server/Config/*.lua',
+    'core/server/Config/WeatherConfigLoader.lua',
 
     -- Models
     'core/server/Models/**/*.lua',
