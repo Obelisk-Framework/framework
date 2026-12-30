@@ -1510,6 +1510,119 @@ test('relation invalidation clears a named cached relation without affecting rea
     eq(character.__loaded.notes, true, 'other loaded markers are preserved')
 end)
 
+test('direct relation delete keeps its owner and filter scope', function()
+    local Character, Shell = BaseModel:extend('characters'), BaseModel:extend('shells')
+    function Character:shells()
+        return self:belongsToMany(Shell, 'shell_owners', 'character_id', 'shell_id')
+    end
+
+    local captured, original = nil, Database.update
+    Database.update = function(sql, params)
+        captured = { sql = sql, params = params }
+        return 1
+    end
+    local ok, affected = pcall(function()
+        return Character.new({ id = 7 }):shells():where('enabled', true):delete()
+    end)
+    Database.update = original
+
+    truthy(ok, tostring(affected))
+    eq(affected, 1)
+    truthy(captured.sql:find('DELETE FROM `shells`', 1, true))
+    truthy(captured.sql:find('EXISTS (SELECT 1 FROM `shell_owners`', 1, true))
+    truthy(captured.sql:find('`shell_owners`.`shell_id` = `shells`.`id`', 1, true),
+        'delete preserves the pivot-to-related-row correlation')
+    truthy(captured.sql:find('`character_id` = ?', 1, true))
+    truthy(captured.sql:find('`enabled` = ?', 1, true))
+    falsy(captured.sql:find('DELETE FROM `shell_owners`', 1, true),
+        'belongsToMany delete targets related rows through the pivot')
+    eqList(captured.params, {7, true})
+end)
+
+test('direct relation delete rejects ordering and pagination that SQL ignores', function()
+    local Character, Shell = BaseModel:extend('characters'), BaseModel:extend('shells')
+    function Character:shells() return self:hasMany(Shell, 'character_id') end
+    local writes, original = 0, Database.update
+    Database.update = function() writes = writes + 1; return 1 end
+
+    local modifiers = {
+        { 'orderBy', function(relation) return relation:orderBy('id') end },
+        { 'limit', function(relation) return relation:limit(1) end },
+        { 'offset', function(relation) return relation:offset(1) end },
+    }
+    local ok, err = pcall(function()
+        for _, item in ipairs(modifiers) do
+            local deleted, message = pcall(function()
+                return item[2](Character.new({ id = 7 }):shells()):delete()
+            end)
+            falsy(deleted)
+            truthy(tostring(message):find(item[1], 1, true), 'error names the ignored modifier')
+        end
+    end)
+    Database.update = original
+    truthy(ok, tostring(err))
+    eq(writes, 0)
+end)
+
+test('direct relation delete invalidates its cache only after transaction commit', function()
+    local Owner, Item = BaseModel:extend('owners'), BaseModel:extend('items')
+    function Owner:items() return self:hasMany(Item, 'owner_id') end
+    local owner, cached = Owner.new({ id = 42 }), { Item.new({ id = 3 }) }
+    owner.relations.items, owner.__loaded.items = cached, true
+
+    local originalCommit = Database.commitTransaction
+    Database.commitTransaction = function() return true, 'committed' end
+    local ok, outcome = Database.transaction(function()
+        local affected, status = owner:items():delete()
+        eq(affected, nil)
+        eq(status, 'deferred')
+        eq(owner.relations.items, cached, 'deferred delete keeps the cached value')
+    end)
+    eq(ok, true)
+    eq(outcome, 'committed')
+    eq(owner.relations.items, nil)
+    eq(owner.__loaded.items, nil)
+
+    cached = { Item.new({ id = 4 }) }
+    owner.relations.items, owner.__loaded.items = cached, true
+    local rolledBack = Database.transaction(function()
+        owner:items():delete()
+        return false
+    end)
+    Database.commitTransaction = originalCommit
+    eq(rolledBack, false)
+    eq(owner.relations.items, cached, 'rollback keeps the cached value')
+    eq(owner.__loaded.items, true)
+end)
+
+test('direct relation create overrides caller owner keys', function()
+    local Character = BaseModel:extend('characters')
+    local Shell, Note = BaseModel:extend('shells'), BaseModel:extend('notes')
+    Shell.timestamps, Note.timestamps = false, false
+    function Character:shells() return self:hasMany(Shell, 'character_id') end
+    function Character:notes() return self:morphMany(Note, 'owner_id', 'owner_type', 'Character') end
+    function Character:sharedShells()
+        return self:belongsToMany(Shell, 'shell_owners', 'character_id', 'shell_id')
+    end
+
+    local character = Character.new({ id = 7 })
+    local original, inserts = Database.insert, 0
+    Database.insert = function() inserts = inserts + 1; return inserts end
+    character.relations.shells, character.__loaded.shells = {}, true
+    local ok, err = pcall(function()
+        local shell = character:shells():create({ character_id = 99 })
+        eq(shell.character_id, 7)
+        eq(character.relations.shells, nil, 'create clears the cached relation')
+        local note = character:notes():create({ owner_id = 99, owner_type = 'Other' })
+        eq(note.owner_id, 7)
+        eq(note.owner_type, 'Character')
+        throws(function() character:sharedShells():create({}) end)
+        eq(inserts, 2, 'unsupported belongsToMany create does not insert')
+    end)
+    Database.insert = original
+    truthy(ok, tostring(err))
+end)
+
 test('BaseModel hasMany/hasOne: foreignKey defaults to singularize(self.table) .. "_id"', function()
     local Character = BaseModel:extend('characters')
     local ShellOwner = BaseModel:extend('shell_owners')

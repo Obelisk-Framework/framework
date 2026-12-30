@@ -222,6 +222,26 @@ local shells = character:shells()
 
 Relation reads support `where`, `whereIn`, null filters, ordering, limits, offsets, `with`, `get`, `first`, `count`, and `exists`. Direct methods stay callable after `with()` or `load()`; read their eager or cached value with `character:load('shells')`.
 
+#### Relation-scoped writes
+
+Direct relationship methods and `model:relation(name)` return scoped descriptors for one model instance. Query methods keep the relationship's owner condition and add filters to it:
+
+```lua
+local character = Character:find(characterId)
+if character then
+    character:items():create({ name = 'Rope' })
+    local removed = character:items()
+        :where('expired', true)
+        :delete()
+end
+```
+
+`delete()` removes matching rows from the related model table. Relation deletes reject `orderBy`, `limit`, and `offset` because those query options are not applied by SQL DELETE. In a transaction, the delete is deferred and the cached relation is cleared only after commit.
+
+`create(attrs)` is available on `hasOne`, `hasMany`, `morphOne`, and `morphMany` relationships. The relationship's owner keys override matching input keys. Creation uses the related model's normal save path, including timestamps, JSON casts, and after-save hooks, and clears cached relation data after a successful insert. `belongsToMany:create()` is unsupported because creating the related row and its pivot row cannot be made atomic with the current insert API.
+
+For `belongsToMany`, `delete()` deletes related model rows found through the pivot relationship. A related row shared by multiple owners is deleted for all of them. Pivot cleanup follows the database's foreign-key delete rules.
+
 ### Actions and interactions
 
 An **action** can be invoked from UI, a keybind, or another script. An **interaction** associates behavior with a position or entity in the game world. Both use a small execution contract:
