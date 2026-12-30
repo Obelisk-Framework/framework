@@ -10,6 +10,7 @@ Requires a standalone Lua 5.4 interpreter:
 ```bash
 npm test          # Lua suite, package specs, and web unit tests
 lua5.4 tests/orm_spec.lua
+lua5.4 tests/database_transaction_spec.lua
 ```
 
 The normal `npm test` command also runs the manifest glob/load-order, bootstrap
@@ -67,10 +68,11 @@ The runner exits non-zero if any test fails, so it works in CI.
 - `Schema.create` — generated `CREATE TABLE` DDL
 - `BaseModel:createSync` — `created_at` / `updated_at` are written as
   `DATETIME`-formatted strings
-- `Database.transaction` — built-in and explicitly selected custom native
-  connectors receive their documented batch shape, affected-row guards are
-  rejected before unsupported adapters dispatch, and ambiguous failures throw
-  without replaying statements.
+
+`tests/database_transaction_spec.lua` covers interactive transaction sessions,
+read-your-writes, affected-row guards, confirmed outcomes, and ambiguous
+failures without replay. It also preserves native batch adapter coverage for
+`Database.commitTransaction()`.
 
 The migration and startup regression specs verify that all tracked core
 migrations are registered, plugin streams merge chronologically, migration
@@ -90,8 +92,9 @@ a fake in-memory table stub) and the `getDbId`/`resolveDbId` lookups it
 maintains.
 
 `tests/support/fivem_stubs.lua` stubs the handful of CitizenFX globals these
-files reference (`Citizen`, `exports`, `GetResourceState`, `json`, …) so the
-source can be loaded under vanilla Lua.
+files reference (`Citizen`, `exports`, `GetResourceState`, `json`, …), and
+`tests/support/orm_test.lua` shares the ORM setup and small test harness so
+both ORM specs run independently under vanilla Lua.
 
 ## What is NOT covered (and why)
 

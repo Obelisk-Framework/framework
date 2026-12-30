@@ -170,41 +170,27 @@ Each hook receives a shared context with the ordered `modules` and `plugins` reg
 
 Models, relationships, query building, schemas, migrations, and transactions share one Lua API. `db_driver` selects the SQL dialect. Connector detection keeps the existing order unless `db_connector` explicitly names a started resource; an explicit choice does not fall back to another connector.
 
-`Database.transaction` batches writes through the connector's native transaction API:
-
-The guarded item move example requires `oblsk_connector`. Select it explicitly with `set db_connector "oblsk_connector"` when another connector is also installed.
+`Database.transaction` runs the callback on one pinned `oblsk_connector` session at SERIALIZABLE isolation. Select it explicitly with `set db_connector "oblsk_connector"` when another connector is also installed:
 
 ```lua
-local function moveItem(childId, oldOwnerId, newOwnerId, removedItemId)
-    local ok, outcome = Database.transaction(function()
-        Item:where('id', childId):where('owner_id', oldOwnerId)
-            :update({ owner_id = newOwnerId }, { expectedAffectedRows = 1 })
-        Item:where('id', removedItemId):where('owner_id', oldOwnerId)
-            :delete({ expectedAffectedRows = 1 })
-    end)
-    return ok, outcome
-end
-```
+local Wallet = BaseModel:extend('wallets')
 
-For an ordinary instance write, `find()` remains synchronous inside the callback:
-
-```lua
-Database.transaction(function()
-    local item = Item:find(itemId)
-    if item then
-        local result, status = item:update({ weight = 13 })
-        assert(result == nil and status == 'deferred')
-    end
+local ok, outcome = Database.transaction(function()
+    local wallet = Wallet:find(ownerId)
+    if not wallet or wallet.balance < cost then return false end
+    wallet:update({ balance = wallet.balance - cost })
 end)
 ```
 
-Synchronous QueryBuilder `:update()` and `:delete()` calls made in the callback are staged in call order, alongside any `tx:add()` statements. They return `nil, 'deferred'`; only the outer transaction result reports commit status. Existing instances found with `Item:find(id)` can also call `:update(data, options)` and `:delete(options)` inside the callback. Their in-memory attributes, `exists` flag, and lifecycle hooks change only after a successful commit. Empty instance updates queue no SQL and still run the existing after-save hook after the transaction succeeds. `BaseModel:save()` and model creation remain unsupported in a transaction. Returning `false` from the callback aborts before dispatch. `Database.inTransaction()` reports whether the current coroutine is in the callback, and nested transactions abort the outer batch.
+Synchronous QueryBuilder `:update()` and `:delete()` calls, reads, inserts, and raw `tx:add()` statements execute immediately on the pinned session. QueryBuilder writes return their affected-row count, and a later read sees earlier writes from the same callback. Returning `false`, throwing from the callback, or catching a failed SQL operation still rolls back the session. `tx:add()` remains chainable and is scoped to the active callback; using it after the callback raises before any query can reach the pool. `Database.inTransaction()` reports whether the current coroutine is in the callback, and nested transactions abort the outer transaction.
 
-Synchronous reads through `Database.query()`, `executeQuery()`, or QueryBuilder `:get()` / `:first()` are allowed while building the batch and run immediately. They do not see writes already staged by the callback, so there is no read-your-writes guarantee. Raw SQL writes through those immediate APIs also run outside the batch; use `tx:add()` for raw writes. `Database.insert()` is rejected because its generated ID is unavailable until commit. Async operations and BaseModel saves/creates are rejected because they move work to another coroutine, or need insert IDs, model state, and hooks before commit. Instance updates and deletes stage by primary key but do not add an affected-row guard by default, matching their existing behavior. You can pass `options.expectedAffectedRows` when a guard is required; only `oblsk_connector` supports it, and a same-value update may report zero affected rows depending on connector semantics. Keep explicit multi-column QueryBuilder predicates for stale-row checks that need them.
+Existing instances found with `Item:find(id)` can call `:update(data, options)` and `:delete(options)` inside the callback. Their in-memory attributes, `exists` flag, and lifecycle hooks change only after a successful commit. Empty instance updates execute no SQL and still run the existing after-save hook after the transaction succeeds. `BaseModel:save()` and model creation remain unsupported because their instance state and insert hooks cannot be exposed before commit. Async operations remain unsupported because they move work to another coroutine. The low-level `Database.insert()` and QueryBuilder `:insert()` return an insert ID from the transaction session.
 
-The framework adapts native batch keys: `oxmysql` receives `{ query, values }`, `ghmattimysql` receives `{ query, parameters }`, and `oblsk_connector` receives `{ query, values, expectedAffectedRows }`. `expectedAffectedRows` is supported only by `oblsk_connector`; guarded batches on other connectors return `false, 'unsupported'` before dispatch. Omit the guard option for unguarded transactions on oxmysql, ghmattimysql, or a custom connector. A successful boolean-only native call maps to `committed`; a false result without a definitive rollback status throws because the transaction outcome may be unknown. Do not retry such an error automatically.
+`Database.transaction` requires `oblsk_connector`'s `beginTransactionSync()`, transaction-aware `executeSync(query, params, transactionId)`, and `finishTransactionSync(id, commitBoolean)` exports. Batch-only adapters return `false, 'unsupported'` before the callback runs. You can still call `Database.commitTransaction(queries)` directly to use the existing native batch API on oxmysql, ghmattimysql, oblsk_connector, or a custom connector. It does not provide read-your-writes because its statements are committed as a batch after construction.
 
-To select a custom MySQL resource, set `db_connector` to its resource name. It must export `executeSync(query, params)` and a native atomic `transactionSync(batch)` accepting `{ query, values }` entries. A compatible custom transaction may return `(true, 'committed')` or `(false, 'rolled_back'|'not_started'|'unsupported')`; `true` without a status also means committed. A false result without a definitive status or a thrown error is treated as unknown. Custom connectors do not support `expectedAffectedRows` through this framework API. The built-in `mysql-async` adapter does not expose this native transaction contract, so `Database.transaction` returns unsupported for it. PostgreSQL remains supported only through `oblsk_connector`.
+`options.expectedAffectedRows` remains available for instance and QueryBuilder writes. The interactive transaction checks it on the pinned session and rolls back on mismatch. Batch transactions support the guard only on `oblsk_connector`; guarded batches on other adapters return `false, 'unsupported'` before dispatch. If commit or rollback transport status is unknown, `Database.transaction` throws and does not retry automatically.
+
+To select a custom MySQL resource, set `db_connector` to its resource name. It must export `executeSync(query, params)` and a native atomic `transactionSync(batch)` accepting `{ query, values }` entries for direct `Database.commitTransaction()` calls. `mysql-async` has no native batch adapter. PostgreSQL remains supported only through `oblsk_connector`.
 
 ### Actions and interactions
 
