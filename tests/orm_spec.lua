@@ -3700,13 +3700,13 @@ test('belongsToMany attach: array inserts are deduplicated, scoped, and atomic',
     local batch
     local originalCommit = Database.commitTransaction
     Database.commitTransaction = function(queries) batch = queries return true, 'committed' end
-    local ok, outcome = post:tags():attach({ 4, 4, 5 }, { post_id = 99, tag_id = 99, role = 'featured' })
+    local ok, outcome = post:tags():attach({ 4, 4.0, '4', '004', 5 }, { post_id = 99, tag_id = 99, role = 'featured' })
     Database.commitTransaction = originalCommit
 
     eq(ok, true)
     eq(outcome, 'committed')
-    eq(#batch, 2, 'duplicate IDs stage one insert each')
-    for index, expectedId in ipairs({ 4, 5 }) do
+    eq(#batch, 3, 'equivalent numeric IDs deduplicate while leading-zero strings stay distinct')
+    for index, expectedId in ipairs({ 4, '004', 5 }) do
         local statement = batch[index]
         local names, values = {}, {}
         for column in statement.query:match('`post_tags` %((.-)%) VALUES'):gmatch('`([^`]+)`') do

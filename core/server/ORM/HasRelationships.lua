@@ -685,7 +685,7 @@ local function normalizeRelationshipIds(value, operation, allowEmpty)
         if not validRelationshipId(id) then
             error(operation .. '() requires non-empty string or integer IDs', 3)
         end
-        local key = tostring(id)
+        local key = relationIdentityKey(id)
         if not seen[key] then
             seen[key] = true
             ids[#ids + 1] = id
