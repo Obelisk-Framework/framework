@@ -23,6 +23,10 @@ local HOOK_NAMES = { afterSave = true, afterDelete = true }
 BaseModel = {}
 local directMethodProxyTargets = setmetatable({}, { __mode = 'k' })
 
+-- Lua uses the same lookup for `order:customer()` and `order.customer.name`, so this proxy
+-- calls the original method for colon calls and resolves property reads through cached
+-- `:load()` data. Nested colon calls need the loaded model as `self`; call `:load()` for
+-- exact identity or nil checks.
 local function directMethodProxy(instance, key, method)
     local proxy
     proxy = setmetatable({}, {
