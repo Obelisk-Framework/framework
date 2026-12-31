@@ -200,6 +200,11 @@ do
             declarations.columns[name] = lastColumn
             return self
         end
+        function blueprint:uuid(name)
+            lastColumn = {kind = 'uuid'}
+            declarations.columns[name] = lastColumn
+            return self
+        end
         function blueprint:nullable()
             lastColumn.nullable = true
             return self
@@ -220,7 +225,7 @@ do
     assert(declarations.columns.owner_type and declarations.columns.owner_type.kind == 'string' and
            declarations.columns.owner_type.length == 50 and declarations.columns.owner_type.nullable,
         'owner migration must declare owner_type for Schema.table drift validation')
-    assert(declarations.columns.owner_id and declarations.columns.owner_id.kind == 'integer' and
+    assert(declarations.columns.owner_id and declarations.columns.owner_id.kind == 'uuid' and
            declarations.columns.owner_id.nullable,
         'owner migration must declare owner_id for Schema.table drift validation')
     assert(declarations.unique and declarations.unique[1] == 'owner_type' and declarations.unique[2] == 'owner_id',

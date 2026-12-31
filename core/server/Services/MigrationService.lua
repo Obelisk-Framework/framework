@@ -64,9 +64,13 @@ local function runOne(package, name)
         return fail(label, name, 'up() returned false')
     end
 
-    local inserted, insertError = pcall(Database.insert,
-        'INSERT INTO migrations (migration, batch, created_at) VALUES (?, ?, ?)',
-        {name, 1, Database.now()})
+    local inserted, insertError = pcall(function()
+        return QueryBuilder.new('migrations'):insert({
+            migration = name,
+            batch = 1,
+            created_at = Database.now(),
+        })
+    end)
     if not inserted then
         return fail(label, name, 'could not write migration marker: ' .. tostring(insertError))
     end

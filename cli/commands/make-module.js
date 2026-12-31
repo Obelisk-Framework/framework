@@ -198,7 +198,7 @@ return {
         }
 
         for _, item in ipairs(items) do
-            Database.insertSync(
+            Database.insert(
                 'INSERT INTO ${moduleName.toLowerCase()}s (data, created_at, updated_at) VALUES (?, ?, ?)',
                 {item.data, os.time(), os.time()}
             )

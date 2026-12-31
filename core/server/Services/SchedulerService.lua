@@ -8,7 +8,7 @@ SchedulerService = {}
 --- @param actionId string an ActionService-registered action_id
 --- @param scheduleType string 'interval' | 'cron'
 --- @param config table { intervalSeconds = number } or { cronExpression = string }
---- @return number id
+--- @return string id UUID
 function SchedulerService.create(actionId, scheduleType, config)
     config = config or {}
     local job = ScheduledJob:create({
@@ -21,7 +21,7 @@ function SchedulerService.create(actionId, scheduleType, config)
     return job.id
 end
 
---- @param id number
+--- @param id string UUID
 --- @param attrs table fields to update (action_id, schedule_type, interval_seconds, cron_expression, enabled)
 function SchedulerService.update(id, attrs)
     local job = ScheduledJob:find(id)
@@ -32,7 +32,7 @@ function SchedulerService.update(id, attrs)
     job:save()
 end
 
---- @param id number
+--- @param id string UUID
 function SchedulerService.delete(id)
     local job = ScheduledJob:find(id)
     if job then job:delete() end

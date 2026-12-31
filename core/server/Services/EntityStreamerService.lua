@@ -115,9 +115,7 @@ function EntityStreamerService.init()
                 end
             end
         else
-            -- `id = row.id` keys the runtime entity id off the real DB primary key
-            -- rather than a timestamp+random pair, which collided in practice when
-            -- a whole table's worth of rows registered inside one second.
+            -- The persisted UUID is the runtime entity ID as well.
             EntityStreamerService.register(row.entity_type, {
                 id = row.id,
                 x = row.x, y = row.y, z = row.z, heading = row.heading,
@@ -362,8 +360,8 @@ end
 ---
 --- @param entityType string Type of entity (ped, marker, object, pickup, blip)
 --- @param entityData table Entity data including x, y, z coordinates. An
----        optional `id` (the DB row's primary key) makes the runtime entity id
----        stable and collision-free; without one a timestamp+random id is minted.
+---        optional persisted UUID is the runtime entity id; without one a
+---        temporary UUIDv7 is generated.
 --- @return string entityId
 function EntityStreamerService.register(entityType, entityData)
     if not EntityStreamerService.entities[entityType] then
@@ -371,13 +369,26 @@ function EntityStreamerService.register(entityType, entityData)
         return nil
     end
 
-    -- Prefer a caller-supplied (database) id: unique per type by construction.
-    -- The time+random fallback only covers entities registered without one.
     local entityId
     if entityData.id ~= nil then
-        entityId = entityType .. '_' .. tostring(entityData.id)
+        if not UUID.isValid(entityData.id) then
+            print('[EntityStreamerService] Error: Invalid persisted entity UUID: ' .. tostring(entityData.id))
+            return nil
+        end
+        entityId = entityData.id
     else
-        entityId = entityType .. '_' .. os.time() .. '_' .. math.random(1000, 9999)
+        entityId = UUID.generate()
+    end
+
+    if EntityGroupService.groupEntityOwners[entityId] then
+        print('[EntityStreamerService] Error: Spatial entity UUID is already registered in a group: ' .. entityId)
+        return nil
+    end
+    for registeredType, byId in pairs(EntityStreamerService.entities) do
+        if registeredType ~= entityType and byId[entityId] then
+            print('[EntityStreamerService] Error: Entity UUID is already registered with another type: ' .. entityId)
+            return nil
+        end
     end
 
     local record = EntityStreamerService.buildEntityRecord(entityType, entityData, entityId)

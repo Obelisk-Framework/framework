@@ -633,25 +633,82 @@ function QueryBuilder:countAsync(callback)
     Database.runAsync(function() return self:count() end, callback)
 end
 
---- Insert data (sync)
+local function prepareInsertData(self, data)
+    if type(data) ~= 'table' then
+        error('QueryBuilder:insert expects a data table', 3)
+    end
+
+    local prepared = {}
+    for column, value in pairs(data) do
+        prepared[column] = value
+    end
+
+    local primaryKeyKind = Database.getPrimaryKeyKind(self.tableName, self.primaryKey)
+    if primaryKeyKind == 'uuid' then
+        local id = prepared[self.primaryKey]
+        if id == nil then
+            if type(UUID) ~= 'table' or type(UUID.generate) ~= 'function' then
+                error('QueryBuilder: UUID generator is not loaded', 3)
+            end
+            id = UUID.generate()
+            prepared[self.primaryKey] = id
+        elseif type(UUID) ~= 'table' or type(UUID.isValid) ~= 'function' or not UUID.isValid(id) then
+            error('QueryBuilder: supplied UUID primary key is invalid', 3)
+        end
+        return prepared, id, primaryKeyKind
+    end
+
+    return prepared, prepared[self.primaryKey], primaryKeyKind
+end
+
+local function requireOneInsertRow(affectedRows)
+    if tonumber(affectedRows) ~= 1 then
+        error(('[QueryBuilder] insert expected one affected row, got %s'):
+            format(tostring(affectedRows)), 3)
+    end
+    return 1
+end
+
+--- Insert data (sync). UUID primary keys are generated in Lua/JS and bound
+--- into the statement so MySQL and Postgres follow the same write path.
 --- @param data table Key-value pairs
---- @return number insertId
+--- @return number|string|nil insertId
 function QueryBuilder:insert(data)
-    local sql, values = self:buildInsertSql(data)
-    return Database.insert(sql, values)
+    local prepared, id, primaryKeyKind = prepareInsertData(self, data)
+    if primaryKeyKind == 'uuid' then
+        local sql, values = self:buildInsertSql(prepared, false)
+        requireOneInsertRow(Database.update(sql, values))
+        return id
+    end
+
+    local sql, values = self:buildInsertSql(prepared)
+    local insertId, affectedRows = Database.insert(sql, values)
+    if primaryKeyKind == 'integer' and insertId == nil then
+        error('[QueryBuilder] database did not return the generated primary key', 2)
+    end
+    if affectedRows ~= nil then requireOneInsertRow(affectedRows) end
+    return insertId
 end
 
---- Insert data (async)
+--- Insert data (async). Callback receives (insertId, error).
 --- @param data table Key-value pairs
---- @param callback function Receives insertId
+--- @param callback function|nil
 function QueryBuilder:insertAsync(data, callback)
-    Database.runAsync(function() return self:insert(data) end, callback)
+    Database.runAsync(function()
+        local ok, insertId = pcall(function() return self:insert(data) end)
+        if callback then
+            if ok then callback(insertId) else callback(nil, insertId) end
+        elseif not ok then
+            error(insertId, 0)
+        end
+    end)
 end
 
---- Build the INSERT SQL + values, shared by insert()/insertAsync()
+--- Build the INSERT SQL + values.
 --- @param data table
+--- @param includeReturning boolean|nil Set false when the caller already has the primary key.
 --- @return string sql, table values
-function QueryBuilder:buildInsertSql(data)
+function QueryBuilder:buildInsertSql(data, includeReturning)
     local columns = {}
     local placeholders = {}
     local values = {}
@@ -664,8 +721,10 @@ function QueryBuilder:buildInsertSql(data)
 
     local sql = 'INSERT INTO ' .. QueryBuilder.quoteIdentifier(self.tableName) ..
                 ' (' .. table.concat(columns, ', ') .. ') VALUES (' ..
-                table.concat(placeholders, ', ') .. ')' ..
-                Database.dialect.insertReturningClause(self.primaryKey)
+                table.concat(placeholders, ', ') .. ')'
+    if includeReturning ~= false and Database.getPrimaryKeyKind(self.tableName, self.primaryKey) == 'integer' then
+        sql = sql .. Database.dialect.insertReturningClause(self.primaryKey)
+    end
 
     return sql, values
 end

@@ -9,6 +9,7 @@ dofile(ROOT .. '/core/server/ORM/Dialects/Init.lua')
 dofile(ROOT .. '/core/server/ORM/Dialects/MySQL.lua')
 dofile(ROOT .. '/core/server/ORM/Dialects/Postgres.lua')
 dofile(ROOT .. '/core/server/ORM/Database.lua')
+dofile(ROOT .. '/core/server/ORM/QueryBuilder.lua')
 dofile(ROOT .. '/core/server/Services/MigrationService.lua')
 
 local function equal(actual, expected, message)
@@ -23,7 +24,7 @@ local function setup(sourceByPath, options)
     end
     local calls = {}
     local originalQuery = Database.query
-    local originalInsert = Database.insert
+    local originalNew = QueryBuilder.new
     local originalNow = Database.now
     local originalLoad = LoadResourceFile
     local originalCalls = _G.migrationCalls
@@ -36,11 +37,16 @@ local function setup(sourceByPath, options)
         if markers[name] then return {{migration = name}} end
         return {}
     end
-    Database.insert = function(sql, params)
-        if options.insertError then error(options.insertError) end
-        if options.insertWithoutMarker then return 0 end
-        markers[params[1]] = true
-        return 1
+    QueryBuilder.new = function(tableName)
+        equal(tableName, 'migrations', 'migration ledger uses the standard ORM insert path')
+        return {insert = function(_, attributes)
+            if options.insertError then error(options.insertError) end
+            equal(attributes.batch, 1, 'migration marker has batch number')
+            equal(attributes.created_at, '2026-08-01 00:00:00', 'migration marker has a timestamp')
+            if options.insertWithoutMarker then return nil end
+            markers[attributes.migration] = true
+            return '019535d6-8c00-7abc-8def-0123456789ab'
+        end}
     end
     LoadResourceFile = function(_, path)
         return sourceByPath[path]
@@ -48,7 +54,7 @@ local function setup(sourceByPath, options)
 
     local function cleanup()
         Database.query = originalQuery
-        Database.insert = originalInsert
+        QueryBuilder.new = originalNew
         Database.now = originalNow
         LoadResourceFile = originalLoad
         _G.migrationCalls = originalCalls

@@ -56,17 +56,22 @@ function Blueprint.new(tableName)
     return self
 end
 
---- Add an auto-incrementing integer primary key
+--- Add a UUID primary key
 function Blueprint:id(name)
     name = name or 'id'
     table.insert(self.columns, {
         name = name,
-        kind = 'integer',
+        kind = 'uuid',
         opts = {},
-        autoIncrement = true,
         primary = true,
         nullable = false
     })
+    return self
+end
+
+--- Add a UUID string column
+function Blueprint:uuid(name)
+    table.insert(self.columns, { name = name, kind = 'uuid', opts = {}, nullable = false })
     return self
 end
 
@@ -360,20 +365,10 @@ local function guessForeignTable(column)
     return base .. 's'
 end
 
---- Add a foreign key column. Pair with `:constrained()` to also add the FK
---- constraint: `t:foreignId('garage_id'):constrained()`.
----
---- The emitted type MUST match exactly what `:id()` emits for the referenced
---- primary key — InnoDB rejects a foreign key whose column type or
---- signedness differs from the referenced column (MySQL error 3780).
---- `:id()` goes through `columnType('integer', opts, true)`, whose
---- auto-increment branch returns a plain `INT` and ignores `opts.unsigned`
---- entirely. So this must be `integer` with NO `unsigned` flag: `BIGINT
---- UNSIGNED` or even `INT UNSIGNED` referencing `INT` would fail to create.
+--- Add a UUID foreign key column. Pair with `:constrained()` to also add the
+--- FK constraint: `t:foreignId('garage_id'):constrained()`.
 function Blueprint:foreignId(name)
-    table.insert(self.columns, {
-        name = name, kind = 'integer', opts = {}, nullable = false
-    })
+    self:uuid(name)
     self._lastForeignIdColumn = name
     return self
 end
@@ -514,6 +509,21 @@ function Schema.create(tableName, callback)
         print('[Schema] SQL: ' .. sql)
         result = Database.query(sql, {})
     end
+    local primary
+    for _, column in ipairs(blueprint.columns) do
+        if column.primary then
+            if primary then
+                primary = nil
+                break
+            end
+            primary = column
+        end
+    end
+    if primary then
+        Database.registerPrimaryKey(tableName, primary.name, primary.kind)
+    else
+        Database.clearPrimaryKey(tableName)
+    end
     print('[Schema] Result: ' .. json.encode(result))
     return result
 end
@@ -522,7 +532,9 @@ end
 function Schema.drop(tableName)
     local sql = 'DROP TABLE IF EXISTS ' .. Database.dialect.quoteIdentifier(tableName)
     print('[Schema] Dropping table: ' .. tableName)
-    return Database.query(sql, {})
+    local result = Database.query(sql, {})
+    Database.clearPrimaryKey(tableName)
+    return result
 end
 
 --- Check if a table exists

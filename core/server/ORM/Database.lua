@@ -13,6 +13,8 @@ Database.NULL = setmetatable({}, { __tostring = function() return 'NULL' end })
 
 Database.ready = false
 Database.connector = nil -- name of the detected connector resource
+Database.primaryKeyMetadata = {}
+Database.primaryKeyMetadataLoaded = false
 Database.config = {
     host = 'mariadb',
     port = 3306,
@@ -95,6 +97,8 @@ function Database.init()
     -- directly while dependent module/plugin threads wait on `isReady()`.
     Database.ready = false
     Database.connector = nil
+    Database.primaryKeyMetadata = {}
+    Database.primaryKeyMetadataLoaded = false
 
     local connectionString = GetConvar('mysql_connection_string', '')
     Database.debug = GetConvarInt('db_debug', 0) == 1
@@ -185,6 +189,77 @@ function Database.markReady()
     return true
 end
 
+local function rowValue(row, lowerName, upperName)
+    return row[lowerName] ~= nil and row[lowerName] or row[upperName]
+end
+
+local function classifyPrimaryKey(dataType, length)
+    dataType = type(dataType) == 'string' and dataType:lower() or ''
+    if dataType == 'uuid' then return 'uuid' end
+    if (dataType == 'char' or dataType == 'character' or dataType == 'varchar' or
+        dataType == 'character varying') and tonumber(length) == 36 then
+        return 'uuid'
+    end
+    if dataType == 'int' or dataType == 'integer' or dataType == 'bigint' or
+        dataType == 'smallint' or dataType == 'serial' or dataType == 'bigserial' then
+        return 'integer'
+    end
+    return 'other'
+end
+
+--- Cache primary-key types before migrations. Tables created by Schema.create
+--- register immediately, so migration-time inserts also have metadata.
+function Database.loadPrimaryKeyMetadata()
+    local rows = Database.dialect.primaryKeyColumns()
+    local grouped = {}
+    for _, row in ipairs(rows or {}) do
+        local tableName = rowValue(row, 'table_name', 'TABLE_NAME')
+        local columnName = rowValue(row, 'column_name', 'COLUMN_NAME')
+        if type(tableName) == 'string' and type(columnName) == 'string' then
+            local entry = grouped[tableName]
+            if not entry then
+                entry = { columns = {} }
+                grouped[tableName] = entry
+            end
+            entry.columns[#entry.columns + 1] = {
+                column = columnName,
+                kind = classifyPrimaryKey(
+                    rowValue(row, 'data_type', 'DATA_TYPE'),
+                    rowValue(row, 'character_maximum_length', 'CHARACTER_MAXIMUM_LENGTH')),
+            }
+        end
+    end
+
+    Database.primaryKeyMetadata = {}
+    for tableName, entry in pairs(grouped) do
+        if #entry.columns == 1 then
+            Database.primaryKeyMetadata[tableName] = entry.columns[1]
+        else
+            Database.primaryKeyMetadata[tableName] = { kind = 'composite' }
+        end
+    end
+    Database.primaryKeyMetadataLoaded = true
+    return Database.primaryKeyMetadata
+end
+
+function Database.registerPrimaryKey(tableName, columnName, kind)
+    if type(tableName) ~= 'string' or type(columnName) ~= 'string' then
+        error('Database.registerPrimaryKey expects table and column names', 2)
+    end
+    Database.primaryKeyMetadata[tableName] = { column = columnName, kind = kind }
+end
+
+function Database.clearPrimaryKey(tableName)
+    Database.primaryKeyMetadata[tableName] = nil
+end
+
+--- Return the known type only when the requested key is the sole table PK.
+function Database.getPrimaryKeyKind(tableName, primaryKey)
+    local metadata = Database.primaryKeyMetadata[tableName]
+    if metadata and metadata.column == primaryKey then return metadata.kind end
+    return nil
+end
+
 --- Execute query synchronously
 --- @param query string SQL query
 --- @param params table Parameters
@@ -216,22 +291,83 @@ function Database.queryAsync(query, params, callback)
     Database.runAsync(function() return Database.query(query, params) end, callback)
 end
 
+local function requireAffectedRows(result, operation)
+    if type(result) == 'number' or type(result) == 'string' then
+        result = { affectedRows = result }
+    end
+    if type(result) ~= 'table' then
+        error('[Database] ' .. operation .. ' returned no result metadata', 3)
+    end
+    local affected = tonumber(result.affectedRows)
+    if not affected or affected < 0 or affected ~= math.floor(affected) then
+        error('[Database] ' .. operation .. ' returned invalid affectedRows metadata', 3)
+    end
+    return affected
+end
+
+local function requireInsertResult(result)
+    if type(result) ~= 'table' then
+        error('[Database] insert returned no result metadata', 3)
+    end
+
+    local id = result.insertId
+    if type(id) == 'number' then
+        if id < 0 or id >= math.huge or id ~= math.floor(id) then
+            error('[Database] insert returned an invalid numeric primary key', 3)
+        end
+        if id == 0 then id = nil end
+    elseif type(id) == 'string' then
+        if id == '' or id == '0' then id = nil end
+    else
+        id = nil
+    end
+
+    local affected
+    if result.affectedRows ~= nil then
+        affected = requireAffectedRows(result, 'insert')
+    elseif id ~= nil then
+        -- Legacy connectors can return only the generated ID for a successful insert.
+        affected = 1
+    else
+        error('[Database] insert returned no persistence metadata', 3)
+    end
+    if affected ~= 1 then
+        error(('[Database] insert expected one affected row, got %s'):format(tostring(affected)), 3)
+    end
+    return id, affected
+end
+
 --- Insert query sync
 --- @param query string SQL query
 --- @param params table Parameters
---- @return number insertId
+--- @return number|string|nil insertId
+--- @return number affectedRows
 function Database.insert(query, params)
     params = params or {}
-    local result = Database.executeQuery(query, params)
-    return result and result.insertId or 0
+    local result
+    if Database.connector == 'mysql-async' then
+        result = { insertId = exports['mysql-async']:mysql_insert_sync(Database.prepareQuery(query, params)) }
+    else
+        result = Database.executeQuery(query, params)
+    end
+    return requireInsertResult(result)
 end
 
 --- Insert query async
 --- @param query string SQL query
 --- @param params table Parameters
---- @param callback function Callback with insertId
+--- @param callback function Callback with (insertId, error, affectedRows)
 function Database.insertAsync(query, params, callback)
-    Database.runAsync(function() return Database.insert(query, params) end, callback)
+    Citizen.CreateThread(function()
+        local ok, insertId, affectedRows = pcall(function()
+            return Database.insert(query, params)
+        end)
+        if callback then
+            if ok then callback(insertId, nil, affectedRows) else callback(nil, insertId) end
+        elseif not ok then
+            error(insertId, 0)
+        end
+    end)
 end
 
 --- Update query sync
@@ -240,8 +376,13 @@ end
 --- @return number affectedRows
 function Database.update(query, params)
     params = params or {}
-    local result = Database.executeQuery(query, params)
-    return result and result.affectedRows or 0
+    local result
+    if Database.connector == 'mysql-async' then
+        result = exports['mysql-async']:mysql_execute_sync(Database.prepareQuery(query, params))
+    else
+        result = Database.executeQuery(query, params)
+    end
+    return requireAffectedRows(result, 'update')
 end
 
 --- Update query async
@@ -249,7 +390,14 @@ end
 --- @param params table Parameters
 --- @param callback function Callback with affectedRows
 function Database.updateAsync(query, params, callback)
-    Database.runAsync(function() return Database.update(query, params) end, callback)
+    Citizen.CreateThread(function()
+        local ok, affectedRows = pcall(function() return Database.update(query, params) end)
+        if callback then
+            if ok then callback(affectedRows, nil) else callback(nil, affectedRows) end
+        elseif not ok then
+            error(affectedRows, 0)
+        end
+    end)
 end
 
 --- Delete query sync (alias for update)

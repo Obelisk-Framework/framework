@@ -9,7 +9,9 @@ _G.Obelisk = _G.Obelisk or {
     onServer = function() end,
     onClient = function() end,
     emitClient = function() end,
+    emit = function() end,
 }
+_G.Obelisk.emit = _G.Obelisk.emit or function() end
 
 local tests, failures, passed = {}, {}, 0
 local function test(name, fn) tests[#tests + 1] = {name = name, fn = fn} end
@@ -63,16 +65,18 @@ end)
 test('resolve: account override beats the default', function()
     local tables = {}
     local KeybindService = freshServices(tables)
-    KeybindService.setOverride('account', 1, 'vehicle:seatbelt', 'J')
-    eq(KeybindService.resolve('vehicle:seatbelt', 1, nil), 'J')
+    KeybindService.setOverride('account', '018f3e27-3b4c-7abc-8def-000000000001', 'vehicle:seatbelt', 'J')
+    eq(KeybindService.resolve('vehicle:seatbelt', '018f3e27-3b4c-7abc-8def-000000000001', nil), 'J')
 end)
 
 test('resolve: character override beats account override', function()
     local tables = {}
     local KeybindService = freshServices(tables)
-    KeybindService.setOverride('account', 1, 'vehicle:seatbelt', 'J')
-    KeybindService.setOverride('character', 5, 'vehicle:seatbelt', 'K')
-    eq(KeybindService.resolve('vehicle:seatbelt', 1, 5), 'K')
+    local accountId = '018f3e27-3b4c-7abc-8def-000000000001'
+    local characterId = '018f3e27-3b4c-7abc-8def-000000000002'
+    KeybindService.setOverride('account', accountId, 'vehicle:seatbelt', 'J')
+    KeybindService.setOverride('character', characterId, 'vehicle:seatbelt', 'K')
+    eq(KeybindService.resolve('vehicle:seatbelt', accountId, characterId), 'K')
 end)
 
 test('resolve: nil accountId/characterId still resolves the default (no optional modules installed)', function()
@@ -84,14 +88,16 @@ end)
 test('clearOverride: falls resolution back to the tier below', function()
     local tables = {}
     local KeybindService = freshServices(tables)
-    KeybindService.setOverride('account', 1, 'vehicle:seatbelt', 'J')
-    KeybindService.setOverride('character', 5, 'vehicle:seatbelt', 'K')
+    local accountId = '018f3e27-3b4c-7abc-8def-000000000001'
+    local characterId = '018f3e27-3b4c-7abc-8def-000000000002'
+    KeybindService.setOverride('account', accountId, 'vehicle:seatbelt', 'J')
+    KeybindService.setOverride('character', characterId, 'vehicle:seatbelt', 'K')
 
-    KeybindService.clearOverride('character', 5, 'vehicle:seatbelt')
-    eq(KeybindService.resolve('vehicle:seatbelt', 1, 5), 'J')
+    KeybindService.clearOverride('character', characterId, 'vehicle:seatbelt')
+    eq(KeybindService.resolve('vehicle:seatbelt', accountId, characterId), 'J')
 
-    KeybindService.clearOverride('account', 1, 'vehicle:seatbelt')
-    eq(KeybindService.resolve('vehicle:seatbelt', 1, 5), 'B')
+    KeybindService.clearOverride('account', accountId, 'vehicle:seatbelt')
+    eq(KeybindService.resolve('vehicle:seatbelt', accountId, characterId), 'B')
 end)
 
 test('resolveAll: returns every registered action, sharing a key across two actions is not an error', function()
@@ -106,8 +112,41 @@ end)
 test('setOverride: rejects an unknown scope', function()
     local tables = {}
     local KeybindService = freshServices(tables)
-    local ok = pcall(KeybindService.setOverride, 'vehicle', 1, 'vehicle:seatbelt', 'J')
+    local ok = pcall(KeybindService.setOverride, 'vehicle', '018f3e27-3b4c-7abc-8def-000000000001', 'vehicle:seatbelt', 'J')
     eq(ok, false)
+end)
+
+test('resolve and setOverride hide and reject unavailable actions', function()
+    local KeybindService = freshServices({})
+    ActionService.register('test:unavailable', nil, {label = 'Unavailable', default_key = 'U'})
+    eq(KeybindService.resolve('test:unavailable', nil, nil), nil)
+    eq(pcall(KeybindService.setOverride, 'account', '018f3e27-3b4c-7abc-8def-000000000001', 'test:unavailable', 'U'), false)
+end)
+
+test('handlePress only forwards the interaction UUID for the core interaction action', function()
+    local KeybindService = freshServices({})
+    ActionService.register('use_interaction', function() end, {})
+    local originalExecute = ActionService.execute
+    local receivedAction, receivedData
+    ActionService.execute = function(_, actionId, data)
+        receivedAction, receivedData = actionId, data
+    end
+
+    local ok, err = pcall(function()
+        KeybindService.handlePress({}, 'vehicle:seatbelt', { interactionId = 'spoofed', extra = true })
+        eq(receivedAction, 'vehicle:seatbelt')
+        eq(receivedData.interactionId, nil)
+        eq(receivedData.extra, nil)
+
+        KeybindService.handlePress({}, 'use_interaction', {
+            interactionId = '018f3e27-3b4c-7abc-8def-000000000001', extra = true,
+        })
+        eq(receivedAction, 'use_interaction')
+        eq(receivedData.interactionId, '018f3e27-3b4c-7abc-8def-000000000001')
+        eq(receivedData.extra, nil)
+    end)
+    ActionService.execute = originalExecute
+    if not ok then error(err) end
 end)
 
 print('Running KeybindService unit tests\n')

@@ -23,6 +23,27 @@ _G.Citizen = _G.Citizen or {
 
 _G.exports = _G.exports or setmetatable({}, {__index = function() return {} end})
 
+-- Deterministic UUIDs for service specs that load a service in isolation.
+-- uuid_orm_spec separately loads the real UUID service and checks its export.
+if not _G.UUID then
+    local uuidCounter = 0
+    _G.UUID = {
+        isValid = function(value)
+            if type(value) ~= 'string' or #value ~= 36 or value:sub(9, 9) ~= '-' or
+                value:sub(14, 14) ~= '-' or value:sub(19, 19) ~= '-' or value:sub(24, 24) ~= '-' then
+                return false
+            end
+            local compact = value:gsub('-', '')
+            return #compact == 32 and compact:find('[^0-9a-f]') == nil and
+                value:sub(15, 15) == '7' and value:sub(20, 20):match('[89ab]') ~= nil
+        end,
+        generate = function()
+            uuidCounter = uuidCounter + 1
+            return string.format('00000000-0000-7000-8000-%012x', uuidCounter)
+        end,
+    }
+end
+
 -- No MySQL connector is present in tests. Tests that need query execution
 -- install their own spy over Database.executeQuery / Database.querySync;
 -- individual tests override GetResourceState when they exercise connector

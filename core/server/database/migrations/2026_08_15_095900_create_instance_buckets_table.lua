@@ -3,7 +3,7 @@ return {
         Schema.create('instance_buckets', function(table)
             table:id()
             table:string('key', 120):unique()
-            table:integer('bucket_id')
+            table:integer('bucket_id'):unique()
             table:timestamps()
         end)
 

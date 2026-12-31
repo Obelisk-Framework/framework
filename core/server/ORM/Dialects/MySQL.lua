@@ -14,6 +14,8 @@ function MySQLDialect.columnType(kind, opts, isAutoIncrement)
         return opts.unsigned and 'BIGINT UNSIGNED' or 'BIGINT'
     elseif kind == 'string' then
         return 'VARCHAR(' .. (opts.length or 255) .. ')'
+    elseif kind == 'uuid' then
+        return 'VARCHAR(36)'
     elseif kind == 'text' then
         return 'TEXT'
     elseif kind == 'mediumBlob' then
@@ -129,6 +131,18 @@ end
 --- MySQL connectors return connector-native insertId; no RETURNING needed.
 function MySQLDialect.insertReturningClause(_primaryKey)
     return ''
+end
+
+--- Return primary-key columns for the active database. The ORM uses this
+--- scoped metadata to choose UUID generation without guessing from table names.
+function MySQLDialect.primaryKeyColumns()
+    local sql = 'SELECT k.TABLE_NAME AS table_name, k.COLUMN_NAME AS column_name, ' ..
+                'c.DATA_TYPE AS data_type, c.CHARACTER_MAXIMUM_LENGTH AS character_maximum_length ' ..
+                'FROM information_schema.KEY_COLUMN_USAGE k ' ..
+                'JOIN information_schema.COLUMNS c ON c.TABLE_SCHEMA = k.TABLE_SCHEMA ' ..
+                'AND c.TABLE_NAME = k.TABLE_NAME AND c.COLUMN_NAME = k.COLUMN_NAME ' ..
+                'WHERE k.CONSTRAINT_SCHEMA = DATABASE() AND k.CONSTRAINT_NAME = \'PRIMARY\''
+    return Database.query(sql, {})
 end
 
 --- Read the live definition of one column from information_schema. Returns

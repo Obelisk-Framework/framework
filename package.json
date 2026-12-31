@@ -7,7 +7,8 @@
     "obelisk": "./cli/index.js"
   },
   "scripts": {
-    "test": "bash scripts/test-lua-specs.sh && bash scripts/test-plugins.sh && cd web && npm test && cd ..",
+    "test": "npm run test:uuid && bash scripts/test-lua-specs.sh && bash scripts/test-plugins.sh && cd web && npm test && cd ..",
+    "test:uuid": "node tests/uuid_runtime_spec.js",
     "test:lua": "bash scripts/test-lua-specs.sh",
     "test:web-contributions": "node tests/web_contribution_build_spec.js",
     "cli": "node cli/index.js",

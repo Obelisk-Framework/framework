@@ -1,17 +1,36 @@
---- Unit tests for InteractionService DB-id tracking and use-hook behavior.
---- Run from the repository root:  lua5.4 tests/interaction_service_spec.lua
+--- Unit tests for the single-ID InteractionService contract.
+--- Run from the repository root: lua5.4 tests/interaction_service_spec.lua
 
 local scriptDir = arg[0]:match('(.*/)') or './'
 local ROOT = scriptDir .. '..'
 
 dofile(scriptDir .. 'support/fivem_stubs.lua')
 
--- InteractionService only needs Obelisk.emitClient (broadcast on
--- register/unregister/update) to load and run -- no ORM/DB dependency in
--- this file at all, so no need to load the ORM stack here.
+local function uuid(n)
+    return ('018f3e27-3b4c-7abc-8def-%012x'):format(n)
+end
+
+local nextUuid = 1
+_G.UUID = {
+    generate = function()
+        local value = uuid(nextUuid)
+        nextUuid = nextUuid + 1
+        return value
+    end,
+    isValid = function(value)
+        return type(value) == 'string'
+            and value:match('^[0-9a-f]+%-[0-9a-f]+%-[0-9a-f]+%-[0-9a-f]+%-[0-9a-f]+$') ~= nil
+            and value:sub(15, 15) == '7'
+    end,
+}
+
+local clientEvents, localEvents = {}, {}
 _G.Obelisk = _G.Obelisk or {}
-_G.Obelisk.emitClient = function() end
+_G.Obelisk.emitClient = function(eventName, recipient, payload)
+    clientEvents[#clientEvents + 1] = { name = eventName, recipient = recipient, payload = payload }
+end
 _G.Obelisk.onClient = function() end
+_G.Obelisk.on = function(eventName, callback) localEvents[eventName] = callback end
 
 dofile(ROOT .. '/core/server/Services/InteractionService.lua')
 
@@ -23,188 +42,200 @@ local function eq(actual, expected, msg)
     end
 end
 
-local translatedPlayer = dofile(scriptDir .. 'support/translated_player.lua')(ROOT)
-
---- Resets InteractionService's module-level state between tests (it's a
---- global singleton, so state would otherwise leak across test cases).
 local function withFreshState(fn)
     InteractionService.registry = {}
-    InteractionService.byDbId = {}
-    InteractionService.nextId = 1
+    clientEvents = {}
+    _G.GetPlayerPed = function() return 1 end
+    _G.GetEntityCoords = function() return { x = 0, y = 0, z = 0 } end
+    _G.vector3 = function(x, y, z)
+        return setmetatable({ x = x, y = y, z = z }, {
+            __sub = function(a, b) return vector3(a.x - b.x, a.y - b.y, a.z - b.z) end,
+            __len = function(v) return math.sqrt(v.x * v.x + v.y * v.y + v.z * v.z) end,
+        })
+    end
     fn()
 end
 
-test('registerFromDb: tracks the mapping and tags the registry entry', function()
+test('create: temporary UUID is the returned, registered, and client-visible ID', function()
     withFreshState(function()
-        local liveId = InteractionService.registerFromDb(42, { x = 1, y = 2, z = 3, label = 'Pump' })
-        eq(InteractionService.registry[liveId].dbInteractionId, 42)
-        eq(#InteractionService.byDbId[42], 1)
-        eq(InteractionService.byDbId[42][1], liveId)
+        local interaction = InteractionService.create({ x = 1, y = 2, z = 3 })
+        eq(UUID.isValid(interaction.id), true)
+        eq(InteractionService.findById(interaction.id), interaction)
+        eq(InteractionService.registry[interaction.id], interaction)
+        eq(clientEvents[#clientEvents].payload.id, interaction.id)
+        eq(clientEvents[#clientEvents].payload.persisted, nil)
     end)
 end)
 
-test('registerFromDb: one dbId can back multiple live registrations (oblsk_shop case)', function()
+test('create: supplied persistent UUID is used directly and searchable', function()
     withFreshState(function()
-        local liveId1 = InteractionService.registerFromDb(7, { x = 1, y = 1, z = 1, action = 'shop:open' })
-        local liveId2 = InteractionService.registerFromDb(7, { x = 1, y = 1, z = 1, action = 'shop:crackSafe' })
-        eq(#InteractionService.byDbId[7], 2)
-        eq(InteractionService.byDbId[7][1], liveId1)
-        eq(InteractionService.byDbId[7][2], liveId2)
-        eq(InteractionService.registry[liveId1].action, 'shop:open')
-        eq(InteractionService.registry[liveId2].action, 'shop:crackSafe')
+        local id = uuid(99)
+        local interaction = InteractionService.create({ id = id, x = 1, y = 2, z = 3 })
+        eq(interaction.id, id)
+        eq(interaction.persisted, true)
+        eq(InteractionService.findById(id), interaction)
+        eq(clientEvents[#clientEvents].payload.id, id)
+        eq(clientEvents[#clientEvents].payload.persisted, nil)
     end)
 end)
 
-test('unregisterById: removes all live registrations tied to dbId', function()
+test('findAllById: returns only matches in requested order', function()
     withFreshState(function()
-        local liveId1 = InteractionService.registerFromDb(7, { x = 1, y = 1, z = 1 })
-        local liveId2 = InteractionService.registerFromDb(7, { x = 1, y = 1, z = 1 })
-        InteractionService.unregisterById(7)
-        eq(InteractionService.registry[liveId1], nil)
-        eq(InteractionService.registry[liveId2], nil)
-        eq(InteractionService.byDbId[7], nil)
+        local first = InteractionService.create({ id = uuid(101), x = 0, y = 0, z = 0 })
+        local second = InteractionService.create({ id = uuid(102), x = 0, y = 0, z = 0 })
+        local found = InteractionService.findAllById(second.id, uuid(103), first.id)
+        eq(#found, 2)
+        eq(found[1], second)
+        eq(found[2], first)
     end)
 end)
 
-test('unregisterById: no-op for an unknown dbId (no crash)', function()
+test('update and remove: mutate and remove the same ID without changing its identity', function()
     withFreshState(function()
-        InteractionService.unregisterById(999)
-        eq(true, true)
+        local id = uuid(111)
+        local interaction = InteractionService.create({ id = id, x = 0, y = 0, z = 0 })
+        local updated = InteractionService.update(id, { label = 'Updated', id = uuid(112), persisted = false })
+        eq(updated, interaction)
+        eq(updated.id, id)
+        eq(updated.persisted, true)
+        eq(updated.label, 'Updated')
+        eq(clientEvents[#clientEvents].name, 'core:server:interaction-update')
+        eq(InteractionService.remove(id), true)
+        eq(InteractionService.findById(id), nil)
+        eq(clientEvents[#clientEvents].name, 'core:server:interaction-remove')
+        eq(clientEvents[#clientEvents].payload, id)
+        eq(InteractionService.remove(id), false)
     end)
 end)
 
-test('updateByDbId: patches every live registration tied to dbId', function()
+test('create and lookup reject invalid IDs', function()
     withFreshState(function()
-        local liveId1 = InteractionService.registerFromDb(7, { x = 1, y = 1, z = 1, range = 2.0 })
-        local liveId2 = InteractionService.registerFromDb(7, { x = 1, y = 1, z = 1, range = 2.0 })
-        InteractionService.updateByDbId(7, { x = 10, y = 20, z = 30, range = 5.0 })
-        eq(InteractionService.registry[liveId1].x, 10)
-        eq(InteractionService.registry[liveId1].range, 5.0)
-        eq(InteractionService.registry[liveId2].x, 10)
-        eq(InteractionService.registry[liveId2].range, 5.0)
+        eq(InteractionService.create({ id = 42, x = 0, y = 0, z = 0 }), nil)
+        eq(InteractionService.create({ id = false, x = 0, y = 0, z = 0 }), nil)
+        eq(InteractionService.findById('not-an-id'), nil)
+        eq(InteractionService.update('not-an-id', { label = 'Ignored' }), nil)
+        eq(InteractionService.remove('not-an-id'), false)
     end)
 end)
 
-test('setEnabledByDbId: fans out enabled/disabled to every tied live registration', function()
+test('register and unregister remain aliases for temporary interactions', function()
     withFreshState(function()
-        local liveId1 = InteractionService.registerFromDb(7, { x = 1, y = 1, z = 1 })
-        local liveId2 = InteractionService.registerFromDb(7, { x = 1, y = 1, z = 1 })
-        InteractionService.setEnabledByDbId(7, false)
-        eq(InteractionService.registry[liveId1].enabled, false)
-        eq(InteractionService.registry[liveId2].enabled, false)
+        local id = InteractionService.register({ x = 0, y = 0, z = 0 })
+        eq(UUID.isValid(id), true)
+        eq(InteractionService.get(id).id, id)
+        eq(InteractionService.unregister(id), true)
+        eq(InteractionService.get(id), nil)
     end)
 end)
 
-test('unregistering one of several live ids individually does not break a later unregisterById call', function()
+test('availability changes refresh matching interactions and preserve hook-only entries', function()
     withFreshState(function()
-        local liveId1 = InteractionService.registerFromDb(7, { x = 1, y = 1, z = 1 })
-        local liveId2 = InteractionService.registerFromDb(7, { x = 1, y = 1, z = 1 })
+        local available = true
+        _G.ActionService = {
+            isAvailable = function(actionId) return actionId == 'toggle' and available end,
+            resolve = function(actionId)
+                if actionId == 'toggle' then return { name = 'toggle' } end
+            end,
+        }
+        local live = InteractionService.create({ x = 0, y = 0, z = 0, action = 'toggle' })
+        local other = InteractionService.create({ x = 0, y = 0, z = 0, action = 'other' })
+        local hookOnly = InteractionService.create({ x = 0, y = 0, z = 0 })
 
-        -- Direct unregister() on just one of the two, bypassing unregisterById.
-        InteractionService.unregister(liveId1)
-        eq(InteractionService.registry[liveId1], nil)
-        eq(#InteractionService.byDbId[7], 1)
-        eq(InteractionService.byDbId[7][1], liveId2)
-
-        -- A later unregisterById call must not double-free or crash on the
-        -- already-removed liveId1, and must still clean up liveId2.
-        local ok = pcall(InteractionService.unregisterById, 7)
-        eq(ok, true)
-        eq(InteractionService.registry[liveId2], nil)
-        eq(InteractionService.byDbId[7], nil)
+        available = false
+        localEvents['core:server:action-availability-changed']('toggle')
+        eq(clientEvents[#clientEvents].name, 'core:server:interaction-update')
+        eq(clientEvents[#clientEvents].payload.id, live.id)
+        eq(clientEvents[#clientEvents].payload.actionAvailable, false)
+        eq(InteractionService.getNearby(0, 0, 0)[1], hookOnly)
+        eq(other.id == live.id, false)
     end)
 end)
 
-test('unregister: plain (non-DB) registrations are unaffected by byDbId bookkeeping', function()
+test('availability changes refresh an interaction configured with persisted action_id', function()
     withFreshState(function()
-        local liveId = InteractionService.register({ x = 1, y = 1, z = 1 })
-        InteractionService.unregister(liveId)
-        eq(InteractionService.registry[liveId], nil)
+        local actionId = uuid(191)
+        _G.ActionService = { isAvailable = function() return false end }
+        local interaction = InteractionService.create({ x = 0, y = 0, z = 0, action_id = actionId })
+        eq(interaction.action, actionId)
+        localEvents['core:server:action-availability-changed']('sample:action', false, actionId)
+        eq(clientEvents[#clientEvents].name, 'core:server:interaction-update')
+        eq(clientEvents[#clientEvents].payload.id, interaction.id)
+        eq(clientEvents[#clientEvents].payload.actionAvailable, false)
     end)
 end)
 
-local function withUseEnvironment(fn)
-    local names = {'GetPlayerPed', 'GetEntityCoords', 'vector3', 'PolicyService', 'ActionService', 'Hooks'}
-    local saved = {}
-    for _, name in ipairs(names) do saved[name] = _G[name] end
+test('use: checks policy by persisted interaction UUID and skips policy for temporary UUIDs', function()
+    withFreshState(function()
+        local checkedIds, hooks = {}, 0
+        _G.PolicyService = { check = function(_, resourceType, resourceId, callback)
+            eq(resourceType, 'interaction')
+            checkedIds[#checkedIds + 1] = resourceId
+            callback(true)
+        end }
+        _G.NotificationService = { notify = function() end }
+        _G.ActionService = {
+            isAvailable = function() return true end,
+            execute = function() return true end,
+        }
+        _G.Hooks = { runHook = function() hooks = hooks + 1 end }
 
-    local zeroDistance = setmetatable({}, {__len = function() return 0 end})
-    local position = setmetatable({}, {__sub = function() return zeroDistance end})
-
-    _G.GetPlayerPed = function(source) eq(source, 12); return 101 end
-    _G.GetEntityCoords = function(ped) eq(ped, 101); return {x = 0, y = 0, z = 0} end
-    _G.vector3 = function() return position end
-    _G.PolicyService = {check = function(_player, _type, _id, callback) callback(true) end}
-    _G.ActionService = {execute = function() return false, 'error' end}
-
-    local hookCalls = 0
-    _G.Hooks = {runHook = function(name, callback)
-        if name == 'interaction:use' then hookCalls = hookCalls + 1 end
-        callback({})
-    end}
-
-    local ok, err = pcall(fn, function() return hookCalls end)
-    for _, name in ipairs(names) do _G[name] = saved[name] end
-    if not ok then error(err, 2) end
-end
-
-test('use: interaction:use runs only after a successful associated action', function()
-    withUseEnvironment(function(getHookCalls)
-        withFreshState(function()
-            local player = {getSource = function() return 12 end}
-            local interactionId = InteractionService.register({x = 0, y = 0, z = 0, action = 'test:open'})
-
-            InteractionService.use(player, interactionId)
-            eq(getHookCalls(), 0)
-
-            ActionService.execute = function() return true, 'ok' end
-            InteractionService.use(player, interactionId)
-            eq(getHookCalls(), 1)
-        end)
+        local persisted = InteractionService.create({ id = uuid(201), x = 0, y = 0, z = 0, action = 'secured' })
+        local temporary = InteractionService.create({ x = 0, y = 0, z = 0, action = 'dynamic' })
+        local player = { getSource = function() return 7 end }
+        InteractionService.use(player, persisted.id)
+        InteractionService.use(player, temporary.id)
+        eq(#checkedIds, 1)
+        eq(checkedIds[1], persisted.id)
+        eq(hooks, 2)
     end)
 end)
 
-test('use: interaction without an action still runs interaction:use', function()
-    withUseEnvironment(function(getHookCalls)
-        withFreshState(function()
-            local player = {getSource = function() return 12 end}
-            local interactionId = InteractionService.register({x = 0, y = 0, z = 0})
-            InteractionService.use(player, interactionId)
-            eq(getHookCalls(), 1)
-        end)
+test('use: rejects unavailable actions and still runs hook-only interactions', function()
+    withFreshState(function()
+        local executed, hooks = 0, 0
+        _G.ActionService = {
+            isAvailable = function(actionId) return actionId ~= 'stale' end,
+            execute = function() executed = executed + 1; return true end,
+        }
+        _G.Hooks = { runHook = function() hooks = hooks + 1 end }
+        local stale = InteractionService.create({ x = 0, y = 0, z = 0, action = 'stale' })
+        local hookOnly = InteractionService.create({ x = 0, y = 0, z = 0 })
+        local player = { getSource = function() return 7 end }
+        InteractionService.use(player, stale.id)
+        eq(executed, 0)
+        eq(hooks, 0)
+        InteractionService.use(player, hookOnly.id)
+        eq(executed, 0)
+        eq(hooks, 1)
     end)
 end)
 
-test('use: localizes default denial and preserves custom reason', function()
-    local originalRegistry = InteractionService.registry
-    local originalPolicyService, originalNotificationService = PolicyService, NotificationService
-    local originalGetPlayerPed, originalGetEntityCoords, originalVector3 = GetPlayerPed, GetEntityCoords, vector3
-    local denialReason, notifications = nil, {}
-    local zeroDistance = setmetatable({}, { __len = function() return 0 end })
-
-    PolicyService = { check = function(_, _, _, callback) callback(false, denialReason) end }
-    NotificationService = { notify = function(_, notification) notifications[#notifications + 1] = notification end }
-    GetPlayerPed = function(source) return source end
-    GetEntityCoords = function() return { x = 0, y = 0, z = 0 } end
-    vector3 = function()
-        return setmetatable({}, { __sub = function() return zeroDistance end })
+test('client: hides unavailable action interactions but keeps available and actionless entries', function()
+    local serverService = InteractionService
+    local oldCreateThread, oldOnServer = Citizen.CreateThread, Obelisk.onServer
+    Citizen.CreateThread = function() end
+    Obelisk.onServer = function() end
+    _G.PlayerPedId = function() return 1 end
+    _G.GetEntityCoords = function() return vector3(0, 0, 0) end
+    _G.vector3 = function(x, y, z)
+        return setmetatable({ x = x, y = y, z = z }, {
+            __sub = function(a, b) return vector3(a.x - b.x, a.y - b.y, a.z - b.z) end,
+            __len = function(v) return math.sqrt(v.x * v.x + v.y * v.y + v.z * v.z) end,
+        })
     end
-    InteractionService.registry = {
-        [1] = { enabled = true, x = 0, y = 0, z = 0, range = 2 },
+
+    dofile(ROOT .. '/core/client/Services/InteractionService.lua')
+    InteractionService.interactions = {
+        [uuid(301)] = { id = uuid(301), x = 0, y = 0, z = 0, range = 2, enabled = true, action = 'stale', actionAvailable = false },
+        [uuid(302)] = { id = uuid(302), x = 0, y = 0, z = 0, range = 2, enabled = true, action = 'live', actionAvailable = true },
+        [uuid(303)] = { id = uuid(303), x = 0, y = 0, z = 0, range = 2, enabled = true },
+        [uuid(304)] = { id = uuid(304), x = 0, y = 0, z = 0, range = 2, enabled = false, actionAvailable = true },
     }
-
-    local player = translatedPlayer('de')
-    InteractionService.use(player, 1)
-    eq(notifications[1].title, 'Zugriff verweigert')
-    eq(notifications[1].description, 'Du kannst diese Interaktion nicht verwenden')
-
-    denialReason = 'You need a key'
-    InteractionService.use(player, 1)
-    eq(notifications[2].description, 'You need a key')
-
-    InteractionService.registry = originalRegistry
-    PolicyService, NotificationService = originalPolicyService, originalNotificationService
-    GetPlayerPed, GetEntityCoords, vector3 = originalGetPlayerPed, originalGetEntityCoords, originalVector3
+    InteractionService.updateNearby()
+    eq(#InteractionService.nearbyInteractions, 2)
+    eq(InteractionService.nearbyInteractions[1].interaction.id == uuid(301), false)
+    InteractionService = serverService
+    Citizen.CreateThread, Obelisk.onServer = oldCreateThread, oldOnServer
 end)
 
 for _, t in ipairs(tests) do

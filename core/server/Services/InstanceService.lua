@@ -1,9 +1,7 @@
 --- InstanceService - generic dimension allocation via FiveM routing buckets.
---- A "key" (any stable string, e.g. "shellbuilder:shell:42") maps
---- deterministically to a bucket id, so every consumer that later resolves
---- the same key lands in the same bucket - no pooled/ephemeral allocation,
---- no free-list bookkeeping. bucket_id is simply the instance_buckets row's
---- own id + OFFSET, kept clear of FiveM's default bucket 0.
+--- A "key" (any stable string, e.g. "shellbuilder:shell:42") maps to a
+--- persisted routing bucket, so later consumers land in the same bucket.
+--- bucket_id is separate from the UUID row id and stays clear of bucket 0.
 InstanceService = {}
 
 local OFFSET = 1000
@@ -15,6 +13,12 @@ local playerBucketKey = {}
 -- key -> { [source] = true }, membership per bucket key.
 local bucketMembers = {}
 
+local function nextRoutingBucketId()
+    local latest = InstanceBucket:newQuery():orderBy('bucket_id', 'desc'):first()
+    local current = tonumber(latest and latest.bucket_id) or OFFSET
+    return math.max(current, OFFSET) + 1
+end
+
 --- @param key string
 --- @return number bucketId
 function InstanceService.getOrCreateBucket(key)
@@ -23,16 +27,19 @@ function InstanceService.getOrCreateBucket(key)
         return existing.bucket_id
     end
 
-    local bucket = InstanceBucket:create({
-        key = key,
-        bucket_id = 0, -- placeholder, corrected below once we know our own row id
-    })
+    for attempt = 1, 2 do
+        local bucketId = nextRoutingBucketId()
+        local ok = pcall(function()
+            InstanceBucket:create({ key = key, bucket_id = bucketId })
+        end)
+        if ok then return bucketId end
 
-    local bucketId = bucket.id + OFFSET
-    bucket:set('bucket_id', bucketId)
-    bucket:save()
-
-    return bucketId
+        -- Another caller may have inserted this key or claimed the same
+        -- numeric bucket_id after our read. Reuse the key or retry at max+1.
+        existing = InstanceBucket:where('key', key):first()
+        if existing then return existing.bucket_id end
+        if attempt == 2 then error('Unable to allocate a unique routing bucket ID', 2) end
+    end
 end
 
 --- Private: clears stale membership bookkeeping without resetting the bucket native.

@@ -17,6 +17,9 @@ dofile(ROOT .. '/core/server/ORM/Dialects/Init.lua')
 dofile(ROOT .. '/core/server/ORM/Dialects/MySQL.lua')
 dofile(ROOT .. '/core/server/ORM/Dialects/Postgres.lua')
 dofile(ROOT .. '/core/server/ORM/Database.lua')
+dofile(ROOT .. '/core/server/Services/UUID.lua')
+local testUuid = '019535d6-8c00-7abc-8def-0123456789ab'
+exports.core = { generateUuidV7 = function() return testUuid end }
 dofile(ROOT .. '/core/server/ORM/Collection.lua')
 dofile(ROOT .. '/core/server/ORM/QueryBuilder.lua')
 dofile(ROOT .. '/core/server/ORM/Schema.lua')
@@ -343,7 +346,7 @@ test('Schema.create: generates a CREATE TABLE statement', function()
     Database.query = original
 
     truthy(captured:find('CREATE TABLE IF NOT EXISTS `users`', 1, true), 'has CREATE TABLE header')
-    truthy(captured:find('`id` INT NOT NULL AUTO_INCREMENT', 1, true), 'has auto-increment id')
+    truthy(captured:find('`id` VARCHAR(36) NOT NULL', 1, true), 'has UUID id')
     truthy(captured:find('PRIMARY KEY (`id`)', 1, true), 'has primary key')
     truthy(captured:find('`name` VARCHAR(100) NOT NULL', 1, true), 'has not-null varchar')
     truthy(captured:find('ENGINE=InnoDB', 1, true), 'has InnoDB engine')
@@ -591,7 +594,7 @@ test('Blueprint:foreign: chaining onDelete then onUpdate registers exactly one k
     truthy(captured:find('ON DELETE CASCADE ON UPDATE CASCADE', 1, true), 'both actions applied')
 end)
 
-test('Blueprint:foreignId: emits exactly the same column type as :id() (InnoDB FK requirement)', function()
+test('Blueprint:foreignId: emits the same UUID type as :id() (InnoDB FK requirement)', function()
     local captured
     local original = Database.query
     Database.query = function(query) captured = query return {} end
@@ -603,16 +606,10 @@ test('Blueprint:foreignId: emits exactly the same column type as :id() (InnoDB F
 
     Database.query = original
 
-    -- InnoDB requires the FK column and the referenced column to have an
-    -- identical type AND signedness. `id()` emits plain `INT`, so `foreignId`
-    -- must too: `BIGINT UNSIGNED` (the old behaviour) or `INT UNSIGNED` both
-    -- make the CREATE TABLE fail with MySQL error 3780 on a real database.
-    truthy(captured:find('`garage_id` INT NOT NULL,', 1, true) or captured:find('`garage_id` INT NOT NULL\n', 1, true),
-        'garage_id is plain INT, not BIGINT and not INT UNSIGNED')
-    truthy(not captured:find('`garage_id` BIGINT', 1, true), 'not BIGINT')
-    truthy(not captured:find('`garage_id` INT UNSIGNED', 1, true), 'not unsigned')
-    truthy(captured:find('`id` INT NOT NULL AUTO_INCREMENT', 1, true),
-        'referenced id column is plain INT (the type foreignId must match)')
+    truthy(captured:find('`garage_id` VARCHAR(36) NOT NULL,', 1, true) ~= nil,
+        'garage_id is a UUID string column')
+    truthy(captured:find('`id` VARCHAR(36) NOT NULL', 1, true) ~= nil,
+        'referenced id column uses the UUID string type')
 end)
 
 test('Blueprint:constrained/:onDelete: overrides the ON DELETE action', function()
@@ -686,7 +683,7 @@ test('postgres: toSql uses double-quoted identifiers', function()
     end)
 end)
 
-test('postgres: Schema.create produces SERIAL PRIMARY KEY, no ENGINE clause', function()
+test('postgres: Schema.create produces a UUID PRIMARY KEY, no ENGINE clause', function()
     withDialect('postgres', function()
         local captured
         local original = Database.query
@@ -701,7 +698,7 @@ test('postgres: Schema.create produces SERIAL PRIMARY KEY, no ENGINE clause', fu
         Database.query = original
 
         truthy(captured:find('CREATE TABLE IF NOT EXISTS "users"', 1, true), 'has CREATE TABLE header')
-        truthy(captured:find('"id" SERIAL NOT NULL', 1, true), 'has SERIAL id')
+        truthy(captured:find('"id" VARCHAR(36) NOT NULL', 1, true), 'has UUID-compatible id')
         truthy(captured:find('PRIMARY KEY ("id")', 1, true), 'has primary key')
         truthy(captured:find('"name" VARCHAR(100) NOT NULL', 1, true), 'has not-null varchar')
         truthy(captured:find('"active" BOOLEAN NOT NULL DEFAULT FALSE', 1, true), 'boolean default renders as FALSE')
@@ -842,10 +839,11 @@ test('postgres: renameColumn uses RENAME COLUMN, not CHANGE', function()
     end)
 end)
 
-test('postgres: insert appends RETURNING <primaryKey>', function()
+test('postgres: integer insert appends RETURNING <primaryKey>', function()
     withDialect('postgres', function()
         withCapture(function(get)
-            QueryBuilder.new('users', 'id'):insert({name = 'bob'})
+            Database.registerPrimaryKey('legacy_users', 'id', 'integer')
+            QueryBuilder.new('legacy_users', 'id'):insert({name = 'bob'})
             truthy(get().query:find('RETURNING "id"', 1, true), 'insert has RETURNING clause')
         end)
     end)
@@ -863,7 +861,7 @@ test('BaseModel.createSync: writes DATETIME-formatted timestamps', function()
 
         local player = Player:create({name = 'bob'})
 
-        eq(player.attributes.id, 1)
+        eq(player.attributes.id, testUuid)
         truthy(player.attributes.created_at:match('^%d%d%d%d%-%d%d%-%d%d %d%d:%d%d:%d%d$'),
             'created_at is YYYY-MM-DD HH:MM:SS, got: ' .. tostring(player.attributes.created_at))
         truthy(player.attributes.updated_at:match('^%d%d%d%d%-%d%d%-%d%d %d%d:%d%d:%d%d$'),
@@ -1724,6 +1722,7 @@ end)
 
 test('BaseModel.firstOrCreate: no match creates and saves the merged attributes', function()
     local Widget = BaseModel:extend('widgets')
+    Database.registerPrimaryKey('widgets', 'id', 'integer')
 
     local insertedSql, insertedValues
     local originalQuery, originalInsert = Database.query, Database.insert

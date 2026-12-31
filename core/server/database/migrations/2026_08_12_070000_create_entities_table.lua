@@ -12,7 +12,7 @@ return {
             table:boolean('networked'):default(0)
             table:boolean('enabled'):default(1)
             table:string('owner_type', 30):nullable()
-            table:integer('owner_id'):nullable()
+            table:uuid('owner_id'):nullable()
             table:json('data'):nullable()
             table:timestamps()
 

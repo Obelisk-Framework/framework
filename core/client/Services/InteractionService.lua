@@ -124,7 +124,7 @@ function InteractionService.updateNearby()
     local closestDist = math.huge
     
     local function checkInteraction(interaction)
-        if interaction.enabled then
+        if interaction.enabled and (interaction.action == nil or interaction.actionAvailable == true) then
             local interactionCoords = vector3(interaction.x, interaction.y, interaction.z)
             local dist = #(playerCoords - interactionCoords)
             

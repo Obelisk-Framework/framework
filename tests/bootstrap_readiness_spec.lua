@@ -33,9 +33,14 @@ local function boot(databaseAvailable, withItems)
     print = function() end
     Storage = {init = function() return true end}
     if withItems == false then ItemService = nil else ItemService = {} end
+    local primaryKeyMetadataLoads = 0
     Database = {
         init = function() return databaseAvailable end,
         markReady = function() return true end,
+        loadPrimaryKeyMetadata = function()
+            primaryKeyMetadataLoads = primaryKeyMetadataLoads + 1
+            return {}
+        end,
     }
     LoadResourceFile = function(_, path) return files[path] end
     Schema = {hasTable = function() return true end}
@@ -50,7 +55,7 @@ local function boot(databaseAvailable, withItems)
     }
 
     dofile(ROOT .. '/core/server/bootstrap.lua')
-    return Obelisk, handlers.playerConnecting, threads[1]
+    return Obelisk, handlers.playerConnecting, threads[1], function() return primaryKeyMetadataLoads end
 end
 
 local function connection(handler)
@@ -63,11 +68,12 @@ local function connection(handler)
     return result
 end
 
-local ready, connect, runBoot = boot(true)
+local ready, connect, runBoot, metadataLoads = boot(true)
 local pending = connection(connect)
 assert(pending.deferred and not pending.done, 'connection must wait while boot is pending')
 runBoot()
 assert(ready.isReady(), 'successful boot should mark the framework ready')
+assert(metadataLoads() == 1, 'bootstrap should load primary-key metadata before migrations')
 assert(pending.done and pending.reason == nil, 'successful boot should accept the connection')
 local lateSuccess = connection(connect)
 assert(lateSuccess.done and lateSuccess.reason == nil, 'late connection should be accepted without a reason')

@@ -3,7 +3,7 @@ return {
     up = function()
         Schema.create('action_policy', function(table)
             table:id()
-            table:string('action_id', 100)
+            table:uuid('action_id')
             table:string('policy_id', 100)
             table:json('data'):nullable()
             table:timestamps()

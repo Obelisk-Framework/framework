@@ -1,12 +1,10 @@
---- Migration: Fix keybinds.action_id to be the integer actions.id it always
---- claimed to be. The column was VARCHAR(100) storing the string actionId,
---- while loadPlayerKeybinds's query already joined ON k.action_id = a.id
---- (the integer PK), a join that never matched anything. See the item
---- module design spec (2026-08-10-item-module-design.md) for the full story.
+--- Migration: Convert the legacy action name stored in keybinds.action_id
+--- into the persisted UUID from actions.id. This runs before the later
+--- action_id -> name column rename.
 return {
     up = function()
         Schema.table('keybinds', function(table)
-            table:integer('action_id_int'):nullable()
+            table:uuid('action_id_int'):nullable()
         end)
 
         local rows = Database.query('SELECT id, action_id FROM keybinds', {})
@@ -22,7 +20,7 @@ return {
         Schema.dropColumn('keybinds', 'action_id')
         Schema.renameColumn('keybinds', 'action_id_int', 'action_id')
 
-        print('[Migration] Converted keybinds.action_id to an integer FK against actions.id')
+        print('[Migration] Converted keybinds.action_id to a UUID FK against actions.id')
     end,
 
     down = function()

@@ -18,7 +18,10 @@ dofile(ROOT .. '/core/server/Services/Hooks.lua')
 -- ActionService.lua registers a net event handler via Obelisk.onClient at
 -- module load time. These tests don't exercise the event handler, so a
 -- minimal stub is enough to let the file load.
-_G.Obelisk = _G.Obelisk or {onClient = function() end}
+_G.Obelisk = _G.Obelisk or {}
+_G.Obelisk.onClient = function() end
+_G.Obelisk.emit = function() end
+_G.Obelisk.emitClient = function() end
 
 dofile(ROOT .. '/core/server/Services/ActionService.lua')
 
@@ -29,6 +32,7 @@ dofile(ROOT .. '/core/server/Services/ActionService.lua')
 -- none of the assertions below (which check the fake `actions` table
 -- immediately after calling register) would see a row.
 Database.ready = true
+Database.registerPrimaryKey('actions', 'id', 'uuid')
 
 local tests, failures, passed = {}, {}, 0
 local function test(name, fn) tests[#tests + 1] = {name = name, fn = fn} end
@@ -45,6 +49,10 @@ local function truthy(v, msg)
 end
 
 local translatedPlayer = dofile(scriptDir .. 'support/translated_player.lua')(ROOT)
+local function allowPolicies()
+    return { check = function(_, _, _, callback) callback(true) end }
+end
+PolicyService = allowPolicies()
 
 local function withRestoredExecutionGlobals(fn)
     local savedPolicyService, savedNotificationService = PolicyService, NotificationService
@@ -76,13 +84,16 @@ local function withFakeActionsTable(fn)
     local savedRegistry = ActionService.registry
     local savedIdToActionId = ActionService.idToActionId
     local savedPending = ActionService.pendingRegistrations
+    local savedPendingSet = ActionService.pendingRegistrationSet
     ActionService.registry = {}
     ActionService.idToActionId = {}
     ActionService.pendingRegistrations = {}
+    ActionService.pendingRegistrationSet = {}
 
     local original = Database.executeQuery
     Database.executeQuery = function(query, params)
         if query:find('SELECT', 1, true) and query:find('FROM `actions`', 1, true) then
+            if not params or not params[1] then return rows end
             for _, row in ipairs(rows) do
                 if row.name == params[1] then
                     return {row}
@@ -96,16 +107,15 @@ local function withFakeActionsTable(fn)
             -- by reading the column list straight out of the query instead of
             -- assuming a fixed params[1..4] order.
             local columnList = query:match('%((.-)%)%s*VALUES')
-            local row = {id = nextId}
+            local row = {}
             local i = 0
             for col in columnList:gmatch('`([^`]+)`') do
                 i = i + 1
                 row[col] = params[i]
             end
             table.insert(rows, row)
-            nextId = nextId + 1
             inserts = inserts + 1
-            return {insertId = row.id}
+            return {affectedRows = 1}
         elseif query:find('UPDATE', 1, true) then
             updates = updates + 1
             return {affectedRows = 1}
@@ -118,6 +128,7 @@ local function withFakeActionsTable(fn)
     ActionService.registry = savedRegistry
     ActionService.idToActionId = savedIdToActionId
     ActionService.pendingRegistrations = savedPending
+    ActionService.pendingRegistrationSet = savedPendingSet
     if not ok then error(err, 2) end
 end
 
@@ -139,31 +150,141 @@ test('register: registering the same actionId twice never inserts a second row',
     end)
 end)
 
-test('getDbId: returns the integer id for a registered actionId', function()
+test('getId: returns a UUID for a registered action name', function()
     withFakeActionsTable(function()
         ActionService.register('test:bar', function() end, {})
-        truthy(type(ActionService.getDbId('test:bar')) == 'number', 'getDbId returns a number')
+        truthy(UUID.isValid(ActionService.getId('test:bar')), 'getId returns a UUID')
     end)
 end)
 
-test('getDbId: returns nil for an actionId that was never registered', function()
-    eq(ActionService.getDbId('test:never-registered'), nil)
+test('getId: returns nil for an action name that was never registered', function()
+    eq(ActionService.getId('test:never-registered'), nil)
 end)
 
-test('resolveDbId: reverse-resolves the integer id back to the string actionId', function()
+test('resolve: action name and UUID resolve to the same runtime entry', function()
     withFakeActionsTable(function()
         ActionService.register('test:baz', function() end, {})
-        local dbId = ActionService.getDbId('test:baz')
-        eq(ActionService.resolveDbId(dbId), 'test:baz')
+        local id = ActionService.getId('test:baz')
+        eq(ActionService.resolveDbId(id), 'test:baz')
+        eq(ActionService.resolve(id), ActionService.resolve('test:baz'))
     end)
 end)
 
-test('resolveDbId: returns nil for an unknown integer id', function()
-    eq(ActionService.resolveDbId(999999), nil)
+test('resolve: rejects numeric and unknown UUID references', function()
+    eq(ActionService.resolve(999999), nil)
+    eq(ActionService.resolve(UUID.generate()), nil)
+end)
+
+test('pre-DB registration exposes no provisional UUID and flush uses the persisted row ID', function()
+    withFakeActionsTable(function()
+        local oldReady = Database.ready
+        Database.ready = false
+        ActionService.register('test:pre-db', function() end, {})
+        eq(ActionService.getId('test:pre-db'), nil)
+        eq(ActionService.resolve('test:pre-db').name, 'test:pre-db')
+        Database.ready = true
+        ActionService.flushPendingRegistrations()
+        truthy(UUID.isValid(ActionService.getId('test:pre-db')))
+        Database.ready = oldReady
+    end)
+end)
+
+test('queued registration emits one availability change after its UUID mapping is installed', function()
+    local oldEmit = Obelisk.emit
+    local emitted = {}
+    Obelisk.emit = function(eventName, ...)
+        emitted[#emitted + 1] = {eventName, ...}
+    end
+    local ok, err = pcall(function()
+        withFakeActionsTable(function()
+            local oldReady = Database.ready
+            Database.ready = false
+            local checkOk, checkError = pcall(function()
+                ActionService.register('test:late', function() end, {})
+                eq(#emitted, 0, 'a provisional action name does not publish availability')
+                Database.ready = true
+                ActionService.flushPendingRegistrations()
+                eq(#emitted, 1, 'availability is announced once after persistence')
+                eq(emitted[1][1], 'core:server:action-availability-changed')
+                eq(emitted[1][2], 'test:late')
+                eq(emitted[1][3], true)
+                eq(emitted[1][4], ActionService.getId('test:late'))
+            end)
+            Database.ready = oldReady
+            if not checkOk then error(checkError) end
+        end)
+    end)
+    Obelisk.emit = oldEmit
+    if not ok then error(err) end
+end)
+
+test('register rejects UUID-shaped business names', function()
+    eq(pcall(ActionService.register, UUID.generate(), function() end, {}), false)
+end)
+
+test('unregister removes a queued action before it acquires a persisted UUID', function()
+    withFakeActionsTable(function(get)
+        local oldReady = Database.ready
+        Database.ready = false
+        ActionService.register('test:cancelled', function() end, {})
+        eq(ActionService.unregister('test:cancelled'), true)
+        Database.ready = true
+        ActionService.flushPendingRegistrations()
+        eq(ActionService.resolve('test:cancelled'), nil)
+        eq(#get().rows, 0)
+        Database.ready = oldReady
+    end)
+end)
+
+test('getCatalog includes persisted actions with runtime availability', function()
+    withFakeActionsTable(function(get)
+        ActionService.register('test:live', function() end, {label = 'Live'})
+        local staleId = UUID.generate()
+        table.insert(get().rows, {
+            id = staleId, name = 'test:stale', label = 'Old action',
+            description = 'No runtime handler', options = '{}', enabled = 1,
+        })
+
+        local catalog = ActionService.getCatalog()
+        eq(#catalog, 2)
+        local byName = {}
+        for _, row in ipairs(catalog) do byName[row.name] = row end
+        eq(byName['test:live'].available, true)
+        eq(byName['test:stale'].id, staleId)
+        eq(byName['test:stale'].available, false)
+        eq(ActionService.resolve(staleId), nil)
+    end)
+end)
+
+test('UUID execute keeps policy and hook references canonicalized to action names', function()
+    withFakeActionsTable(function()
+        local handlerCalls, hooks, policyReference = 0, {}, nil
+        ActionService.register('test:canonical', function() handlerCalls = handlerCalls + 1 end, {})
+        local id = ActionService.getId('test:canonical')
+        local oldHooks, oldPolicy = Hooks, PolicyService
+        Hooks = {runHook = function(name, callback)
+            hooks[#hooks + 1] = name
+            callback({})
+        end}
+        PolicyService = {check = function(_, resourceType, reference, callback)
+            eq(resourceType, 'action')
+            policyReference = reference
+            callback(true)
+        end}
+
+        local ok, reason = ActionService.execute(nil, id, {})
+        eq(ok, true)
+        eq(reason, 'ok')
+        eq(handlerCalls, 1)
+        eq(policyReference, 'test:canonical')
+        eq(hooks[1], 'action:before:test:canonical')
+        eq(hooks[2], 'action:after:test:canonical')
+        Hooks, PolicyService = oldHooks, oldPolicy
+    end)
 end)
 
 test('execute: returns the final successful handler outcome', function()
-    ActionService.registry['test:execute-ok'] = {handler = function() return true end}
+    ActionService.registry['test:execute-ok'] = {name = 'test:execute-ok', handler = function() return true end}
     local ok, reason = ActionService.execute(nil, 'test:execute-ok', {})
     eq(ok, true)
     eq(reason, 'ok')
@@ -179,7 +300,7 @@ test('execute: reports a missing action without awaiting a result', function()
 end)
 
 test('execute: reports explicit handler failure as an error outcome', function()
-    ActionService.registry['test:execute-false'] = {handler = function() return false, 'no funds' end}
+    ActionService.registry['test:execute-false'] = {name = 'test:execute-false', handler = function() return false, 'no funds' end}
     local ok, reason = ActionService.execute(nil, 'test:execute-false', {})
     eq(ok, false)
     eq(reason, 'error')
@@ -187,10 +308,11 @@ end)
 
 test('execute: reports a before-hook veto and skips the handler', function()
     withRestoredExecutionGlobals(function()
-        PolicyService = nil
+        PolicyService = allowPolicies()
         local handlerCalls = 0
         Hooks.registerHook('action:before:test:execute-veto', function() return false end)
         ActionService.registry['test:execute-veto'] = {
+            name = 'test:execute-veto',
             handler = function() handlerCalls = handlerCalls + 1; return true end
         }
 
@@ -224,6 +346,7 @@ test('execute: reports policy denial for player and system callers', function()
             eq(notification.description, 'restricted')
         end}
         ActionService.registry['test:execute-denied'] = {
+            name = 'test:execute-denied', id = UUID.generate(),
             handler = function() handlerCalls = handlerCalls + 1; return true end
         }
 
@@ -271,7 +394,7 @@ test('execute: localizes default denial and preserves custom reason', function()
     PolicyService = { check = function(_, _, _, callback) callback(false, denialReason) end }
     NotificationService = { notify = function(_, notification) notifications[#notifications + 1] = notification end }
     ActionService.registry = {
-        ['test:denied'] = { handler = function() handlerCalls = handlerCalls + 1 end },
+        ['test:denied'] = { id = UUID.generate(), name = 'test:denied', handler = function() handlerCalls = handlerCalls + 1 end },
     }
 
     local player = translatedPlayer('de')
@@ -290,7 +413,7 @@ end)
 
 test('execute: before-hook errors veto and skip the action', function()
     withRestoredExecutionGlobals(function()
-        PolicyService = nil
+        PolicyService = allowPolicies()
         SetTimeout = function() end
         local cases = {
             {
@@ -309,6 +432,7 @@ test('execute: before-hook errors veto and skip the action', function()
             local handlerCalls = 0
             Hooks.registerHook('action:before:' .. case.actionId, case.hook)
             ActionService.registry[case.actionId] = {
+                name = case.actionId,
                 handler = function() handlerCalls = handlerCalls + 1; return true end
             }
 
@@ -322,7 +446,7 @@ end)
 
 test('execute: after-hook error keeps the successful outcome', function()
     withRestoredExecutionGlobals(function()
-        PolicyService = nil
+        PolicyService = allowPolicies()
         local handlerCalls = 0
         local afterHookCalls = 0
         Hooks.registerHook('action:after:test:execute-after-hook-error', function()
@@ -330,6 +454,7 @@ test('execute: after-hook error keeps the successful outcome', function()
             error('synchronous after-hook failure')
         end)
         ActionService.registry['test:execute-after-hook-error'] = {
+            name = 'test:execute-after-hook-error',
             handler = function() handlerCalls = handlerCalls + 1; return true end
         }
 
@@ -401,7 +526,7 @@ test('execute: awaits an async before-hook timeout and ignores its late callback
         local awaitCalls = 0
         local handlerCalls = 0
         local savedAwait = Citizen.Await
-        PolicyService = nil
+        PolicyService = allowPolicies()
         SetTimeout = function(delay, callback)
             eq(delay, Hooks.ASYNC_TIMEOUT_MS)
             timeoutHook = callback
@@ -417,6 +542,7 @@ test('execute: awaits an async before-hook timeout and ignores its late callback
             return function(done) completeHook = done end
         end)
         ActionService.registry['test:public-timeout'] = {
+            name = 'test:public-timeout',
             handler = function() handlerCalls = handlerCalls + 1; return true end
         }
 
@@ -434,7 +560,7 @@ test('execute: after-hook timeout keeps the successful outcome after late callba
         local completeHook
         local awaitCalls = 0
         local savedAwait = Citizen.Await
-        PolicyService = nil
+        PolicyService = allowPolicies()
         SetTimeout = function(delay, callback)
             eq(delay, Hooks.ASYNC_TIMEOUT_MS)
             timeoutHook = callback
@@ -449,7 +575,7 @@ test('execute: after-hook timeout keeps the successful outcome after late callba
         Hooks.registerHook('action:after:test:public-after-timeout', function()
             return function(done) completeHook = done end
         end)
-        ActionService.registry['test:public-after-timeout'] = {handler = function() return true end}
+        ActionService.registry['test:public-after-timeout'] = {name = 'test:public-after-timeout', handler = function() return true end}
 
         local ok, reason = ActionService.execute(nil, 'test:public-after-timeout', {})
         eq(awaitCalls, 1)

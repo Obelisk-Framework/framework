@@ -15,6 +15,8 @@ function PostgresDialect.columnType(kind, opts, isAutoIncrement)
         return 'BIGINT'
     elseif kind == 'string' then
         return 'VARCHAR(' .. (opts.length or 255) .. ')'
+    elseif kind == 'uuid' then
+        return 'VARCHAR(36)'
     elseif kind == 'text' then
         return 'TEXT'
     elseif kind == 'json' then
@@ -142,6 +144,27 @@ end
 --- oblsk_connector/index.js).
 function PostgresDialect.insertReturningClause(primaryKey)
     return ' RETURNING ' .. PostgresDialect.quoteIdentifier(primaryKey)
+end
+
+--- Return primary-key columns for the active schema. Key-column rows are
+--- grouped by Database so composite keys are never treated as generated IDs.
+function PostgresDialect.primaryKeyColumns()
+    local sql = 'SELECT kcu.table_name AS table_name, kcu.column_name AS column_name, ' ..
+                'c.data_type AS data_type, c.character_maximum_length AS character_maximum_length ' ..
+                'FROM information_schema.table_constraints tc ' ..
+                'JOIN information_schema.key_column_usage kcu ' ..
+                'ON tc.constraint_catalog = kcu.constraint_catalog ' ..
+                'AND tc.constraint_schema = kcu.constraint_schema ' ..
+                'AND tc.constraint_name = kcu.constraint_name ' ..
+                'AND tc.table_name = kcu.table_name ' ..
+                'JOIN information_schema.columns c ' ..
+                'ON c.table_catalog = kcu.table_catalog ' ..
+                'AND c.table_schema = kcu.table_schema ' ..
+                'AND c.table_name = kcu.table_name ' ..
+                'AND c.column_name = kcu.column_name ' ..
+                'WHERE tc.constraint_type = \'PRIMARY KEY\' ' ..
+                'AND tc.table_catalog = current_database() AND tc.table_schema = current_schema()'
+    return Database.query(sql, {})
 end
 
 --- Read the live definition of one column from information_schema. Returns

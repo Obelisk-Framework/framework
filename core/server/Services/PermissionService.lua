@@ -29,7 +29,7 @@ local function assertRegistered(ownerType)
 end
 
 --- @param ownerType string
---- @param ownerId number
+--- @param ownerId string UUID
 --- @param key string
 function PermissionService.grant(ownerType, ownerId, key)
     assertRegistered(ownerType)
@@ -42,7 +42,7 @@ function PermissionService.grant(ownerType, ownerId, key)
 end
 
 --- @param ownerType string
---- @param ownerId number
+--- @param ownerId string UUID
 --- @param key string
 function PermissionService.revoke(ownerType, ownerId, key)
     assertRegistered(ownerType)
@@ -57,7 +57,7 @@ end
 --- reusing the same id. No unregistered-type check, mirroring revoke's
 --- assumption that callers only invoke this for owners that existed.
 --- @param ownerType string
---- @param ownerId number
+--- @param ownerId string UUID
 function PermissionService.revokeAll(ownerType, ownerId)
     Permission:where('owner_type', ownerType):where('owner_id', ownerId):delete()
 end
@@ -66,7 +66,7 @@ end
 --- owner type nobody ever registered is simply always false, same as one
 --- that was registered but never granted anything.
 --- @param ownerType string
---- @param ownerId number
+--- @param ownerId string UUID
 --- @param key string
 --- @return boolean
 function PermissionService.has(ownerType, ownerId, key)
@@ -75,7 +75,7 @@ function PermissionService.has(ownerType, ownerId, key)
 end
 
 --- @param ownerType string
---- @param ownerId number
+--- @param ownerId string UUID
 --- @return string[] every granted permission_key for this owner
 function PermissionService.list(ownerType, ownerId)
     local rows = Permission:where('owner_type', ownerType):where('owner_id', ownerId):get()
@@ -93,14 +93,14 @@ end
 --- validate typeName against registeredTypes, a delegate may be added
 --- before or after its target type is registered.
 --- @param typeName string
---- @param resolverFn function(ownerId) -> table[] of { type = string, id = number }
+--- @param resolverFn function(ownerId) -> table[] of { type = string, id = UUID }
 function PermissionService.addDelegate(typeName, resolverFn)
     PermissionService.delegates[typeName] = PermissionService.delegates[typeName] or {}
     table.insert(PermissionService.delegates[typeName], resolverFn)
 end
 
 --- @param ownerType string
---- @param ownerId number
+--- @param ownerId string UUID
 --- @param key string
 --- @return boolean true if directly granted, or granted to any ref any delegate resolves to
 function PermissionService.can(ownerType, ownerId, key)

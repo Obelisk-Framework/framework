@@ -159,8 +159,9 @@ local function registerCoreActions()
     print('[Obelisk] Registering core actions...')
 
     ActionService.register('use_interaction', function(player, data)
-        -- This is handled by InteractionService
-        print('[Action] use_interaction called by player ' .. player:getSource())
+        if data and data.interactionId then
+            InteractionService.use(player, data.interactionId)
+        end
     end, { label = 'Interact', default_key = 'E' })
 
     -- This action is registered after the initial migration-time flush while
@@ -178,6 +179,10 @@ local function initializeServer()
     end
 
     print('[Obelisk] Database initialized')
+
+    -- Resolve existing primary-key types before migrations insert into tables.
+    -- Schema.create registers metadata immediately for tables created below.
+    Database.loadPrimaryKeyMetadata()
 
     -- Run migrations
     print('[Obelisk] Running migrations...')

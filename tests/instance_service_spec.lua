@@ -7,7 +7,6 @@ dofile(ROOT .. '/core/server/ORM/Dialects/Init.lua')
 dofile(ROOT .. '/core/server/ORM/Dialects/MySQL.lua')
 dofile(ROOT .. '/core/server/ORM/Dialects/Postgres.lua')
 dofile(ROOT .. '/core/server/ORM/Database.lua')
-dofile(ROOT .. '/core/server/ORM/Collection.lua')
 dofile(ROOT .. '/core/server/ORM/QueryBuilder.lua')
 dofile(ROOT .. '/core/server/ORM/BaseModel.lua')
 dofile(ROOT .. '/core/server/Models/InstanceBucket.lua')
@@ -84,6 +83,21 @@ test('getOrCreateBucket allocates different buckets for different keys', functio
         local b = InstanceService.getOrCreateBucket('shellbuilder:shell:2')
         eq(a == b, false)
     end)
+end)
+
+test('getOrCreateBucket allocates from routing bucket IDs instead of UUID row IDs', function()
+    local tables = {
+        instance_buckets = {
+            { id = '018f3e27-3b4c-7abc-8def-000000000001', key = 'existing', bucket_id = 1207 },
+        },
+    }
+    QueryBuilder = makeFakeQueryBuilderModule(tables)
+    bucketCalls = {}
+    lastBucketPerSource = {}
+    InstanceService.resetForTests()
+
+    eq(InstanceService.getOrCreateBucket('shellbuilder:shell:2'), 1208)
+    eq(tables.instance_buckets[2].bucket_id, 1208)
 end)
 
 test('enter moves the player into the key\'s bucket and tracks membership', function()
