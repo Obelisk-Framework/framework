@@ -617,32 +617,117 @@ test('despawnGroupEntitiesFor emits nothing for an empty/unknown group', functio
     eq(#emitClientCalls, 0)
 end)
 
-test('init() reloads a persisted shellbuilder_shell_object row into the group registry, keyed by owner_id, not the chunk registry', function()
+test('init() restores an explicitly grouped owned row through its owner restorer', function()
     local tables = {
         entities = {
             {
                 id = 5, entity_type = 'object', model = 'prop_sofa_01',
                 x = 100.0, y = 200.0, z = 30.0, heading = 0.0,
                 networked = false, enabled = true,
-                owner_type = 'shellbuilder_shell_object', owner_id = 42,
-                data = json.encode({ shellId = 7, freeze = true }),
+                owner_type = 'test_owned_object', owner_id = 42,
+                data = json.encode({ streamingGroup = 'test:interior:7', freeze = true }),
             },
         }
     }
-    local Streamer = freshService(tables)
+    local Streamer = freshService(tables, true)
+    local restoredRowId
+    Streamer.registerRestorer('test_owned_object', function(row, decodedData)
+        restoredRowId = row.id
+        return {
+            entityType = row.entity_type,
+            entityData = {
+                id = row.owner_id, x = row.x, y = row.y, z = row.z,
+                heading = row.heading, model = row.model,
+                networked = row.networked, data = { freeze = decodedData.freeze },
+            },
+        }
+    end)
 
     Streamer.init()
 
-    local records = Streamer.getGroupEntityRecords('shellbuilder:shell:7')
-    eq(#records, 1, 'reloaded row appears in the shell group')
-    eq(records[1].entityId, 'shellbuilder:shell:7:object_42', 'entityId minted off owner_id, namespaced by group')
+    eq(restoredRowId, 5, 'the owner callback receives the persisted entity row')
+    local records = Streamer.getGroupEntityRecords('test:interior:7')
+    eq(#records, 1, 'reloaded row appears in its explicit group')
+    eq(records[1].entityId, 'test:interior:7:object_42', 'entityId minted from owner_id, namespaced by group')
     eq(records[1].data.model, 'prop_sofa_01')
     eq(records[1].data.freeze, true, 'freeze flag survives a reload, matching the live placement path')
 
     -- must NOT also land in the chunk registry at the shared anchor chunk
     local chunkKey = Streamer.getChunkKey(100.0, 200.0)
-    eq(Streamer.chunks[chunkKey], nil, 'reloaded shell object never registers into the chunk registry')
+    eq(Streamer.chunks[chunkKey], nil, 'group row never registers into the chunk registry')
     eq(Streamer.entities.object['object_42'], nil, 'reloaded shell object never keys into the flat chunk entities table')
+end)
+
+test('a throwing grouped restorer skips its row and does not block a later valid row', function()
+    local groupKey = 'test:mixed-restorer:group'
+    local Streamer = freshService({ entities = {
+        { id = 15, entity_type = 'object', model = 'failed_object', x = 100.0, y = 200.0, z = 30.0,
+          heading = 0.0, networked = false, enabled = true,
+          owner_type = 'mixed_restorer_object', owner_id = 201,
+          data = json.encode({ streamingGroup = groupKey }) },
+        { id = 16, entity_type = 'object', model = 'valid_object', x = 100.0, y = 200.0, z = 30.0,
+          heading = 0.0, networked = false, enabled = true,
+          owner_type = 'mixed_restorer_object', owner_id = 202,
+          data = json.encode({ streamingGroup = groupKey }) },
+    } }, true)
+    local restoredRows = {}
+    Streamer.registerRestorer('mixed_restorer_object', function(row)
+        restoredRows[#restoredRows + 1] = row.id
+        if row.id == 15 then error('expected restorer failure') end
+        return {
+            entityType = 'object',
+            entityData = { id = row.owner_id, x = row.x, y = row.y, z = row.z, model = row.model },
+        }
+    end)
+
+    Streamer.init()
+
+    eq(restoredRows[1], 15, 'first row reaches the throwing callback')
+    eq(restoredRows[2], 16, 'later row reaches the callback after the failure')
+    eq(Streamer.entities.object.object_15, nil, 'failed row is absent from spatial entities')
+    local chunkKey = Streamer.getChunkKey(100.0, 200.0)
+    eq(Streamer.chunks[chunkKey], nil, 'failed row does not create a spatial chunk')
+
+    local records = Streamer.getGroupEntityRecords(groupKey)
+    eq(#records, 1, 'only the later valid row appears in the group registry')
+    eq(records[1].entityId, groupKey .. ':object_202', 'later valid row is restored into the group')
+end)
+
+test('owner_type and owner_id alone keep an ordinary owned entity in spatial chunks', function()
+    local Streamer = freshService({ entities = {
+        { id = 12, entity_type = 'object', model = 'prop_door', x = 10.0, y = 20.0, z = 0.0,
+          heading = 0.0, networked = false, enabled = true,
+          owner_type = 'garage_vehicle', owner_id = 42, data = json.encode({ door = true }) },
+    } })
+
+    eq(Streamer.entities.object.object_12 ~= nil, true, 'ordinary owned row is spatially registered by its entity row id')
+    local chunkKey = Streamer.getChunkKey(10.0, 20.0)
+    eq(Streamer.chunks[chunkKey].object.object_12, true, 'owner metadata does not imply group streaming')
+    eq(#Streamer.getGroupEntityRecords('garage_vehicle:42'), 0)
+end)
+
+test('a grouped row without its owner plugin is skipped instead of falling back to spatial chunks', function()
+    local Streamer = freshService({ entities = {
+        { id = 13, entity_type = 'object', model = 'prop_sofa_01', x = 100.0, y = 200.0, z = 30.0,
+          heading = 0.0, networked = false, enabled = true,
+          owner_type = 'removed_plugin_object', owner_id = 42,
+          data = json.encode({ streamingGroup = 'removed-plugin:group:9' }) },
+    } })
+
+    eq(Streamer.entities.object.object_13, nil, 'missing restorer cannot spatially expose the row')
+    eq(Streamer.chunks[Streamer.getChunkKey(100.0, 200.0)], nil, 'missing restorer does not create a spatial chunk')
+    eq(#Streamer.getGroupEntityRecords('removed-plugin:group:9'), 0, 'missing restorer does not guess group ownership')
+end)
+
+test('a malformed persisted group marker is skipped instead of falling back to spatial chunks', function()
+    local Streamer = freshService({ entities = {
+        { id = 14, entity_type = 'object', model = 'prop_sofa_01', x = 100.0, y = 200.0, z = 30.0,
+          heading = 0.0, networked = false, enabled = true,
+          owner_type = 'some_owner', owner_id = 42, data = json.encode({ streamingGroup = false }) },
+    } })
+
+    eq(Streamer.entities.object.object_14, nil, 'invalid group metadata is quarantined')
+    eq(Streamer.chunks[Streamer.getChunkKey(100.0, 200.0)], nil, 'invalid group metadata does not leak to a chunk')
 end)
 
 -- ── per-type global budget ────────────────────────────────────────────────────

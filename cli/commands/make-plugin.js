@@ -2,6 +2,7 @@ const inquirer = require('inquirer');
 const fs = require('fs-extra');
 const path = require('path');
 const chalk = require('chalk');
+const { buildMigrationTimestamp, registerMigration } = require('../utils');
 
 async function makePlugin(name) {
   console.log(chalk.blue('\n🔌 Obelisk Plugin Generator\n'));
@@ -168,35 +169,6 @@ async function getFrameworkMajor() {
   return null;
 }
 
-function buildMigrationTimestamp() {
-  const now = new Date();
-  const year = now.getFullYear();
-  const month = String(now.getMonth() + 1).padStart(2, '0');
-  const day = String(now.getDate()).padStart(2, '0');
-  const hours = String(now.getHours()).padStart(2, '0');
-  const minutes = String(now.getMinutes()).padStart(2, '0');
-  const seconds = String(now.getSeconds()).padStart(2, '0');
-  return `${year}_${month}_${day}_${hours}${minutes}${seconds}`;
-}
-
-async function registerMigration(migrationsJsonPath, migrationName) {
-  let migrationsData = { migrations: [] };
-
-  if (await fs.pathExists(migrationsJsonPath)) {
-    migrationsData = await fs.readJson(migrationsJsonPath);
-  }
-
-  if (!migrationsData.migrations) {
-    migrationsData.migrations = [];
-  }
-
-  if (!migrationsData.migrations.includes(migrationName)) {
-    migrationsData.migrations.push(migrationName);
-  }
-
-  await fs.writeJson(migrationsJsonPath, migrationsData, { spaces: 2 });
-}
-
 async function generatePluginMigration(pluginDir, pluginName) {
   const migrationsDir = path.join(pluginDir, 'server', 'migrations');
   await fs.ensureDir(migrationsDir);
@@ -249,9 +221,7 @@ async function generatePluginCommands(pluginDir, pluginName) {
   await fs.ensureDir(path.join(pluginDir, 'server', 'commands'));
   
   const commandContent = `-- Example command for ${pluginName}
-RegisterCommand('${pluginName.toLowerCase()}', function(source, args, rawCommand)
-    local player = source
-    
+Obelisk.registerCommand('${pluginName.toLowerCase()}', function(player, args, rawCommand)
     -- Add your command logic here
     NotificationService.info(player, '${pluginName}', 'Command executed!')
 end, false)

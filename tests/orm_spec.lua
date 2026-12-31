@@ -1109,21 +1109,28 @@ test('BaseModel load: belongsTo with a non-primary-key ownerKey matches on that 
 
     function ScheduledJob:action() return self:belongsTo(Action, 'action_id', 'name') end
 
+    local actionSql, actionParams
     local original = Database.query
     Database.query = function(sql, params)
         if sql:find('FROM `scheduled_jobs`') then
             return {{ id = 1, action_id = 'give_item' }}
         elseif sql:find('FROM `actions`') then
-            eqList(params, {'give_item'}, 'belongsTo: queried by ownerKey value, not the jobs.id row id')
+            actionSql, actionParams = sql, params
             return {{ id = 99, name = 'give_item', label = 'Give Item' }}
         end
         return {}
     end
 
-    local job = ScheduledJob:find(1)
-    local action = job:load('action')
+    local ok, action = pcall(function()
+        local job = ScheduledJob:find(1)
+        return job:load('action')
+    end)
     Database.query = original
+    if not ok then error(action, 2) end
 
+    truthy(actionSql, 'belongsTo: related row query issued')
+    truthy(actionSql:find('WHERE `name` = ?', 1, true), 'belongsTo: queried by configured ownerKey')
+    eqList(actionParams, {'give_item'}, 'belongsTo: bound the foreign key value')
     truthy(action, 'belongsTo: related row found via ownerKey match')
     eq(action.label, 'Give Item', 'belongsTo: correct row returned despite id (99) != foreignValue (give_item)')
 end)
@@ -1402,6 +1409,32 @@ test('BaseModel.with: belongsToMany assigns each instance only its own related r
     eq(#posts[2].tags, 1, 'belongsToMany: post 2 gets only its own tag')
     eq(posts[2].tags[1].name, 'B', 'belongsToMany: post 2 tag is B')
     eq(#posts[3].tags, 0, 'belongsToMany: post 3 has no tags')
+end)
+
+test('BaseModel.load: belongsToMany keeps related id distinct from pivot id', function()
+    local Role = BaseModel:extend('roles')
+    local Player = BaseModel:extend('players')
+    function Player:roles() return self:belongsToMany(Role, 'player_roles', 'player_id', 'role_id') end
+
+    local original = Database.query
+    local expectedSelectPrefix = 'SELECT `roles`.* FROM `roles`'
+    local selectPrefix
+    Database.query = function(sql)
+        selectPrefix = sql:match('^(SELECT .- FROM `roles`)')
+        -- The pivot has id 80; only roles.id (8) belongs in the loaded model.
+        if selectPrefix == expectedSelectPrefix then
+            return {{id = 8, name = 'admin'}}
+        end
+        return {{id = 80, player_id = 3, role_id = 8, name = 'admin'}}
+    end
+
+    local player = Player:newFromQuery({id = 3})
+    local roles = player:load('roles')
+    Database.query = original
+
+    eq(roles[1].id, 8, 'loaded relation keeps the related model primary key')
+    eq(roles[1].name, 'admin')
+    eq(selectPrefix, expectedSelectPrefix, 'explicit load selects only related table columns')
 end)
 
 test('BaseModel.with: belongsToMany interns one shared instance per related row so nested paths populate for every owner', function()
