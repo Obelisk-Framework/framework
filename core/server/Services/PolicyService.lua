@@ -8,8 +8,8 @@ PolicyService.registry = {}
 --- type selects which model/column pair to query, so it must never be
 --- caller-controlled beyond this allowlist.
 local RESOURCE_MODELS = {
-    action = { model = ActionPolicy, idColumn = 'action_id' },
-    interaction = { model = InteractionPolicy, idColumn = 'interaction_id' },
+    action = { model = 'ActionPolicy', idColumn = 'action_id' },
+    interaction = { model = 'InteractionPolicy', idColumn = 'interaction_id' },
 }
 
 --- Resolve the pivot model and id column for a resource type, rejecting
@@ -22,7 +22,7 @@ local function resolveResourceModel(resourceType)
     if not entry then
         error('PolicyService: invalid resource type "' .. tostring(resourceType) .. '"', 2)
     end
-    return entry.model, entry.idColumn
+    return _G[entry.model], entry.idColumn
 end
 
 --- Register a policy validator
