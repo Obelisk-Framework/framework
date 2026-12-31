@@ -15,6 +15,7 @@ dofile(ROOT .. '/core/server/ORM/BaseModel.lua')
 dofile(ROOT .. '/core/server/Models/Action.lua')
 dofile(ROOT .. '/core/server/Services/Hooks.lua')
 dofile(ROOT .. '/core/shared/Settings.lua')
+dofile(ROOT .. '/core/shared/Utils/Math.lua')
 
 -- ActionService.lua registers a net event handler via Obelisk.onClient at
 -- module load time. These tests don't exercise the event handler, so a
@@ -29,6 +30,11 @@ _G.Obelisk.on = function(name, handler)
 end
 
 dofile(ROOT .. '/core/server/Services/ActionService.lua')
+
+-- The interaction integration below uses the real ActionService and Hooks
+-- implementations, with just the spatial natives stubbed in memory.
+_G.Obelisk.emitClient = function() end
+dofile(ROOT .. '/core/server/Services/InteractionService.lua')
 
 -- ActionService.register now defers its DB write until Database.isReady()
 -- returns true (it queues into ActionService.pendingRegistrations otherwise).
@@ -570,6 +576,99 @@ test('playerDropped: clears that player cooldown state', function()
         eventHandlers.playerDropped()
         _G.source = nil
         eq(ActionService.execute(player, 'test:cooldown-disconnect', {}), true)
+    end)
+end)
+
+test('InteractionService selectors authorize access only and use real actions/hooks with stale-state guards', function()
+    withRestoredExecutionGlobals(function()
+        local source, currentPed = 120, 1120
+        InteractionService.registry, InteractionService.byDbId, InteractionService.nextId = {}, {}, 1
+        InteractionService.setAccessContextResolver(nil)
+        local player = {
+            getSource = function() return source end,
+            getPosition = function() return { x = 0, y = 0, z = 0 }, currentPed end,
+        }
+        Settings = { actions = { defaultCooldown = 1000 } }
+        GetGameTimer = function() return 5000 end
+        ActionService.cooldowns, ActionService.registry = {}, {}
+        local actionId = 'test:interaction-selector-lifecycle'
+        local first = InteractionService.registerFromDb(1201, {
+            x = 0.5, y = 0, z = 0, action = actionId, options = { shopId = 12 },
+        })
+        local second = InteractionService.registerFromDb(1202, {
+            x = 1, y = 0, z = 0, action = actionId, options = { shopId = 13 },
+        })
+
+        local policyChecks, handled, usedIds, beforeCalls, afterCalls = {}, {}, {}, 0, 0
+        ActionService.registry[actionId] = {
+            options = { cooldown = 0 },
+            handler = function(_, data)
+                handled[#handled + 1] = data.interactionId
+                return true
+            end,
+        }
+        Hooks.registerHook('action:before:' .. actionId, function() beforeCalls = beforeCalls + 1 end)
+        Hooks.registerHook('action:after:' .. actionId, function() afterCalls = afterCalls + 1 end)
+        Hooks.registerHook('interaction:use', function(_, interaction)
+            usedIds[#usedIds + 1] = interaction.id
+        end)
+
+        PolicyService = { check = function(_, resourceType, resourceId, callback, options)
+            if options then
+                eq(callback, nil)
+                eq(options.accessOnly, true)
+                policyChecks[#policyChecks + 1] = { resourceType, resourceId }
+            elseif callback then
+                callback(true)
+            end
+            return true
+        end }
+        local allowed, selected = InteractionService.authorize(player, {
+            action = actionId, options = { shopId = '12' },
+        })
+        eq(allowed, true)
+        eq(selected.id, first)
+        eq(#policyChecks, 2)
+        eq(policyChecks[1][1], 'action')
+        eq(policyChecks[2][1], 'interaction')
+        eq(policyChecks[2][2], 1201)
+        eq(#handled, 0)
+        eq(beforeCalls, 0)
+        eq(#usedIds, 0)
+        eq(ActionService.cooldowns[120], nil)
+
+        InteractionService.use(player, { id = first })
+        InteractionService.use(player, { action = actionId, options = { shopId = 13 } })
+        eq(#handled, 2)
+        eq(handled[1], first)
+        eq(handled[2], second)
+        eq(beforeCalls, 2)
+        eq(afterCalls, 2)
+        eq(usedIds[1], first)
+        eq(usedIds[2], second)
+
+        local staleCases = {
+            function(id) InteractionService.setEnabled(id, false) end,
+            function() currentPed = 2120 end,
+        }
+        for index, mutate in ipairs(staleCases) do
+            local staleAction = 'test:interaction-stale-' .. index
+            local staleId = InteractionService.register({
+                x = 0.5, y = 0, z = 0, action = staleAction,
+            })
+            local staleHandlerCalls = 0
+            ActionService.registry[staleAction] = {
+                handler = function() staleHandlerCalls = staleHandlerCalls + 1; return true end,
+            }
+            Hooks.registerHook('action:before:' .. staleAction, function() mutate(staleId) end)
+            Hooks.registerHook('action:after:' .. staleAction, function() afterCalls = afterCalls + 1 end)
+            ActionService.cooldowns = {}
+            InteractionService.use(player, { id = staleId })
+            eq(staleHandlerCalls, 0)
+            eq(afterCalls, 2)
+            eq(ActionService.cooldowns[120], nil)
+            eq(#usedIds, 2)
+        end
     end)
 end)
 

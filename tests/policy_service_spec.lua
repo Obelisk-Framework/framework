@@ -11,9 +11,9 @@ dofile(ROOT .. '/core/server/ORM/Dialects/Postgres.lua')
 dofile(ROOT .. '/core/server/ORM/Database.lua')
 dofile(ROOT .. '/core/server/ORM/QueryBuilder.lua')
 dofile(ROOT .. '/core/server/ORM/BaseModel.lua')
+dofile(ROOT .. '/core/server/Services/PolicyService.lua')
 dofile(ROOT .. '/core/server/Models/ActionPolicy.lua')
 dofile(ROOT .. '/core/server/Models/InteractionPolicy.lua')
-dofile(ROOT .. '/core/server/Services/PolicyService.lua')
 
 local makeFakeQueryBuilderModule = dofile(scriptDir .. 'support/fake_query_builder.lua')
 

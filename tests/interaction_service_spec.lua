@@ -12,7 +12,8 @@ dofile(ROOT .. '/core/shared/Utils/Math.lua')
 -- this file at all, so no need to load the ORM stack here.
 _G.Obelisk = _G.Obelisk or {}
 _G.Obelisk.emitClient = function() end
-_G.Obelisk.onClient = function() end
+local clientHandlers = {}
+_G.Obelisk.onClient = function(name, handler) clientHandlers[name] = handler end
 
 local activePlayers, positionsByPed = {}, {}
 local pedsBySource = {}
@@ -320,6 +321,64 @@ test('authorize: denies action and persisted interaction policy failures', funct
     end)
 end)
 
+test('authorize: selector filters all options, chooses the nearest match, and only checks access', function()
+    withFreshState(function()
+        local player = playerAt(18, 0, 0, 0)
+        InteractionService.registerFromDb(61, {
+            x = 0.25, y = 0, z = 0, action = 'shop:open',
+            options = { shopId = 99, section = 'market' },
+        })
+        InteractionService.registerFromDb(62, {
+            x = 0.5, y = 0, z = 0, action = 'shop:open',
+            options = { shopId = 12, section = 'garage' },
+        })
+        local matching = InteractionService.registerFromDb(63, {
+            x = 1, y = 0, z = 0, action = 'shop:open',
+            options = { shopId = 12, section = 'market' },
+        })
+
+        local policyChecks, actionCalls, hookCalls = {}, 0, 0
+        PolicyService.check = function(_, resourceType, resourceId, callback, options)
+            eq(callback, nil)
+            eq(options.accessOnly, true)
+            policyChecks[#policyChecks + 1] = { resourceType, resourceId }
+            return true
+        end
+        ActionService.execute = function() actionCalls = actionCalls + 1 end
+        Hooks.runHook = function() hookCalls = hookCalls + 1 end
+
+        local allowed, selected = InteractionService.authorize(player, {
+            action = 'shop:open', options = { shopId = '12', section = 'market' },
+        })
+        eq(allowed, true)
+        eq(selected, InteractionService.registry[matching])
+        eq(#policyChecks, 2)
+        eq(policyChecks[1][1], 'action')
+        eq(policyChecks[1][2], 'shop:open')
+        eq(policyChecks[2][1], 'interaction')
+        eq(policyChecks[2][2], 63)
+        eq(actionCalls, 0)
+        eq(hookCalls, 0)
+        local exactId = InteractionService.byDbId[62][1]
+        allowed, selected = InteractionService.authorize(player, { id = exactId })
+        eq(allowed, true)
+        eq(selected.id, exactId)
+
+        for _, selector in ipairs({
+            {},
+            { id = exactId, action = 'shop:open' },
+            { action = '' },
+            { action = 'shop:open', options = false },
+            { action = 'shop:open', options = { shopId = {} } },
+        }) do
+            allowed = InteractionService.authorize(player, selector)
+            eq(allowed, false)
+        end
+        allowed = InteractionService.authorize(player, { id = 999 })
+        eq(allowed, false)
+    end)
+end)
+
 test('use: checks the persisted interaction id once before handing action to ActionService', function()
     withFreshState(function()
         local player = playerAt(11, 0, 0, 0)
@@ -342,6 +401,14 @@ test('use: checks the persisted interaction id once before handing action to Act
         eq(checkOptions, nil)
         eq(actionCount, 1)
         eq(hookCount, 1)
+
+        InteractionService.use(player, { id = liveId, action = 'shop:open' })
+        eq(actionCount, 1)
+        clientHandlers['core:client:interaction-use'](player, { action = 'shop:open' })
+        eq(actionCount, 1)
+        clientHandlers['core:client:interaction-use'](player, liveId)
+        eq(actionCount, 2)
+        eq(hookCount, 2)
     end)
 end)
 
@@ -452,7 +519,7 @@ test('use: localizes default denial and preserves custom reason', function()
         PolicyService.check = function(_, _, _, callback) callback(false, denialReason) end
         NotificationService.notify = function(_, notification) notifications[#notifications + 1] = notification end
         InteractionService.registry[1] = {
-            enabled = true, x = 0, y = 0, z = 0, range = 2, dbInteractionId = 1,
+            id = 1, enabled = true, x = 0, y = 0, z = 0, range = 2, dbInteractionId = 1,
         }
 
         local player = translatedPlayer('de')

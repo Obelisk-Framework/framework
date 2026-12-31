@@ -111,9 +111,10 @@ end
 --- @param player Player|nil
 --- @param actionId string
 --- @param data table|nil
+--- @param serverGuard function|nil Internal server-only guard run after before-hooks and before cooldown reservation.
 --- @return boolean ok
 --- @return string reason
-function ActionService.execute(player, actionId, data)
+function ActionService.execute(player, actionId, data, serverGuard)
     local action = ActionService.registry[actionId]
 
     if not action then
@@ -136,6 +137,19 @@ function ActionService.execute(player, actionId, data)
                 if result == false then
                     print('[ActionService] Action cancelled by hook: ' .. actionId)
                     finish(false, 'veto')
+                    return
+                end
+            end
+
+            if serverGuard then
+                local guardOk, allowed = pcall(serverGuard)
+                if not guardOk then
+                    print('[ActionService] Server guard failed for ' .. actionId .. ': ' .. tostring(allowed))
+                    finish(false, 'error')
+                    return
+                end
+                if not allowed then
+                    finish(false, 'denied')
                     return
                 end
             end
