@@ -224,6 +224,17 @@ Relation reads support `where`, `whereIn`, null filters, ordering, limits, offse
 
 Keep relation definitions bare: return the relationship descriptor without chaining query methods. Apply filters and eager loads at the call site, such as `character:shells():where('enabled', true):get()`. `:load()`, `:with()`, and `whereHas()` use the relationship metadata and reject definitions that already chain filters or `with()`.
 
+Many-to-many relation descriptors provide scoped pivot writes:
+
+```lua
+local roles = character:roles()
+roles:attach(4)
+roles:detach(4) -- omit the ID to detach every role from this character
+local ok, outcome = roles:sync({ 4, 7 }) -- keeps metadata on existing pivot rows
+```
+
+`attach({ ... })` and `sync({ ... })` deduplicate repeated IDs. `detach({})` does nothing, while `sync({})` clears the relation. A scalar `attach(id)` outside a transaction returns the database insert ID. An array attach always uses `Database.transaction` and returns its success/outcome pair, even when deduplication leaves one ID. Array attach and sync require a connector with native transaction support. Inside an existing transaction, either attach form returns `nil, 'deferred'`. Pivot inserts write the relationship keys plus any explicit pivot data; timestamp columns with `CURRENT_TIMESTAMP` defaults are supplied by the database.
+
 ### Actions and interactions
 
 An **action** can be invoked from UI, a keybind, or another script. An **interaction** associates behavior with a position or entity in the game world. Both use a small execution contract:

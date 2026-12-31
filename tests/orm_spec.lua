@@ -1618,6 +1618,41 @@ test('relation definitions stay bare while runtime relation queries remain chain
     eqList(captured.params, {7, true})
 end)
 
+test('Relation:first/count leave cached query state intact after a read error', function()
+    local Owner, Child = BaseModel:extend('owners'), BaseModel:extend('children')
+    function Owner.relations:children() return self:hasMany(Child, 'owner_id') end
+
+    local original = Database.query
+    local function assertRetry(methodName)
+        local sqls = {}
+        Database.query = function(sql)
+            sqls[#sqls + 1] = sql
+            if #sqls == 1 then error('injected one-time relation read failure') end
+            return {{id = 9, owner_id = 7}}
+        end
+
+        local relation = Owner.new({id = 7}):relation('children')
+        local methodOk = pcall(function() return relation[methodName](relation) end)
+        local getOk, rows = pcall(function() return relation:get() end)
+        Database.query = original
+
+        falsy(methodOk, methodName .. ' should surface the original read error')
+        truthy(getOk, 'get should succeed after the one-time connector failure')
+        eq(#rows, 1)
+        eq(#sqls, 2, 'retry issues one normal read')
+        truthy(sqls[1]:find('LIMIT 1', 1, true), methodName .. ' first query should limit to one row')
+        if methodName == 'count' then
+            truthy(sqls[1]:find('COUNT(*)', 1, true), 'count should select the aggregate')
+        end
+        falsy(sqls[2]:find('COUNT(*)', 1, true), 'retry should select related rows, not the count')
+        falsy(sqls[2]:find('LIMIT 1', 1, true), 'retry should not inherit first/count limit state')
+    end
+
+    assertRetry('first')
+    assertRetry('count')
+    Database.query = original
+end)
+
 test('BaseModel.relations: old-style (function directly on the model) relations still work via :with()', function()
     -- Backward compatibility: `function Model:xRelation() return
     -- self:hasOne(...) end` (not registered via `Model.relations`) must
@@ -3689,6 +3724,222 @@ test('whereHas: morphTo is not supported (no fixed related table to correlate ag
     throws(function()
         Interaction:whereHas('owner')
     end, 'whereHas on a morphTo relation should raise, not silently no-op')
+end)
+
+test('belongsToMany attach: array inserts are deduplicated, scoped, and atomic', function()
+    local Post, Tag = BaseModel:extend('posts'), BaseModel:extend('tags')
+    function Post:tags() return self:belongsToMany(Tag, 'post_tags', 'post_id', 'tag_id') end
+    local post = Post.new({ id = 7 })
+    post.relations.tags, post.__loaded.tags = { 'cached' }, true
+
+    local batch
+    local originalCommit = Database.commitTransaction
+    Database.commitTransaction = function(queries) batch = queries return true, 'committed' end
+    local ok, outcome = post:tags():attach({ 4, 4.0, '4', '004', 5 }, { post_id = 99, tag_id = 99, role = 'featured' })
+    Database.commitTransaction = originalCommit
+
+    eq(ok, true)
+    eq(outcome, 'committed')
+    eq(#batch, 3, 'equivalent numeric IDs deduplicate while leading-zero strings stay distinct')
+    for index, expectedId in ipairs({ 4, '004', 5 }) do
+        local statement = batch[index]
+        local names, values = {}, {}
+        for column in statement.query:match('`post_tags` %((.-)%) VALUES'):gmatch('`([^`]+)`') do
+            names[#names + 1] = column
+        end
+        for i, column in ipairs(names) do values[column] = statement.params[i] end
+        eq(values.post_id, 7, 'pivot owner key cannot be overridden by metadata')
+        eq(values.tag_id, expectedId, 'related IDs are inserted once each')
+        eq(values.role, 'featured')
+    end
+    eq(post.relations.tags, nil, 'successful attach invalidates the cached relation')
+    eq(post.__loaded.tags, nil)
+
+    post.relations.tags, post.__loaded.tags = { 'keep on failure' }, true
+    Database.commitTransaction = function() return false, 'rolled_back' end
+    local failed, reason = post:tags():attach({ 8, 9 })
+    Database.commitTransaction = originalCommit
+    eq(failed, false, 'transaction failure is returned')
+    eq(reason, 'rolled_back')
+    eq(post.relations.tags[1], 'keep on failure', 'failed attach keeps cached data')
+end)
+
+test('belongsToMany attach: one-ID arrays transact while scalar inserts return the insert ID', function()
+    local Post, Tag = BaseModel:extend('posts'), BaseModel:extend('tags')
+    function Post:tags() return self:belongsToMany(Tag, 'post_tags', 'post_id', 'tag_id') end
+    local post = Post.new({id = 7})
+
+    local batches, commitCalls, insertCalls = {}, 0, 0
+    local originalCommit, originalInsert = Database.commitTransaction, Database.insert
+    Database.commitTransaction = function(statements)
+        commitCalls = commitCalls + 1
+        batches[#batches + 1] = statements
+        return true, 'committed'
+    end
+    Database.insert = function() insertCalls = insertCalls + 1; return 81 end
+
+    local arrayResult, arrayOutcome = post:tags():attach({4, 4.0})
+    local scalarResult, scalarOutcome = post:tags():attach(5)
+    local outerResult, outerStatus
+    local transactionOk = Database.transaction(function()
+        outerResult, outerStatus = post:tags():attach({6, 6.0})
+    end)
+
+    Database.commitTransaction, Database.insert = originalCommit, originalInsert
+    eq(arrayResult, true, 'an array attach reports transaction success after deduplication')
+    eq(arrayOutcome, 'committed')
+    eq(#batches[1], 1, 'the one unique array ID is staged in a transaction')
+    eq(transactionOk, true, 'outer transaction commits normally')
+    eq(outerResult, nil, 'one-ID array attach defers inside the outer transaction')
+    eq(outerStatus, 'deferred')
+    eq(#batches[2], 1, 'outer transaction stages the one-ID array write without nesting')
+    eq(commitCalls, 2, 'outside and outer array attaches each commit once')
+    eq(insertCalls, 1, 'only the scalar attach uses the direct insert path')
+    eq(scalarResult, 81, 'scalar attach preserves the inserted ID return value')
+    eq(scalarOutcome, nil, 'scalar attach has no transaction outcome')
+end)
+
+test('legacy named pivot callbacks remain scoped and empty detach is a no-op', function()
+    local Post, Tag = BaseModel:extend('posts'), BaseModel:extend('tags')
+    function Post.relations:tags() return self:belongsToMany(Tag, 'post_tags', 'post_id', 'tag_id') end
+    local post = Post.new({ id = 7 })
+    local statements, callbacks = {}, {}
+    post.relations.tags, post.__loaded.tags = { 'stale' }, true
+    local original = Database.executeQuery
+    Database.executeQuery = function(sql, params)
+        statements[#statements + 1] = { query = sql, params = params }
+        return { insertId = #statements, affectedRows = 2 }
+    end
+    post:attach('tags', 4, { role = 'lead' }, function(id) callbacks[#callbacks + 1] = id end)
+    eq(post.relations.tags, nil, 'named attach invalidates its cached relation after success')
+    post:detach('tags', { 5, 5, 6 }, function(count) callbacks[#callbacks + 1] = count end)
+    eqList(statements[2].params, { 7, 5, 6 }, 'named detach is scoped to this parent and deduplicates IDs')
+    post:detach('tags', nil, function(count) callbacks[#callbacks + 1] = count end)
+    eqList(statements[3].params, { 7 }, 'detach all is still parent-scoped')
+    post.relations.tags, post.__loaded.tags = { 'cached' }, true
+    post:detach('tags', {}, function(count) callbacks[#callbacks + 1] = count end)
+    Database.executeQuery = original
+
+    eqList(callbacks, { 1, 2, 2, 0 }, 'legacy callbacks keep their result values')
+    eq(#statements, 3, 'empty detach issues no SQL')
+    eq(post.relations.tags[1], 'cached', 'empty detach keeps cached data')
+end)
+
+test('belongsToMany sync: keeps existing metadata, uses conditional inserts, and clears on empty', function()
+    local Post, Tag = BaseModel:extend('posts'), BaseModel:extend('tags')
+    function Post:tags() return self:belongsToMany(Tag, 'post_tags', 'post_id', 'tag_id') end
+    local post = Post.new({ id = 7 })
+    post.relations.tags, post.__loaded.tags = { 'cached' }, true
+
+    local batches, reads = {}, 0
+    local originalQuery, originalCommit = Database.query, Database.commitTransaction
+    Database.query = function() reads = reads + 1; return {} end
+    Database.commitTransaction = function(queries)
+        batches[#batches + 1] = queries
+        return true, 'committed'
+    end
+    local ok, outcome = post:tags():sync({ 2, 3, 3 })
+    eq(ok, true)
+    eq(outcome, 'committed')
+    eq(reads, 0, 'sync does not pre-read pivot rows')
+    eq(#batches[1], 3, 'sync stages one delete and one conditional insert per unique ID')
+    truthy(batches[1][1].query:find('`post_id` = %? AND `tag_id` NOT IN'), 'sync delete is scoped and retains requested IDs')
+    eqList(batches[1][1].params, { 7, 2, 3 })
+    truthy(batches[1][2].query:find('LEFT JOIN `post_tags` AS `existing`', 1, true), 'sync uses a MySQL-safe top-level conditional insert')
+    eqList(batches[1][2].params, { 7, 2, 7, 2 }, 'conditional insert compares owner and related keys')
+    eq(post.relations.tags, nil, 'committed sync invalidates cached data')
+
+    post:tags():sync({ 42, '42' })
+    eq(#batches[2], 2, 'numeric and string forms of the same ID are deduplicated')
+
+    local cleared, clearOutcome = post:tags():sync({})
+    eq(cleared, true)
+    eq(clearOutcome, 'committed')
+    eq(#batches[3], 1, 'empty sync stages only the scoped delete')
+    eqList(batches[3][1].params, { 7 })
+    falsy(batches[3][1].query:find('NOT IN', 1, true), 'empty sync deletes all pivot rows for this parent')
+
+    local failedCommit = Database.commitTransaction
+    post.relations.tags, post.__loaded.tags = { 'keep on failure' }, true
+    Database.commitTransaction = function() return false, 'rolled_back' end
+    local failed = post:tags():sync({ 4 })
+    Database.commitTransaction = failedCommit
+    eq(failed, false, 'sync failure propagates its transaction result')
+    eq(post.relations.tags[1], 'keep on failure', 'failed sync leaves cached relation intact')
+    Database.query, Database.commitTransaction = originalQuery, originalCommit
+end)
+
+test('belongsToMany writes: reject malformed and modified input before writing', function()
+    local Post, Tag = BaseModel:extend('posts'), BaseModel:extend('tags')
+    function Post:tags() return self:belongsToMany(Tag, 'post_tags', 'post_id', 'tag_id') end
+    local post, writes = Post.new({ id = 7 }), 0
+    local original = Database.executeQuery
+    local originalCommit = Database.commitTransaction
+    local transactions = 0
+    Database.executeQuery = function() writes = writes + 1; return { affectedRows = 1, insertId = 1 } end
+    Database.commitTransaction = function() transactions = transactions + 1; return true, 'committed' end
+
+    throws(function() post:tags():attach({}) end, 'attach rejects an empty ID list')
+    throws(function() post:tags():attach({ [1] = 2, [3] = 4 }) end, 'attach rejects sparse IDs')
+    throws(function() post:tags():detach(false) end, 'detach rejects false IDs')
+    throws(function() post:tags():sync({ [1] = 2, [3] = 4 }) end, 'sync rejects sparse IDs')
+    throws(function() post:tags():sync(Database.NULL) end, 'sync rejects the empty Database.NULL sentinel')
+    throws(function() post:tags():where('enabled', true):detach(2) end, 'filtered detach rejects its discarded filter')
+    throws(function() post:tags():limit(1):detach(2) end, 'limited detach rejects its discarded scope')
+    throws(function() post:tags():where('enabled', true):sync({}) end, 'filtered sync rejects its discarded filter')
+    throws(function() post:tags():where('enabled', true):attach(2) end, 'filtered attach rejects its discarded filter')
+    eq(writes, 0, 'invalid and modified writes issue no SQL')
+    eq(transactions, 0, 'invalid and modified writes do not start transactions')
+    throws(function() Post.new({}):tags():sync({}) end, 'pivot writes require a parent primary key')
+
+    Database.executeQuery = function() error('pivot insert failed') end
+    throws(function() post:tags():attach(9) end, 'direct insert errors are not swallowed')
+
+    Database.executeQuery, Database.commitTransaction = original, originalCommit
+end)
+
+test('belongsToMany invalidation waits for an outer transaction to commit', function()
+    local Post, Tag = BaseModel:extend('posts'), BaseModel:extend('tags')
+    function Post:tags() return self:belongsToMany(Tag, 'post_tags', 'post_id', 'tag_id') end
+    local post = Post.new({ id = 7 })
+    local originalCommit = Database.commitTransaction
+
+    local stale = { 'before rollback' }
+    post.relations.tags, post.__loaded.tags = stale, true
+    local rolledBack = Database.transaction(function()
+        local affected, status = post:tags():detach(4)
+        eq(affected, nil)
+        eq(status, 'deferred')
+        eq(post.relations.tags, stale, 'detach does not invalidate before commit')
+        return false
+    end)
+    eq(rolledBack, false)
+    eq(post.relations.tags, stale, 'rollback keeps cached relation data')
+    eq(post.__loaded.tags, true)
+
+    local committedBatch
+    Database.commitTransaction = function(queries)
+        committedBatch = queries
+        return true, 'committed'
+    end
+    local fresh = { 'before commit' }
+    post.relations.tags, post.__loaded.tags = fresh, true
+    local committed = Database.transaction(function()
+        local result, status = post:tags():attach(5)
+        eq(result, nil)
+        eq(status, 'deferred')
+        eq(post.relations.tags, fresh, 'attach does not invalidate before commit')
+        local syncResult, syncStatus = post:tags():sync({ 6 })
+        eq(syncResult, nil)
+        eq(syncStatus, 'deferred')
+        eq(post.relations.tags, fresh, 'sync does not invalidate before commit')
+    end)
+    Database.commitTransaction = originalCommit
+
+    eq(committed, true)
+    eq(#committedBatch, 3, 'outer transaction includes attach, sync delete, and sync insert')
+    eq(post.relations.tags, nil, 'successful commit runs each deferred invalidation')
+    eq(post.__loaded.tags, nil)
 end)
 
 --------------------------------------------------------------------------------
