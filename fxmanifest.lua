@@ -41,6 +41,7 @@ server_scripts {
     'core/server/ORM/Dialects/MySQL.lua',
     'core/server/ORM/Dialects/Postgres.lua',
     'core/server/ORM/Database.lua',
+    'core/server/ORM/Collection.lua',
     'core/server/ORM/QueryBuilder.lua',
     'core/server/ORM/Schema.lua',
     'core/server/ORM/BaseModel.lua',

@@ -7,6 +7,7 @@ dofile(ROOT .. '/core/server/ORM/Dialects/Init.lua')
 dofile(ROOT .. '/core/server/ORM/Dialects/MySQL.lua')
 dofile(ROOT .. '/core/server/ORM/Dialects/Postgres.lua')
 dofile(ROOT .. '/core/server/ORM/Database.lua')
+dofile(ROOT .. '/core/server/ORM/Collection.lua')
 dofile(ROOT .. '/core/server/ORM/QueryBuilder.lua')
 dofile(ROOT .. '/core/server/ORM/BaseModel.lua')
 
@@ -179,6 +180,7 @@ test('getAsync waits for hydration and nested eager-load I/O before completion',
     end
     Parent:with('children.detail'):getAsync(function(models)
         completed = completed + 1
+        eq(type(models.map), 'function')
         eq(models[1].metadata.ready, true)
         eq(models[1].children[1].detail.id, 3)
     end)
