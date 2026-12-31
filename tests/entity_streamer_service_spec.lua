@@ -16,10 +16,13 @@ local makeFakeQueryBuilderModule = dofile(scriptDir .. 'support/fake_query_build
 -- assert on them. Existing tests never inspect these calls, so this is a
 -- behavior-preserving upgrade, not a breaking change.
 local emitClientCalls = {}
+local onClientHandlers = {}
 _G.Database = {}
 _G.Obelisk = _G.Obelisk or {
     on = function(eventName, callback) AddEventHandler(eventName, callback) end,
-    onClient = function() end,
+    onClient = function(eventName, callback)
+        onClientHandlers[eventName] = callback
+    end,
     onStateBag = function() end,
     emitClient = function(eventName, target, data)
         table.insert(emitClientCalls, { eventName = eventName, target = target, data = data })
@@ -65,6 +68,8 @@ local function freshService(tables, deferInit)
     _G.QueryBuilder = makeFakeQueryBuilderModule(tables or {})
     dofile(ROOT .. '/core/server/ORM/BaseModel.lua')
     dofile(ROOT .. '/core/server/Models/Entity.lua')
+    _G.EntityGroupService = dofile(ROOT .. '/core/server/Services/streaming/EntityGroupService.lua')
+    onClientHandlers = {}
     local service = dofile(ROOT .. '/core/server/Services/EntityStreamerService.lua')
     if not deferInit then service.init() end
     return service
@@ -258,6 +263,28 @@ test('updatePlayerChunks only changes tier after 2 consecutive ticks agree', fun
     -- second consecutive tick agreeing -- now it flips
     Streamer.updatePlayerChunks(fakePlayer(1), 250.0, 50.0, '3_0')
     eq(#Streamer.playerChunks[1].activeChunks, 1, 'two consecutive ticks downgrade to tier 3')
+end)
+
+test('position event reuses negative current chunk for streaming and look-ahead precache', function()
+    local Streamer = freshService({ entities = {} })
+    Streamer.globalBudgets = { ped = 0, object = 5, pickup = 5 }
+    Streamer.register('ped', { id = 100, x = 50.0, y = -150.0, z = 0.0, model = 'ped_model' })
+    Streamer.register('marker', { id = 101, x = -150.0, y = -150.0, z = 0.0, model = 'marker_model' })
+    Streamer.register('object', { id = 202, x = -250.0, y = -150.0, z = 0.0, model = 'lookahead_object' })
+
+    local handler = onClientHandlers['core:client:streamer-updatePosition']
+    assert_(handler, 'position event handler was not registered')
+    emitClientCalls = {}
+
+    handler(fakePlayer(7), -50.0, -150.0, 90.0)
+
+    eq(Streamer.playerChunks[7].currentChunk, '-1_-2', 'negative coordinates use floor-based chunking')
+    eq(#emitClientCalls, 2, 'event emits facing chunk add followed by precache')
+    eq(emitClientCalls[1].eventName, 'core:server:streamer-entityAdd')
+    eq(emitClientCalls[1].data.entityId, 'marker_101', 'heading 90 streams west-facing entity')
+    eq(emitClientCalls[2].eventName, 'core:server:streamer-precache')
+    eq(emitClientCalls[2].data.chunkKey, '-3_-2', 'heading 90 precaches the next west chunk')
+    eq(emitClientCalls[2].data.entities[1].entityId, 'object_202')
 end)
 
 test('chunkPlayerRefs increments when a chunk becomes active and decrements when unloaded', function()
