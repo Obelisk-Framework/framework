@@ -21,6 +21,7 @@ const makeAction = require('./commands/make-action');
 const makeInteraction = require('./commands/make-interaction');
 const makePolicy = require('./commands/make-policy');
 const registryGenerate = require('./commands/registry-generate');
+const makeWebAsset = require('./commands/make-web-asset');
 
 // CLI Version
 const VERSION = '1.0.0';
@@ -92,6 +93,33 @@ program
   .action(async (name) => {
     await makePolicy(name);
   });
+
+function addWebTargetOptions(command) {
+  return command
+    .option('--module <name>', 'create in an existing module')
+    .option('--plugin <name>', 'create in an existing plugin');
+}
+
+addWebTargetOptions(program
+  .command('make:page [name]')
+  .description('Create a Vue page and a lazy route contribution'))
+  .option('--path <path>', 'route path (defaults to /<module-or-plugin>/<target>/<page>)')
+  .action(async (name, options) => makeWebAsset('page', name, options));
+
+addWebTargetOptions(program
+  .command('make:component [name]')
+  .description('Create a Vue component'))
+  .action(async (name, options) => makeWebAsset('component', name, options));
+
+addWebTargetOptions(program
+  .command('make:element [name]')
+  .description('Create a Vue global element and lazy component'))
+  .action(async (name, options) => makeWebAsset('element', name, options));
+
+addWebTargetOptions(program
+  .command('make:store [name]')
+  .description('Create a shared Vue state store without an extra dependency'))
+  .action(async (name, options) => makeWebAsset('store', name, options));
 
 // Registry Generate Command
 program

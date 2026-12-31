@@ -18,14 +18,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y lua5.4
 
-      - name: Install web dependencies
-        run: npm ci --prefix web
+      - name: Install Node dependencies
+        run: |
+          npm ci --ignore-scripts
+          npm ci --prefix web
 
       - name: Run all tests
-        run: npm test
-
-      - name: Install CLI dependencies
-        run: npm install --ignore-scripts --no-package-lock
-
-      - name: Run CLI model generator tests
-        run: node tests/cli_model_generator_spec.js
+        run: |
+          npm test
+          npm run test:web-contributions
+          npm run test:cli:web
+          node tests/cli_model_generator_spec.js

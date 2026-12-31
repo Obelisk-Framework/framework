@@ -2,6 +2,7 @@ const inquirer = require('inquirer');
 const fs = require('fs-extra');
 const path = require('path');
 const chalk = require('chalk');
+const { getDirectories } = require('../utils');
 
 async function makeModel(name) {
   console.log(chalk.blue('\n🗄️  Obelisk Model Generator\n'));
@@ -131,15 +132,6 @@ return ${modelName}
   
   console.log(chalk.green(`\n✓ Model created successfully!`));
   console.log(chalk.gray(`\n  Location: ${filePath}\n`));
-}
-
-async function getDirectories(source) {
-  try {
-    const items = await fs.readdir(source, { withFileTypes: true });
-    return items.filter(item => item.isDirectory()).map(item => item.name);
-  } catch (error) {
-    return [];
-  }
 }
 
 module.exports = makeModel;
