@@ -43,27 +43,28 @@ async function main() {
 
     const read = (file) => fs.readFile(path.join(projectRoot, file), 'utf8');
     const action = await read('core/server/actions/Greet.lua');
-    assert.match(action, /return function\(player, data\)/);
+    assert.match(action, /ActionService\.register\('greet', function\(player, data\)/);
+    assert.match(action, /type\(player\.getSource\) ~= 'function'/);
     assert.match(action, /local source = player:getSource\(\)/);
-    assert.match(action, /NotificationService\.success\(player,/);
-    assert.match(action, /if not DoesEntityExist\(playerPed\) then[\s\S]*?\n\s+return\n/);
-    assert.doesNotMatch(action, /return false/);
+    assert.match(action, /if not source or source == 0 then[\s\S]*?return false, 'Invalid player source'/);
 
     const policy = await read('core/server/Policies/CanEnterPolicy.lua');
     assert.match(policy, /Validator\(player, resource, config\)/);
+    assert.match(policy, /type\(player\.getSource\) ~= 'function'/);
     assert.match(policy, /return false, 'Player not found'/);
 
     const moduleAction = await read('modules/Townhall/server/actions/Example.lua');
-    assert.match(moduleAction, /return function\(player, data\)/);
+    assert.match(moduleAction, /ActionService\.register\('module_townhall_example', function\(player, data\)/);
+    assert.match(moduleAction, /type\(player\.getSource\) ~= 'function'/);
     assert.match(moduleAction, /player:getSource\(\)/);
 
     const pluginAction = await read('plugins/Store/server/actions/ExampleAction.lua');
-    assert.match(pluginAction, /return function\(player, data\)/);
-    assert.match(pluginAction, /NotificationService\.success\(player,/);
+    assert.match(pluginAction, /ActionService\.register\('plugin_store_example', function\(player, data\)/);
+    assert.match(pluginAction, /type\(player\.getSource\) ~= 'function'/);
+    assert.match(pluginAction, /return true/);
 
     const pluginMain = await read('plugins/Store/server/main.lua');
-    assert.match(pluginMain, /function\(player, data\)/);
-    assert.match(pluginMain, /player:getSource\(\)/);
+    assert.doesNotMatch(pluginMain, /ActionService\.register/);
 
     const command = await read('plugins/Store/server/commands/ExampleCommand.lua');
     assert.match(command, /Obelisk\.registerCommand\('store', function\(player, args, rawCommand\)/);

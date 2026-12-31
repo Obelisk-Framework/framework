@@ -87,11 +87,15 @@ async function makePolicy(name) {
 --- @return boolean allowed
 --- @return string reason Optional denial reason
 local function ${details.policyId}Validator(player, resource, config)
-    if not player then
+    if not player or type(player.getSource) ~= 'function' then
         return false, 'Player not found'
     end
 
     local source = player:getSource()
+    if not source or source == 0 then
+        return false, 'Player not found'
+    end
+
     -- Get player information
     local playerPed = GetPlayerPed(source)
     

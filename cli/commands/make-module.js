@@ -102,7 +102,7 @@ Add usage instructions here.
     await fs.ensureDir(path.join(moduleDir, 'server', 'actions'));
     await fs.writeFile(
       path.join(moduleDir, 'server', 'actions', 'Example.lua'),
-      `-- Example action for ${moduleName}\nreturn function(player, data)\n    print('[${moduleName}] Example action triggered by player ' .. player:getSource())\nend\n`
+      `-- Example action for ${moduleName}\nActionService.register('module_${moduleName.toLowerCase()}_example', function(player, data)\n    if not player or type(player.getSource) ~= 'function' then return false, 'Player not found' end\n    local source = player:getSource()\n    print('[${moduleName}] Example action triggered by player ' .. tostring(source))\n    -- Add module action logic here.\n    return true\nend, { label = 'Example' })\n`
     );
   }
   
