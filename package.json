@@ -20,7 +20,12 @@
     "make:interaction": "node cli/index.js make:interaction",
     "make:policy": "node cli/index.js make:policy",
     "pretest": "npm run test:cli",
-    "test:cli": "node tests/cli_generators_spec.js && node tests/cli_player_contract_spec.js"
+    "test:cli": "node tests/cli_generators_spec.js && node tests/cli_player_contract_spec.js",
+    "make:page": "node cli/index.js make:page",
+    "make:component": "node cli/index.js make:component",
+    "make:element": "node cli/index.js make:element",
+    "make:store": "node cli/index.js make:store",
+    "test:cli:web": "node tests/cli_web_scaffolds_spec.js"
   },
   "dependencies": {
     "chalk": "^4.1.2",

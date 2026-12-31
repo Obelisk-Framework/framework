@@ -3,6 +3,8 @@ const fs = require('fs-extra');
 const path = require('path');
 const chalk = require('chalk');
 const { buildMigrationTimestamp, registerMigration } = require('../utils');
+const makeWebAsset = require('./make-web-asset');
+const generateClientLayout = require('./client-layout');
 
 async function makeModule(name) {
   console.log(chalk.blue('\n🔨 Obelisk Module Generator\n'));
@@ -44,19 +46,27 @@ async function makeModule(name) {
         { name: 'Interactions', value: 'interactions' },
         { name: 'Keybinds', value: 'keybinds' },
         { name: 'Policies', value: 'policies' },
-        { name: 'Vue Component', value: 'vue' },
-        { name: 'Client Services', value: 'client', checked: true },
+        { name: 'Vue UI Page', value: 'vue' },
+        { name: 'Client Actions', value: 'clientActions' },
+        { name: 'Client Commands', value: 'clientCommands' },
+        { name: 'Client Events', value: 'clientEvents' },
+        { name: 'Client NUI Callbacks', value: 'clientNui' },
+        { name: 'Client Services', value: 'clientServices', checked: true },
+        { name: 'Client Main', value: 'clientMain' },
         { name: 'Server Services', value: 'server', checked: true }
       ]
     }
   ]);
+
+  if (features.features.includes('vue')) {
+    makeWebAsset.assertTargetName(moduleName);
+  }
   
   console.log(chalk.cyan(`\n📦 Creating module: ${moduleName}...\n`));
   
   // Create module directory structure
   await fs.ensureDir(moduleDir);
   await fs.ensureDir(path.join(moduleDir, 'server'));
-  await fs.ensureDir(path.join(moduleDir, 'client'));
   await fs.ensureDir(path.join(moduleDir, 'shared'));
 
   // Create README
@@ -70,6 +80,9 @@ ${features.features.map(f => `- ${f}`).join('\n')}
 
 ## Installation
 This module loads as part of the \`core\` resource. Restart \`core\` (or the whole server) to pick up this module.
+
+## Client and web files
+Selected client files live under \`client/\`; the framework recursively loads Lua files there before client bootstrap. Vue pages use the shared framework web build and are registered by generated fragments under \`web/routes/\` or arrays in \`web/routes.js\`. Global overlays use generated fragments under \`web/globalElements/\` or arrays in \`web/globalElements.js\`. Add components, stores, and composables under \`web/components/\`, \`web/stores/\`, and \`web/composables/\`. No module-local web package is needed.
 
 ## Usage
 Add usage instructions here.
@@ -94,8 +107,13 @@ Add usage instructions here.
     await generateServerService(moduleDir, moduleName);
   }
   
-  if (features.features.includes('client')) {
-    await generateClientService(moduleDir, moduleName);
+  await generateClientLayout(moduleDir, moduleName, features.features, { namespace: 'module' });
+
+  if (features.features.includes('vue')) {
+    await makeWebAsset.createWebAsset({
+      kind: 'page', name: moduleName, targetType: 'module', targetName: moduleName,
+      root: process.cwd(),
+    });
   }
   
   if (features.features.includes('actions')) {
@@ -212,25 +230,6 @@ return ${moduleName}Service
   
   await fs.writeFile(path.join(moduleDir, 'server', 'services', `${moduleName}Service.lua`), serviceContent);
   console.log(chalk.gray(`  ✓ Created server service for ${moduleName}`));
-}
-
-async function generateClientService(moduleDir, moduleName) {
-  await fs.ensureDir(path.join(moduleDir, 'client', 'services'));
-  
-  const serviceContent = `--- ${moduleName}Service - Client-side logic
-${moduleName}Service = {}
-
-function ${moduleName}Service.initialize()
-    print('[${moduleName}Service] Initialized')
-end
-
---- Add your client methods here
-
-return ${moduleName}Service
-`;
-  
-  await fs.writeFile(path.join(moduleDir, 'client', 'services', `${moduleName}Service.lua`), serviceContent);
-  console.log(chalk.gray(`  ✓ Created client service for ${moduleName}`));
 }
 
 module.exports = makeModule;
