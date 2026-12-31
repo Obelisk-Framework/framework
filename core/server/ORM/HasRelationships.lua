@@ -357,6 +357,19 @@ local function pluckAttributes(instances, getValue)
     return values
 end
 
+--- Normalize relationship IDs returned by different SQL drivers. Some drivers
+--- return integer columns as numbers while bound values may remain strings;
+--- canonical decimal integers should still identify the same row. Leading-zero
+--- strings stay distinct because databases may treat them as string keys.
+local function relationIdentityKey(value)
+    if type(value) == 'number' then
+        return tostring(math.tointeger(value) or value)
+    end
+    return value
+end
+
+local PIVOT_OWNER_KEY = '__obelisk_pivot_owner_key'
+
 --- Shared by the hasOne and hasMany strategies below -- identical batching,
 --- differing only in whether each instance gets the first match or all of
 --- them.
@@ -374,12 +387,12 @@ local function eagerLoadHasOneOrMany(segment, relation, related, instances, sing
         or {}
     local byForeign = {}
     for _, row in ipairs(rows) do
-        local fk = row.attributes[relation.foreignKey]
+        local fk = relationIdentityKey(row.attributes[relation.foreignKey])
         byForeign[fk] = byForeign[fk] or {}
         table.insert(byForeign[fk], row)
     end
     for _, inst in ipairs(instances) do
-        local matches = byForeign[inst.attributes[relation.localKey]] or {}
+        local matches = byForeign[relationIdentityKey(inst.attributes[relation.localKey])] or {}
         local value = matches
         if single then value = matches[1] end
         inst.relations[segment] = value
@@ -409,10 +422,10 @@ local function eagerLoadMorphOneOrMany(segment, relation, related, instances, si
     if single then
         local byOwnerId = {}
         for _, row in ipairs(rows) do
-            byOwnerId[row.attributes[relation.ownerIdKey]] = row
+            byOwnerId[relationIdentityKey(row.attributes[relation.ownerIdKey])] = row
         end
         for _, inst in ipairs(instances) do
-            inst.relations[segment] = byOwnerId[inst.attributes[relation.localKey]]
+            inst.relations[segment] = byOwnerId[relationIdentityKey(inst.attributes[relation.localKey])]
             inst.__loaded[segment] = true
         end
     else
@@ -420,13 +433,13 @@ local function eagerLoadMorphOneOrMany(segment, relation, related, instances, si
         for _, inst in ipairs(instances) do
             inst.relations[segment] = {}
             inst.__loaded[segment] = true
-            local localValue = inst.attributes[relation.localKey]
+            local localValue = relationIdentityKey(inst.attributes[relation.localKey])
             if localValue ~= nil then
                 byOwnerId[localValue] = inst
             end
         end
         for _, row in ipairs(rows) do
-            local owner = byOwnerId[row.attributes[relation.ownerIdKey]]
+            local owner = byOwnerId[relationIdentityKey(row.attributes[relation.ownerIdKey])]
             if owner then
                 table.insert(owner.relations[segment], row)
             end
@@ -464,10 +477,10 @@ local EAGER_LOAD_STRATEGIES = {
                 or {}
             local byOwner = {}
             for _, row in ipairs(rows) do
-                byOwner[row.attributes[relation.ownerKey]] = row
+                byOwner[relationIdentityKey(row.attributes[relation.ownerKey])] = row
             end
             for _, inst in ipairs(instances) do
-                inst.relations[segment] = byOwner[inst.attributes[relation.foreignKey]]
+                inst.relations[segment] = byOwner[relationIdentityKey(inst.attributes[relation.foreignKey])]
                 inst.__loaded[segment] = true
             end
         end,
@@ -478,13 +491,14 @@ local EAGER_LOAD_STRATEGIES = {
             local localIds = pluckAttributes(instances, function(inst)
                 return inst.attributes[inst.primaryKey]
             end)
-            -- Grouping by owning instance requires the pivot's foreign key in the
-            -- selected columns; select it explicitly alongside the related row so
-            -- each returned row can be attributed back to the right instance(s)
-            -- instead of being handed to every instance indiscriminately.
+            -- Keep the pivot grouping key separate from related model attributes.
+            -- Selecting it under its column name can overwrite a real related
+            -- column with the same name and makes later model writes include it.
             local pivotFkColumn = relation.pivotTable .. '.' .. relation.foreignPivotKey
             local rows = #localIds > 0 and related:newQuery()
-                :select({related.table .. '.*', pivotFkColumn})
+                :selectRaw(QueryBuilder.quoteIdentifier(related.table .. '.*') .. ', ' ..
+                    QueryBuilder.quoteIdentifier(pivotFkColumn) .. ' AS ' ..
+                    QueryBuilder.quoteIdentifier(PIVOT_OWNER_KEY))
                 :join(relation.pivotTable,
                       related.table .. '.' .. related.primaryKey,
                       '=',
@@ -497,7 +511,7 @@ local EAGER_LOAD_STRATEGIES = {
                 inst.__loaded[segment] = true
                 local localId = inst.attributes[inst.primaryKey]
                 if localId ~= nil then
-                    byOwner[localId] = inst
+                    byOwner[relationIdentityKey(localId)] = inst
                 end
             end
             -- Intern one shared model instance per unique related primary key.
@@ -509,13 +523,18 @@ local EAGER_LOAD_STRATEGIES = {
             -- belongsTo already provide via their byForeign/byOwner tables.
             local byRelatedId = {}
             for _, row in ipairs(rows) do
-                local owner = byOwner[row.attributes[relation.foreignPivotKey]]
+                local ownerKey = relationIdentityKey(row.attributes[PIVOT_OWNER_KEY])
+                row.attributes[PIVOT_OWNER_KEY] = nil
+                row.original[PIVOT_OWNER_KEY] = nil
+
+                local owner = ownerKey and byOwner[ownerKey]
                 if owner then
                     local relatedId = row.attributes[row.primaryKey]
-                    local shared = byRelatedId[relatedId]
+                    local relatedKey = relationIdentityKey(relatedId)
+                    local shared = byRelatedId[relatedKey]
                     if not shared then
                         shared = row
-                        byRelatedId[relatedId] = shared
+                        byRelatedId[relatedKey] = shared
                     end
                     table.insert(owner.relations[segment], shared)
                 end
@@ -559,13 +578,14 @@ local EAGER_LOAD_STRATEGIES = {
                     if #ids > 0 then
                         local rows = model:newQuery():whereIn(model.primaryKey, ids):get()
                         for _, row in ipairs(rows) do
-                            byId[row.attributes[model.primaryKey]] = row
+                            byId[relationIdentityKey(row.attributes[model.primaryKey])] = row
                         end
                     end
                 end
                 for _, inst in ipairs(group) do
                     local ownerId = inst.attributes[relation.ownerIdKey]
-                    inst.relations[segment] = model and ownerId ~= nil and byId[ownerId] or nil
+                    inst.relations[segment] = model and ownerId ~= nil
+                        and byId[relationIdentityKey(ownerId)] or nil
                     inst.__loaded[segment] = true
                 end
             end
@@ -612,8 +632,9 @@ function BaseModel:eagerLoad(instances, path)
             for _, relInst in ipairs(relList) do
                 if relInst then
                     local id = relInst.attributes[relInst.primaryKey]
-                    if not seenIds[id] then
-                        seenIds[id] = true
+                    local identity = relationIdentityKey(id)
+                    if not seenIds[identity] then
+                        seenIds[identity] = true
                         table.insert(nextLevelInstances, relInst)
                     end
                 end
