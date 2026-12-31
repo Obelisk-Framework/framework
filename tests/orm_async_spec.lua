@@ -235,6 +235,70 @@ for _, kind in ipairs({ 'hasOne', 'hasMany', 'belongsTo', 'belongsToMany', 'morp
     end)
 end
 
+test('named pivot callbacks snapshot owners, IDs and metadata before async work starts', function()
+    local Post, Tag = BaseModel:extend('posts'), BaseModel:extend('tags')
+    function Post.relations:tags() return self:belongsToMany(Tag, 'post_tags', 'post_id', 'tag_id') end
+    local post = Post.new({id = 7})
+
+    local insertBatch, deletes, callbacks = nil, {}, {}
+    local originalCommit, originalExecute = Database.commitTransaction, Database.executeQuery
+    Database.commitTransaction = function(statements)
+        insertBatch = statements
+        return true, 'committed'
+    end
+    Database.executeQuery = function(sql, params)
+        deletes[#deletes + 1] = {sql = sql, params = params}
+        return {affectedRows = sql:find('`tag_id`', 1, true) and 2 or 3}
+    end
+
+    local attachIds, pivotData = {4, 5}, {role = 'featured'}
+    post:attach('tags', attachIds, pivotData, function(value) callbacks[#callbacks + 1] = value end)
+    eq(#threads, 1)
+    post.attributes.id = 99
+    attachIds[1], pivotData.role = 8, 'changed'
+
+    post.attributes.id = 7
+    local detachIds = {4, 5}
+    post:detach('tags', detachIds, function(value) callbacks[#callbacks + 1] = value end)
+    eq(#threads, 2)
+    post.attributes.id = 99
+    detachIds[1] = 8
+
+    post.attributes.id = 7
+    post:detach('tags', nil, function(value) callbacks[#callbacks + 1] = value end)
+    eq(#threads, 3)
+    post.attributes.id = 99
+
+    local ok, err = pcall(finish)
+    Database.commitTransaction, Database.executeQuery = originalCommit, originalExecute
+    assert(ok, err)
+
+    local function pivotValues(statement)
+        local names, values = {}, {}
+        for column in statement.query:match('`post_tags` %((.-)%) VALUES'):gmatch('`([^`]+)`') do
+            names[#names + 1] = column
+        end
+        for index, column in ipairs(names) do values[column] = statement.params[index] end
+        return values
+    end
+    eq(#insertBatch, 2)
+    for index, expectedId in ipairs({4, 5}) do
+        local values = pivotValues(insertBatch[index])
+        eq(values.post_id, 7)
+        eq(values.tag_id, expectedId)
+        eq(values.role, 'featured')
+    end
+    eq(#deletes, 2)
+    eq(deletes[1].params[1], 7, 'scheduled detach keeps the captured parent ID')
+    eq(deletes[1].params[2], 4, 'scheduled detach keeps the first normalized ID')
+    eq(deletes[1].params[3], 5, 'scheduled detach keeps the second normalized ID')
+    eq(deletes[2].params[1], 7, 'detach-all keeps the captured parent ID')
+    eq(#deletes[2].params, 1, 'detach-all has no related ID filters')
+    eq(callbacks[1], true)
+    eq(callbacks[2], 2)
+    eq(callbacks[3], 3)
+end)
+
 test('nil relations are cached and unsaved deletion completes immediately', function()
     local Owner, Related = BaseModel:extend('owners'), BaseModel:extend('related')
     function Owner.relations:related() return self:hasOne(Related, 'owner_id') end

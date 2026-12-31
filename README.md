@@ -233,7 +233,7 @@ roles:detach(4) -- omit the ID to detach every role from this character
 local ok, outcome = roles:sync({ 4, 7 }) -- keeps metadata on existing pivot rows
 ```
 
-`attach({ ... })` and `sync({ ... })` deduplicate repeated IDs. `detach({})` does nothing, while `sync({})` clears the relation. Multi-ID attach and sync use `Database.transaction`, so they require a connector with native transaction support. Pivot inserts write the relationship keys plus any explicit pivot data; timestamp columns with `CURRENT_TIMESTAMP` defaults are supplied by the database.
+`attach({ ... })` and `sync({ ... })` deduplicate repeated IDs. `detach({})` does nothing, while `sync({})` clears the relation. A scalar `attach(id)` outside a transaction returns the database insert ID. An array attach always uses `Database.transaction` and returns its success/outcome pair, even when deduplication leaves one ID. Array attach and sync require a connector with native transaction support. Inside an existing transaction, either attach form returns `nil, 'deferred'`. Pivot inserts write the relationship keys plus any explicit pivot data; timestamp columns with `CURRENT_TIMESTAMP` defaults are supplied by the database.
 
 ### Actions and interactions
 

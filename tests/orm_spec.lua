@@ -1618,6 +1618,41 @@ test('relation definitions stay bare while runtime relation queries remain chain
     eqList(captured.params, {7, true})
 end)
 
+test('Relation:first/count leave cached query state intact after a read error', function()
+    local Owner, Child = BaseModel:extend('owners'), BaseModel:extend('children')
+    function Owner.relations:children() return self:hasMany(Child, 'owner_id') end
+
+    local original = Database.query
+    local function assertRetry(methodName)
+        local sqls = {}
+        Database.query = function(sql)
+            sqls[#sqls + 1] = sql
+            if #sqls == 1 then error('injected one-time relation read failure') end
+            return {{id = 9, owner_id = 7}}
+        end
+
+        local relation = Owner.new({id = 7}):relation('children')
+        local methodOk = pcall(function() return relation[methodName](relation) end)
+        local getOk, rows = pcall(function() return relation:get() end)
+        Database.query = original
+
+        falsy(methodOk, methodName .. ' should surface the original read error')
+        truthy(getOk, 'get should succeed after the one-time connector failure')
+        eq(#rows, 1)
+        eq(#sqls, 2, 'retry issues one normal read')
+        truthy(sqls[1]:find('LIMIT 1', 1, true), methodName .. ' first query should limit to one row')
+        if methodName == 'count' then
+            truthy(sqls[1]:find('COUNT(*)', 1, true), 'count should select the aggregate')
+        end
+        falsy(sqls[2]:find('COUNT(*)', 1, true), 'retry should select related rows, not the count')
+        falsy(sqls[2]:find('LIMIT 1', 1, true), 'retry should not inherit first/count limit state')
+    end
+
+    assertRetry('first')
+    assertRetry('count')
+    Database.query = original
+end)
+
 test('BaseModel.relations: old-style (function directly on the model) relations still work via :with()', function()
     -- Backward compatibility: `function Model:xRelation() return
     -- self:hasOne(...) end` (not registered via `Model.relations`) must
@@ -3727,6 +3762,41 @@ test('belongsToMany attach: array inserts are deduplicated, scoped, and atomic',
     eq(failed, false, 'transaction failure is returned')
     eq(reason, 'rolled_back')
     eq(post.relations.tags[1], 'keep on failure', 'failed attach keeps cached data')
+end)
+
+test('belongsToMany attach: one-ID arrays transact while scalar inserts return the insert ID', function()
+    local Post, Tag = BaseModel:extend('posts'), BaseModel:extend('tags')
+    function Post:tags() return self:belongsToMany(Tag, 'post_tags', 'post_id', 'tag_id') end
+    local post = Post.new({id = 7})
+
+    local batches, commitCalls, insertCalls = {}, 0, 0
+    local originalCommit, originalInsert = Database.commitTransaction, Database.insert
+    Database.commitTransaction = function(statements)
+        commitCalls = commitCalls + 1
+        batches[#batches + 1] = statements
+        return true, 'committed'
+    end
+    Database.insert = function() insertCalls = insertCalls + 1; return 81 end
+
+    local arrayResult, arrayOutcome = post:tags():attach({4, 4.0})
+    local scalarResult, scalarOutcome = post:tags():attach(5)
+    local outerResult, outerStatus
+    local transactionOk = Database.transaction(function()
+        outerResult, outerStatus = post:tags():attach({6, 6.0})
+    end)
+
+    Database.commitTransaction, Database.insert = originalCommit, originalInsert
+    eq(arrayResult, true, 'an array attach reports transaction success after deduplication')
+    eq(arrayOutcome, 'committed')
+    eq(#batches[1], 1, 'the one unique array ID is staged in a transaction')
+    eq(transactionOk, true, 'outer transaction commits normally')
+    eq(outerResult, nil, 'one-ID array attach defers inside the outer transaction')
+    eq(outerStatus, 'deferred')
+    eq(#batches[2], 1, 'outer transaction stages the one-ID array write without nesting')
+    eq(commitCalls, 2, 'outside and outer array attaches each commit once')
+    eq(insertCalls, 1, 'only the scalar attach uses the direct insert path')
+    eq(scalarResult, 81, 'scalar attach preserves the inserted ID return value')
+    eq(scalarOutcome, nil, 'scalar attach has no transaction outcome')
 end)
 
 test('legacy named pivot callbacks remain scoped and empty detach is a no-op', function()
