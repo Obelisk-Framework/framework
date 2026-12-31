@@ -7,7 +7,7 @@ return {
         Schema.create('permissions', function(table)
             table:id()
             table:string('owner_type', 50)
-            table:integer('owner_id')
+            table:uuid('owner_id')
             table:string('permission_key', 150)
             table:timestamps()
 

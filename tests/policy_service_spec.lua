@@ -14,6 +14,22 @@ dofile(ROOT .. '/core/server/ORM/QueryBuilder.lua')
 dofile(ROOT .. '/core/server/ORM/BaseModel.lua')
 dofile(ROOT .. '/core/server/Models/ActionPolicy.lua')
 dofile(ROOT .. '/core/server/Models/InteractionPolicy.lua')
+
+local actionUuids, nextActionUuid = {}, 1
+local function uuid(n)
+    return ('018f3e27-3b4c-7abc-8def-%012x'):format(n)
+end
+_G.ActionService = {
+    resolve = function(reference)
+        if UUID.isValid(reference) then return {id = reference} end
+        if type(reference) ~= 'string' then return nil end
+        if not actionUuids[reference] then
+            actionUuids[reference] = uuid(nextActionUuid)
+            nextActionUuid = nextActionUuid + 1
+        end
+        return {id = actionUuids[reference], name = reference}
+    end,
+}
 dofile(ROOT .. '/core/server/Services/PolicyService.lua')
 
 local makeFakeQueryBuilderModule = dofile(scriptDir .. 'support/fake_query_builder.lua')
@@ -44,12 +60,16 @@ local function withFakeDb(fn)
     QueryBuilder = makeFakeQueryBuilderModule(tables)
 
     local originalRegistry = PolicyService.registry
+    local originalActionUuids, originalNextActionUuid = actionUuids, nextActionUuid
+    actionUuids, nextActionUuid = {}, 1
     PolicyService.registry = {}
 
     local ok, err = pcall(fn, tables)
 
     QueryBuilder = original
     PolicyService.registry = originalRegistry
+    actionUuids = originalActionUuids
+    nextActionUuid = originalNextActionUuid
     if not ok then error(err, 2) end
 end
 
@@ -67,7 +87,7 @@ test('attach: inserts one action_policy row on first attach', function()
         local ok = PolicyService.attach('action', 'refill_shops', 'is_admin', { level = 2 })
         truthy(ok)
         eq(#tables.action_policy, 1)
-        eq(tables.action_policy[1].action_id, 'refill_shops')
+        eq(tables.action_policy[1].action_id, actionUuids.refill_shops)
         eq(tables.action_policy[1].policy_id, 'is_admin')
     end)
 end)
@@ -88,10 +108,11 @@ end)
 test('attach: interaction resource type writes to interaction_policy, not action_policy', function()
     withFakeDb(function(tables)
         PolicyService.register('within_distance', function() return true end)
-        PolicyService.attach('interaction', 42, 'within_distance', { range = 3 })
+        local interactionId = uuid(42)
+        PolicyService.attach('interaction', interactionId, 'within_distance', { range = 3 })
         eq(tables.action_policy, nil)
         eq(#tables.interaction_policy, 1)
-        eq(tables.interaction_policy[1].interaction_id, 42)
+        eq(tables.interaction_policy[1].interaction_id, interactionId)
     end)
 end)
 
@@ -154,7 +175,7 @@ test('detach: no policyId removes every attachment for that resource', function(
         PolicyService.detach('action', 'refill_shops')
 
         eq(#tables.action_policy, 1)
-        eq(tables.action_policy[1].action_id, 'other_action')
+        eq(tables.action_policy[1].action_id, actionUuids.other_action)
     end)
 end)
 

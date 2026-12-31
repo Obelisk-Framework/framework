@@ -11,7 +11,7 @@ return {
         Schema.create('keybinds', function(table)
             table:id()
             table:string('key_code', 50)
-            table:integer('action_id'):nullable()
+            table:uuid('action_id'):nullable()
             table:json('data'):nullable()
             table:boolean('is_global'):default(0):nullable()
             table:string('player_identifier', 100):nullable()

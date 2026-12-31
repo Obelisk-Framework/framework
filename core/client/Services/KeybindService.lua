@@ -42,7 +42,11 @@ function KeybindService.checkKeyPress(keyName)
     if not actionIds then return end
 
     for _, actionId in ipairs(actionIds) do
-        Obelisk.emitServer('core:client:keybinds-pressed', actionId)
+        local data
+        if actionId == 'use_interaction' and InteractionService and InteractionService.closestInteraction then
+            data = { interactionId = InteractionService.closestInteraction.id }
+        end
+        Obelisk.emitServer('core:client:keybinds-pressed', actionId, data)
     end
 end
 

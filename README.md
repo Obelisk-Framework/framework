@@ -61,6 +61,14 @@ The [installation guide](https://obelisk-framework.github.io/docs/guide/installa
 
 For framework concepts, see the [ORM guide](https://obelisk-framework.github.io/docs/concepts/orm.html) and [modules and plugins guide](https://obelisk-framework.github.io/docs/concepts/modules-and-plugins.html).
 
+## Identity model
+
+Fresh installs use application-generated UUIDv7 primary keys and matching foreign keys. Action names remain stable string business keys. `ActionService.resolve` and `ActionService.execute` accept an action name or its UUID.
+
+`InteractionService.create(data)` returns an interaction whose UUID is also its runtime ID. Omit `data.id` for an ephemeral interaction. Pass a persisted interaction row UUID as `data.id` to use that same ID for policy checks and runtime lookup. One persisted row represents one interaction.
+
+This schema contract is for fresh installs. Existing databases need an explicit data migration before upgrading; this change does not migrate their IDs.
+
 ## Client/server event migration
 
 Secure wrappers now use stable event names instead of rotating HMAC names. Restart the bundled resource on the server and clients together; old rotating-name clients cannot communicate with the stable-name server. Plugins using wrapper signatures need no code changes, while plugins using derived names or the old handshake must migrate.

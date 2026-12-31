@@ -61,7 +61,7 @@ end
 --- @param playerId number
 --- @param zone string e.g. 'thorax', 'hand_r', 'lower_leg_l'
 --- @param woundType string 'bullet'|'stab'|'blunt'|'burn'
---- @return number injury id
+--- @return string injury UUID
 function InjuryService.addInjury(playerId, zone, woundType)
     local b = InjuryService.getBinding(playerId)
     local now = Database.now()
@@ -93,7 +93,7 @@ function InjuryService.addInjury(playerId, zone, woundType)
 end
 
 --- @param playerId number
---- @param injuryId number
+--- @param injuryId string UUID
 function InjuryService.treatInjury(playerId, injuryId)
     PlayerInjury:where('id', injuryId)
         :update({ treated_at = Database.now() })
@@ -112,7 +112,7 @@ end
 
 --- @param playerId number
 --- @param illnessType string
---- @return number illness id
+--- @return string illness UUID
 function InjuryService.addIllness(playerId, illnessType)
     local b = InjuryService.getBinding(playerId)
     local id = PlayerIllness:newQuery():insert({
@@ -129,7 +129,7 @@ function InjuryService.addIllness(playerId, illnessType)
 end
 
 --- @param playerId number
---- @param illnessId number
+--- @param illnessId string UUID
 --- @param stage string 'incubating'|'active'|'severe'|'lethal'
 function InjuryService.progressIllness(playerId, illnessId, stage)
     PlayerIllness:where('id', illnessId):update({ stage = stage })
@@ -138,7 +138,7 @@ function InjuryService.progressIllness(playerId, illnessId, stage)
 end
 
 --- @param playerId number
---- @param illnessId number
+--- @param illnessId string UUID
 function InjuryService.treatIllness(playerId, illnessId)
     PlayerIllness:where('id', illnessId)
         :update({ treated_at = Database.now() })

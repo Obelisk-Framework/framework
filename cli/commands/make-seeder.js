@@ -79,7 +79,7 @@ return {
         }
         
         for _, item in ipairs(data) do
-            Database.insertSync(
+            Database.insert(
                 'INSERT INTO your_table (name, value, created_at, updated_at) VALUES (?, ?, ?, ?)',
                 {item.name, item.value, os.time(), os.time()}
             )

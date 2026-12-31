@@ -13,6 +13,7 @@
 ---   renameColumnSQL(tableName, from, to) -> string
 ---   renameTableSQL(from, to) -> string
 ---   insertReturningClause(primaryKey) -> string
+---   primaryKeyColumns() -> table[] {table_name, column_name, data_type, character_maximum_length}
 --- `q` passed into the index helpers is always that dialect's own quoteIdentifier.
 Dialects = {}
 

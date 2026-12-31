@@ -25,6 +25,23 @@ local function resolveResourceModel(resourceType)
     return entry.model, entry.idColumn
 end
 
+--- Resolve the UUID stored by a policy pivot while preserving action names as
+--- the public policy resource identifier.
+local function resolveResourceId(resourceType, resourceId)
+    if type(resourceId) ~= 'string' then return nil end
+    if resourceType == 'action' then
+        if UUID.isValid(resourceId) then return resourceId end
+        local action = ActionService.resolve(resourceId)
+        if action and action.id then return action.id end
+        local row = Action:where('name', resourceId):first()
+        return row and row.id or nil
+    end
+    if resourceType == 'interaction' and UUID.isValid(resourceId) then
+        return resourceId
+    end
+    return nil
+end
+
 --- Register a policy validator
 --- @param policyId string Unique policy identifier
 --- @param validator function function(player, resource, config) return boolean, reason
@@ -55,9 +72,14 @@ function PolicyService.attach(resourceType, resourceId, policyId, config)
     end
     
     local model, idColumn = resolveResourceModel(resourceType)
+    local storageId = resolveResourceId(resourceType, resourceId)
+    if not storageId then
+        print('[PolicyService] Error: resource not found: ' .. resourceType .. '#' .. tostring(resourceId))
+        return false
+    end
 
     -- Check if already attached
-    local existing = model:where(idColumn, resourceId):where('policy_id', policyId):first()
+    local existing = model:where(idColumn, storageId):where('policy_id', policyId):first()
 
     if existing then
         existing:set('data', config or {})
@@ -65,7 +87,7 @@ function PolicyService.attach(resourceType, resourceId, policyId, config)
         print('[PolicyService] Updated policy ' .. policyId .. ' for ' .. resourceType .. '#' .. tostring(resourceId))
     else
         model:create({
-            [idColumn] = resourceId,
+            [idColumn] = storageId,
             policy_id = policyId,
             data = config or {},
         })
@@ -81,14 +103,16 @@ end
 --- @param policyId string Optional, detaches all if nil
 function PolicyService.detach(resourceType, resourceId, policyId)
     local model, idColumn = resolveResourceModel(resourceType)
+    local storageId = resolveResourceId(resourceType, resourceId)
+    if not storageId then return end
 
     if policyId then
         -- Remove specific policy
-        model:where(idColumn, resourceId):where('policy_id', policyId):delete()
+        model:where(idColumn, storageId):where('policy_id', policyId):delete()
         print('[PolicyService] Detached policy ' .. policyId .. ' from ' .. resourceType .. '#' .. tostring(resourceId))
     else
         -- Remove all policies
-        model:where(idColumn, resourceId):delete()
+        model:where(idColumn, storageId):delete()
         print('[PolicyService] Detached all policies from ' .. resourceType .. '#' .. tostring(resourceId))
     end
 end
@@ -99,8 +123,10 @@ end
 --- @return table Array of {policyId, config}
 function PolicyService.getPolicies(resourceType, resourceId)
     local model, idColumn = resolveResourceModel(resourceType)
+    local storageId = resolveResourceId(resourceType, resourceId)
+    if not storageId then return {} end
 
-    local rows = model:where(idColumn, resourceId):get()
+    local rows = model:where(idColumn, storageId):get()
 
     local policies = {}
     for _, row in ipairs(rows) do

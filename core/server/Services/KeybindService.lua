@@ -7,12 +7,14 @@
 KeybindService = {}
 
 local VALID_SCOPES = { account = true, character = true }
+local syncRefreshScheduled = false
 
 --- @param actionId string
---- @param accountId number|nil
---- @param characterId number|nil
+--- @param accountId string|nil UUID
+--- @param characterId string|nil UUID
 --- @return string|nil key
 function KeybindService.resolve(actionId, accountId, characterId)
+    if not ActionService.isAvailable(actionId) then return nil end
     local action = ActionService.get(actionId)
     local key = action and action.options and action.options.default_key or nil
 
@@ -29,8 +31,8 @@ function KeybindService.resolve(actionId, accountId, characterId)
     return key
 end
 
---- @param accountId number|nil
---- @param characterId number|nil
+--- @param accountId string|nil UUID
+--- @param characterId string|nil UUID
 --- @return table {actionId -> key}
 function KeybindService.resolveAll(accountId, characterId)
     local resolved = {}
@@ -41,18 +43,21 @@ function KeybindService.resolveAll(accountId, characterId)
 end
 
 --- @param scope string 'account'|'character'
---- @param ownerId number
+--- @param ownerId string UUID
 --- @param actionId string
 --- @param key string
 function KeybindService.setOverride(scope, ownerId, actionId, key)
     if not VALID_SCOPES[scope] then
         error('KeybindService.setOverride: invalid scope "' .. tostring(scope) .. '"')
     end
+    if not ActionService.isAvailable(actionId) then
+        error('KeybindService.setOverride: unavailable action "' .. tostring(actionId) .. '"')
+    end
     PreferenceService.set(scope, ownerId, 'keybind:' .. actionId, key)
 end
 
 --- @param scope string 'account'|'character'
---- @param ownerId number
+--- @param ownerId string UUID
 --- @param actionId string
 function KeybindService.clearOverride(scope, ownerId, actionId)
     if not VALID_SCOPES[scope] then
@@ -65,7 +70,7 @@ end
 --- CharacterService are optional modules, so a core-only server (or one
 --- mid-boot before they've loaded) still resolves default-only keybinds.
 --- @param source number
---- @return number|nil accountId, number|nil characterId
+--- @return string|nil accountId, string|nil characterId
 local function resolveIdsForSource(source)
     local accountId = AccountService and AccountService.getAccountId(source) or nil
     local characterId = CharacterService and CharacterService.getActiveCharacterId(source) or nil
@@ -83,12 +88,17 @@ end
 --- Client pressed a key already known (client-side) to map to this action.
 --- @param player Player
 --- @param actionId string
-function KeybindService.handlePress(player, actionId)
-    if not ActionService.exists(actionId) then
-        print('[KeybindService] Error: Action not found: ' .. tostring(actionId))
+--- @param data table|nil
+function KeybindService.handlePress(player, actionId, data)
+    if not ActionService.isAvailable(actionId) then
+        print('[KeybindService] Error: Action unavailable: ' .. tostring(actionId))
         return
     end
-    ActionService.execute(player, actionId, {})
+    local actionData = {}
+    if actionId == 'use_interaction' and type(data) == 'table' and type(data.interactionId) == 'string' then
+        actionData.interactionId = data.interactionId
+    end
+    ActionService.execute(player, actionId, actionData)
 end
 
 --- Net event: Client requests keybind sync
@@ -97,8 +107,18 @@ Obelisk.onClient('core:client:keybinds-requestSync', function(player)
 end)
 
 --- Net event: Client pressed a keybind
-Obelisk.onClient('core:client:keybinds-pressed', function(player, actionId)
-    KeybindService.handlePress(player, actionId)
+Obelisk.onClient('core:client:keybinds-pressed', function(player, actionId, data)
+    if type(actionId) ~= 'string' then return end
+    KeybindService.handlePress(player, actionId, data)
+end)
+
+Obelisk.on('core:server:action-availability-changed', function()
+    if syncRefreshScheduled then return end
+    syncRefreshScheduled = true
+    SetTimeout(0, function()
+        syncRefreshScheduled = false
+        Obelisk.emitClient('core:server:keybinds-requestSync', -1)
+    end)
 end)
 
 --- On player connect, sync keybinds

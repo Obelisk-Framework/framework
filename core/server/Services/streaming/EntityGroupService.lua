@@ -1,12 +1,14 @@
 --- Group-scoped entity registry and targeted delivery.
 EntityGroupService = {}
 EntityGroupService.groups = {} -- {groupKey: {entityType: {entityId: record}}}
+EntityGroupService.groupEntityOwners = {} -- {entityId: {groupKey, entityType}}
 
 --- Clear persisted group entities while preserving the registry table.
 function EntityGroupService.clear()
     for groupKey in pairs(EntityGroupService.groups) do
         EntityGroupService.groups[groupKey] = nil
     end
+    EntityGroupService.groupEntityOwners = {}
 end
 
 --- Register an entity outside spatial chunks and optionally notify recipients.
@@ -15,19 +17,37 @@ end
 --- @param entityData table same shape `EntityStreamerService.register` accepts
 --- @param targetSources number[]|nil numeric player sources to notify
 --- @param buildEntityRecord function shared entity record builder
---- @return string namespaced entity id
+--- @return string UUID entity id
 function EntityGroupService.registerGroupEntity(groupKey, entityType, entityData, targetSources, buildEntityRecord)
     local entityId
     if entityData.id ~= nil then
-        entityId = groupKey .. ':' .. entityType .. '_' .. tostring(entityData.id)
+        if not UUID.isValid(entityData.id) then
+            print('[EntityGroupService] Invalid persisted entity UUID: ' .. tostring(entityData.id))
+            return nil
+        end
+        entityId = entityData.id
     else
-        entityId = groupKey .. ':' .. entityType .. '_' .. os.time() .. '_' .. math.random(1000, 9999)
+        entityId = UUID.generate()
+    end
+
+    local existingOwner = EntityGroupService.groupEntityOwners[entityId]
+    if existingOwner and (existingOwner.groupKey ~= groupKey or existingOwner.entityType ~= entityType) then
+        print('[EntityGroupService] Entity UUID already belongs to another group: ' .. entityId)
+        return nil
+    end
+    for _, byId in pairs(EntityStreamerService.entities) do
+        if byId[entityId] then
+            print('[EntityGroupService] Entity UUID already belongs to a spatial entity: ' .. entityId)
+            return nil
+        end
     end
 
     local record = buildEntityRecord(entityType, entityData, entityId)
+    record.groupKey = groupKey
     EntityGroupService.groups[groupKey] = EntityGroupService.groups[groupKey] or {}
     EntityGroupService.groups[groupKey][entityType] = EntityGroupService.groups[groupKey][entityType] or {}
     EntityGroupService.groups[groupKey][entityType][entityId] = record
+    EntityGroupService.groupEntityOwners[entityId] = { groupKey = groupKey, entityType = entityType }
 
     for _, target in ipairs(targetSources or {}) do
         Obelisk.emitClient('core:server:streamer-entityAdd', target, {
@@ -38,24 +58,29 @@ function EntityGroupService.registerGroupEntity(groupKey, entityType, entityData
     return entityId
 end
 
---- Remove a group entity by its bare `entityType_id` and optionally notify recipients.
+--- Remove a group entity by UUID and optionally notify recipients.
 --- @param groupKey string
 --- @param entityType string
---- @param entityId string bare id, not the stored group-prefixed id
+--- @param entityId string UUID
 --- @param targetSources number[]|nil numeric player sources to notify
+--- @return boolean removed
 function EntityGroupService.unregisterGroupEntity(groupKey, entityType, entityId, targetSources)
-    local namespacedId = groupKey .. ':' .. entityId
-
     local group = EntityGroupService.groups[groupKey]
-    if group and group[entityType] then
-        group[entityType][namespacedId] = nil
+    local records = group and group[entityType]
+    if not records or not records[entityId] then return false end
+    records[entityId] = nil
+
+    local owner = EntityGroupService.groupEntityOwners[entityId]
+    if owner and owner.groupKey == groupKey and owner.entityType == entityType then
+        EntityGroupService.groupEntityOwners[entityId] = nil
     end
 
     for _, target in ipairs(targetSources or {}) do
         Obelisk.emitClient('core:server:streamer-entityRemove', target, {
-            entityId = namespacedId, entityType = entityType,
+            entityId = entityId, entityType = entityType,
         })
     end
+    return true
 end
 
 --- @param groupKey string

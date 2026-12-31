@@ -27,6 +27,7 @@ print = function(message) output[#output + 1] = tostring(message) end
 Database = {
     init = function() return true end,
     isReady = function() return false end,
+    loadPrimaryKeyMetadata = function() return {} end,
 }
 Schema = {
     hasTable = function() schemaTouched = true; return false end,

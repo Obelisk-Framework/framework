@@ -7,6 +7,19 @@ local ROOT = scriptDir .. '..'
 dofile(scriptDir .. 'support/fivem_stubs.lua')
 local makeFakeQueryBuilderModule = dofile(scriptDir .. 'support/fake_query_builder.lua')
 
+local generatedUuid = 100000
+local function uuid(value)
+    return string.format('00000000-0000-7000-8000-%012x', value)
+end
+GetCurrentResourceName = function() return 'obelisk' end
+exports.obelisk = {
+    generateUuidV7 = function()
+        generatedUuid = generatedUuid + 1
+        return uuid(generatedUuid)
+    end,
+}
+_G.UUID = dofile(ROOT .. '/core/server/Services/UUID.lua')
+
 -- EntityStreamerService.lua registers net event handlers via Obelisk.onServer
 -- and broadcasts via Obelisk.emitClient at module load time (and from
 -- register()). Bootstrap explicitly calls init() after migrations and before
@@ -65,6 +78,15 @@ local function assert_(cond, msg)
 end
 
 local function freshService(tables, deferInit)
+    Obelisk = Obelisk or {}
+    Obelisk.on = Obelisk.on or function(eventName, callback) AddEventHandler(eventName, callback) end
+    Obelisk.onClient = Obelisk.onClient or function(eventName, callback)
+        onClientHandlers[eventName] = callback
+    end
+    Obelisk.onStateBag = Obelisk.onStateBag or function() end
+    Obelisk.emitClient = Obelisk.emitClient or function(eventName, target, data)
+        table.insert(emitClientCalls, { eventName = eventName, target = target, data = data })
+    end
     _G.QueryBuilder = makeFakeQueryBuilderModule(tables or {})
     dofile(ROOT .. '/core/server/ORM/BaseModel.lua')
     dofile(ROOT .. '/core/server/Models/Entity.lua')
@@ -77,22 +99,22 @@ end
 
 test('resource load defers entity queries until bootstrap calls init', function()
     local Streamer = freshService({ entities = {
-        { id = 1, entity_type = 'ped', model = 'a_m_y_business_01', x = 10, y = 20, z = 30,
+        { id = uuid(1), entity_type = 'ped', model = 'a_m_y_business_01', x = 10, y = 20, z = 30,
           heading = 0, networked = false, enabled = true },
     } }, true)
     eq(Streamer.entities.ped, nil, 'service load must not query or initialize entities before readiness')
     Streamer.init()
-    assert_(Streamer.entities.ped['ped_1'] ~= nil, 'bootstrap init should load persisted entities')
+    assert_(Streamer.entities.ped[uuid(1)] ~= nil, 'bootstrap init should load persisted entities')
 end)
 
 test('init() loads enabled entities from the Entity model and registers each one', function()
     local tables = {
         entities = {
-            { id = 1, entity_type = 'ped', model = 'a_m_y_business_01', x = 10.0, y = 20.0, z = 30.0,
+            { id = uuid(1), entity_type = 'ped', model = 'a_m_y_business_01', x = 10.0, y = 20.0, z = 30.0,
               heading = 0.0, networked = false, enabled = true },
-            { id = 2, entity_type = 'object', model = 'prop_box', x = 110.0, y = 20.0, z = 30.0,
+            { id = uuid(2), entity_type = 'object', model = 'prop_box', x = 110.0, y = 20.0, z = 30.0,
               heading = 0.0, networked = false, enabled = true },
-            { id = 3, entity_type = 'ped', model = 'a_m_y_business_02', x = 999.0, y = 999.0, z = 30.0,
+            { id = uuid(3), entity_type = 'ped', model = 'a_m_y_business_02', x = 999.0, y = 999.0, z = 30.0,
               heading = 0.0, networked = false, enabled = false },
         }
     }
@@ -101,10 +123,10 @@ test('init() loads enabled entities from the Entity model and registers each one
     Streamer.init()
 
     -- The runtime entityId is keyed off the DB row id, so it round-trips.
-    eq(Streamer.entities.ped['ped_1'] ~= nil, true, 'ped from row #1 registered under its row id')
-    eq(Streamer.entities.ped['ped_1'].x, 10.0)
-    eq(Streamer.entities.ped['ped_1'].model, 'a_m_y_business_01', 'model is flat on the record')
-    eq(Streamer.entities.object['object_2'] ~= nil, true, 'object from row #2 registered under its row id')
+    eq(Streamer.entities.ped[uuid(1)] ~= nil, true, 'ped from row #1 registered under its row id')
+    eq(Streamer.entities.ped[uuid(1)].x, 10.0)
+    eq(Streamer.entities.ped[uuid(1)].model, 'a_m_y_business_01', 'model is flat on the record')
+    eq(Streamer.entities.object[uuid(2)] ~= nil, true, 'object from row #2 registered under its row id')
     local chunk1 = Streamer.getChunkKey(10.0, 20.0)
     local chunk2 = Streamer.getChunkKey(110.0, 20.0)
     eq(Streamer.chunks[chunk1] ~= nil and Streamer.chunks[chunk1].ped ~= nil, true, 'chunk1 has a ped')
@@ -268,9 +290,9 @@ end)
 test('position event reuses negative current chunk for streaming and look-ahead precache', function()
     local Streamer = freshService({ entities = {} })
     Streamer.globalBudgets = { ped = 0, object = 5, pickup = 5 }
-    Streamer.register('ped', { id = 100, x = 50.0, y = -150.0, z = 0.0, model = 'ped_model' })
-    Streamer.register('marker', { id = 101, x = -150.0, y = -150.0, z = 0.0, model = 'marker_model' })
-    Streamer.register('object', { id = 202, x = -250.0, y = -150.0, z = 0.0, model = 'lookahead_object' })
+    Streamer.register('ped', { id = uuid(100), x = 50.0, y = -150.0, z = 0.0, model = 'ped_model' })
+    Streamer.register('marker', { id = uuid(101), x = -150.0, y = -150.0, z = 0.0, model = 'marker_model' })
+    Streamer.register('object', { id = uuid(202), x = -250.0, y = -150.0, z = 0.0, model = 'lookahead_object' })
 
     local handler = onClientHandlers['core:client:streamer-updatePosition']
     assert_(handler, 'position event handler was not registered')
@@ -281,10 +303,10 @@ test('position event reuses negative current chunk for streaming and look-ahead 
     eq(Streamer.playerChunks[7].currentChunk, '-1_-2', 'negative coordinates use floor-based chunking')
     eq(#emitClientCalls, 2, 'event emits facing chunk add followed by precache')
     eq(emitClientCalls[1].eventName, 'core:server:streamer-entityAdd')
-    eq(emitClientCalls[1].data.entityId, 'marker_101', 'heading 90 streams west-facing entity')
+    eq(emitClientCalls[1].data.entityId, uuid(101), 'heading 90 streams west-facing entity')
     eq(emitClientCalls[2].eventName, 'core:server:streamer-precache')
     eq(emitClientCalls[2].data.chunkKey, '-3_-2', 'heading 90 precaches the next west chunk')
-    eq(emitClientCalls[2].data.entities[1].entityId, 'object_202')
+    eq(emitClientCalls[2].data.entities[1].entityId, uuid(202))
 end)
 
 test('chunkPlayerRefs increments when a chunk becomes active and decrements when unloaded', function()
@@ -365,7 +387,7 @@ test('init() spreads type-specific data fields (e.g. scenario) onto a non-shell 
     -- hand-decoded fixture, or it wouldn't actually exercise that path.
     local tables = {
         entities = {
-            { id = 9, entity_type = 'ped', model = 'a_m_y_business_01', x = 10.0, y = 20.0, z = 30.0,
+            { id = uuid(9), entity_type = 'ped', model = 'a_m_y_business_01', x = 10.0, y = 20.0, z = 30.0,
               heading = 0.0, networked = false, enabled = true,
               data = json.encode({ scenario = 'WORLD_HUMAN_CLIPBOARD', freeze = true }) },
         }
@@ -374,7 +396,7 @@ test('init() spreads type-specific data fields (e.g. scenario) onto a non-shell 
 
     Streamer.init()
 
-    local entity = Streamer.entities.ped['ped_9']
+    local entity = Streamer.entities.ped[uuid(9)]
     eq(entity ~= nil, true, 'ped from row #9 registered')
     eq(entity.scenario, 'WORLD_HUMAN_CLIPBOARD', 'scenario spread onto the record from the decoded data column')
     eq(entity.freeze, true, 'freeze spread onto the record from the decoded data column')
@@ -383,9 +405,9 @@ end)
 test('init() gives two DB rows registered in the same tick distinct entity ids', function()
     local tables = {
         entities = {
-            { id = 41, entity_type = 'ped', model = 'a_m_y_business_01', x = 10.0, y = 20.0, z = 30.0,
+            { id = uuid(41), entity_type = 'ped', model = 'a_m_y_business_01', x = 10.0, y = 20.0, z = 30.0,
               heading = 0.0, networked = false, enabled = true },
-            { id = 42, entity_type = 'ped', model = 'a_m_y_business_02', x = 11.0, y = 21.0, z = 30.0,
+            { id = uuid(42), entity_type = 'ped', model = 'a_m_y_business_02', x = 11.0, y = 21.0, z = 30.0,
               heading = 0.0, networked = false, enabled = true },
         }
     }
@@ -395,8 +417,8 @@ test('init() gives two DB rows registered in the same tick distinct entity ids',
     local count = 0
     for _ in pairs(Streamer.entities.ped) do count = count + 1 end
     eq(count, 2, 'two rows registered in one tick produce two records, never a collision')
-    eq(Streamer.entities.ped['ped_41'].model, 'a_m_y_business_01')
-    eq(Streamer.entities.ped['ped_42'].model, 'a_m_y_business_02')
+    eq(Streamer.entities.ped[uuid(41)].model, 'a_m_y_business_01')
+    eq(Streamer.entities.ped[uuid(42)].model, 'a_m_y_business_02')
 end)
 
 test('getOffsetChunk never returns its own input chunk key, across a spread of headings', function()
@@ -550,11 +572,13 @@ test('registerGroupEntity stores a flattened record retrievable via getGroupEnti
     emitClientCalls = {}
     local service = freshService()
     local entityId = service.registerGroupEntity('shellbuilder:shell:1', 'object', {
-        id = 42, x = 1.0, y = 2.0, z = 3.0, heading = 90.0, model = 'prop_sofa_01', networked = false,
+        id = uuid(42), x = 1.0, y = 2.0, z = 3.0, heading = 90.0, model = 'prop_sofa_01', networked = false,
     })
     local records = service.getGroupEntityRecords('shellbuilder:shell:1')
     eq(#records, 1)
     eq(records[1].entityId, entityId)
+    eq(entityId, uuid(42), 'persisted UUID is also the group runtime id')
+    eq(records[1].data.groupKey, 'shellbuilder:shell:1', 'group membership is metadata')
     eq(records[1].entityType, 'object')
     eq(records[1].data.model, 'prop_sofa_01')
     eq(records[1].data.x, 1.0)
@@ -563,7 +587,7 @@ end)
 test('registerGroupEntity broadcasts entityAdd to every target source', function()
     emitClientCalls = {}
     local service = freshService()
-    service.registerGroupEntity('shellbuilder:shell:1', 'object', { id = 42, x = 1.0, y = 2.0, z = 3.0, model = 'prop_sofa_01' }, { 7, 9 })
+    service.registerGroupEntity('shellbuilder:shell:1', 'object', { id = uuid(42), x = 1.0, y = 2.0, z = 3.0, model = 'prop_sofa_01' }, { 7, 9 })
     eq(#emitClientCalls, 2)
     eq(emitClientCalls[1].eventName, 'core:server:streamer-entityAdd')
     eq(emitClientCalls[1].target, 7)
@@ -573,44 +597,66 @@ end)
 test('registerGroupEntity with no targetSources broadcasts nothing', function()
     emitClientCalls = {}
     local service = freshService()
-    service.registerGroupEntity('shellbuilder:shell:1', 'object', { id = 42, x = 1.0, y = 2.0, z = 3.0, model = 'prop_sofa_01' })
+    service.registerGroupEntity('shellbuilder:shell:1', 'object', { id = uuid(42), x = 1.0, y = 2.0, z = 3.0, model = 'prop_sofa_01' })
     eq(#emitClientCalls, 0)
 end)
 
 test('different groupKeys keep entirely separate entity lists', function()
     local service = freshService()
-    service.registerGroupEntity('shellbuilder:shell:1', 'object', { id = 42, x = 1.0, y = 2.0, z = 3.0, model = 'a' })
-    service.registerGroupEntity('shellbuilder:shell:2', 'object', { id = 43, x = 1.0, y = 2.0, z = 3.0, model = 'b' })
+    service.registerGroupEntity('shellbuilder:shell:1', 'object', { id = uuid(42), x = 1.0, y = 2.0, z = 3.0, model = 'a' })
+    service.registerGroupEntity('shellbuilder:shell:2', 'object', { id = uuid(43), x = 1.0, y = 2.0, z = 3.0, model = 'b' })
     eq(#service.getGroupEntityRecords('shellbuilder:shell:1'), 1)
     eq(#service.getGroupEntityRecords('shellbuilder:shell:2'), 1)
 end)
 
-test('registerGroupEntity namespaces its entityId with the groupKey so it cannot collide with a chunk entityId', function()
+test('registerGroupEntity preserves its UUID and keeps the group key separate', function()
     local service = freshService()
-    local entityId = service.registerGroupEntity('shellbuilder:shell:1', 'object', { id = 42, x = 1.0, y = 2.0, z = 3.0, model = 'a' })
-    eq(entityId, 'shellbuilder:shell:1:object_42')
+    local entityId = service.registerGroupEntity('shellbuilder:shell:1', 'object', { id = uuid(42), x = 1.0, y = 2.0, z = 3.0, model = 'a' })
+    eq(entityId, uuid(42))
+    eq(service.getGroupEntityRecords('shellbuilder:shell:1')[1].data.groupKey, 'shellbuilder:shell:1')
+end)
+
+test('group entities receive temporary UUIDs and cannot collide across group or spatial registries', function()
+    local service = freshService()
+    local temporaryId = service.registerGroupEntity('shellbuilder:shell:1', 'object', {
+        x = 1.0, y = 2.0, z = 3.0, model = 'temporary',
+    })
+    assert_(UUID.isValid(temporaryId), 'temporary group identity is a UUID')
+
+    local sharedId = uuid(500)
+    eq(service.registerGroupEntity('shellbuilder:shell:1', 'object', {
+        id = sharedId, x = 1.0, y = 2.0, z = 3.0, model = 'group-owned',
+    }), sharedId)
+    eq(service.registerGroupEntity('shellbuilder:shell:2', 'object', {
+        id = sharedId, x = 1.0, y = 2.0, z = 3.0, model = 'duplicate-group',
+    }), nil, 'one UUID cannot belong to two groups')
+    eq(service.register('object', {
+        id = sharedId, x = 1.0, y = 2.0, z = 3.0, model = 'duplicate-spatial',
+    }), nil, 'one UUID cannot belong to both group and spatial registries')
+
+    eq(service.unregisterGroupEntity('shellbuilder:shell:1', 'object', sharedId), true)
+    eq(service.register('object', {
+        id = sharedId, x = 1.0, y = 2.0, z = 3.0, model = 'spatial-after-remove',
+    }), sharedId, 'removal frees the UUID for later use')
 end)
 
 test('unregisterGroupEntity removes the record and broadcasts entityRemove', function()
     emitClientCalls = {}
     local service = freshService()
-    service.registerGroupEntity('shellbuilder:shell:1', 'object', { id = 42, x = 1.0, y = 2.0, z = 3.0, model = 'a' })
+    service.registerGroupEntity('shellbuilder:shell:1', 'object', { id = uuid(42), x = 1.0, y = 2.0, z = 3.0, model = 'a' })
     emitClientCalls = {}
-    -- unregisterGroupEntity takes the BARE id (entityType_id), the same
-    -- format ShellObjectService.remove already constructs -- it namespaces
-    -- internally to match what registerGroupEntity minted.
-    service.unregisterGroupEntity('shellbuilder:shell:1', 'object', 'object_42', { 7 })
+    service.unregisterGroupEntity('shellbuilder:shell:1', 'object', uuid(42), { 7 })
     eq(#service.getGroupEntityRecords('shellbuilder:shell:1'), 0)
     eq(#emitClientCalls, 1)
     eq(emitClientCalls[1].eventName, 'core:server:streamer-entityRemove')
     eq(emitClientCalls[1].target, 7)
-    eq(emitClientCalls[1].data.entityId, 'shellbuilder:shell:1:object_42')
+    eq(emitClientCalls[1].data.entityId, uuid(42))
 end)
 
 test('sendGroupEntitiesTo emits entityAdd for every record in that group to one source', function()
     local service = freshService()
-    service.registerGroupEntity('shellbuilder:shell:1', 'object', { id = 42, x = 1.0, y = 2.0, z = 3.0, model = 'a' })
-    service.registerGroupEntity('shellbuilder:shell:1', 'object', { id = 43, x = 4.0, y = 5.0, z = 6.0, model = 'b' })
+    service.registerGroupEntity('shellbuilder:shell:1', 'object', { id = uuid(42), x = 1.0, y = 2.0, z = 3.0, model = 'a' })
+    service.registerGroupEntity('shellbuilder:shell:1', 'object', { id = uuid(43), x = 4.0, y = 5.0, z = 6.0, model = 'b' })
     emitClientCalls = {}
     service.sendGroupEntitiesTo(fakePlayer(7), 'shellbuilder:shell:1')
     eq(#emitClientCalls, 2)
@@ -621,8 +667,8 @@ end)
 
 test('despawnGroupEntitiesFor emits entityRemove for every record in the group, to the given source', function()
     local service = freshService()
-    service.registerGroupEntity('shellbuilder:shell:1', 'object', { id = 42, x = 1.0, y = 2.0, z = 3.0, model = 'a' })
-    service.registerGroupEntity('shellbuilder:shell:1', 'object', { id = 43, x = 4.0, y = 5.0, z = 6.0, model = 'b' })
+    service.registerGroupEntity('shellbuilder:shell:1', 'object', { id = uuid(42), x = 1.0, y = 2.0, z = 3.0, model = 'a' })
+    service.registerGroupEntity('shellbuilder:shell:1', 'object', { id = uuid(43), x = 4.0, y = 5.0, z = 6.0, model = 'b' })
     emitClientCalls = {}
 
     service.despawnGroupEntitiesFor(fakePlayer(7), 'shellbuilder:shell:1')
@@ -648,10 +694,10 @@ test('init() restores an explicitly grouped owned row through its owner restorer
     local tables = {
         entities = {
             {
-                id = 5, entity_type = 'object', model = 'prop_sofa_01',
+                id = uuid(5), entity_type = 'object', model = 'prop_sofa_01',
                 x = 100.0, y = 200.0, z = 30.0, heading = 0.0,
                 networked = false, enabled = true,
-                owner_type = 'test_owned_object', owner_id = 42,
+                owner_type = 'test_owned_object', owner_id = uuid(42),
                 data = json.encode({ streamingGroup = 'test:interior:7', freeze = true }),
             },
         }
@@ -673,35 +719,35 @@ test('init() restores an explicitly grouped owned row through its owner restorer
     Streamer.init()
 
     eq(Streamer.groups, EntityGroupService.groups, 'group registry alias survives streamer initialization')
-    eq(restoredRowId, 5, 'the owner callback receives the persisted entity row')
+    eq(restoredRowId, uuid(5), 'the owner callback receives the persisted entity row')
     local records = Streamer.getGroupEntityRecords('test:interior:7')
     eq(#records, 1, 'reloaded row appears in its explicit group')
-    eq(records[1].entityId, 'test:interior:7:object_42', 'entityId minted from owner_id, namespaced by group')
+    eq(records[1].entityId, uuid(42), 'group entity keeps its persisted owner UUID')
     eq(records[1].data.model, 'prop_sofa_01')
     eq(records[1].data.freeze, true, 'freeze flag survives a reload, matching the live placement path')
 
     -- must NOT also land in the chunk registry at the shared anchor chunk
     local chunkKey = Streamer.getChunkKey(100.0, 200.0)
     eq(Streamer.chunks[chunkKey], nil, 'group row never registers into the chunk registry')
-    eq(Streamer.entities.object['object_42'], nil, 'reloaded shell object never keys into the flat chunk entities table')
+    eq(Streamer.entities.object[uuid(42)], nil, 'group entity never keys into the spatial entities table')
 end)
 
 test('a throwing grouped restorer skips its row and does not block a later valid row', function()
     local groupKey = 'test:mixed-restorer:group'
     local Streamer = freshService({ entities = {
-        { id = 15, entity_type = 'object', model = 'failed_object', x = 100.0, y = 200.0, z = 30.0,
+        { id = uuid(15), entity_type = 'object', model = 'failed_object', x = 100.0, y = 200.0, z = 30.0,
           heading = 0.0, networked = false, enabled = true,
-          owner_type = 'mixed_restorer_object', owner_id = 201,
+          owner_type = 'mixed_restorer_object', owner_id = uuid(201),
           data = json.encode({ streamingGroup = groupKey }) },
-        { id = 16, entity_type = 'object', model = 'valid_object', x = 100.0, y = 200.0, z = 30.0,
+        { id = uuid(16), entity_type = 'object', model = 'valid_object', x = 100.0, y = 200.0, z = 30.0,
           heading = 0.0, networked = false, enabled = true,
-          owner_type = 'mixed_restorer_object', owner_id = 202,
+          owner_type = 'mixed_restorer_object', owner_id = uuid(202),
           data = json.encode({ streamingGroup = groupKey }) },
     } }, true)
     local restoredRows = {}
     Streamer.registerRestorer('mixed_restorer_object', function(row)
         restoredRows[#restoredRows + 1] = row.id
-        if row.id == 15 then error('expected restorer failure') end
+        if row.id == uuid(15) then error('expected restorer failure') end
         return {
             entityType = 'object',
             entityData = { id = row.owner_id, x = row.x, y = row.y, z = row.z, model = row.model },
@@ -710,51 +756,51 @@ test('a throwing grouped restorer skips its row and does not block a later valid
 
     Streamer.init()
 
-    eq(restoredRows[1], 15, 'first row reaches the throwing callback')
-    eq(restoredRows[2], 16, 'later row reaches the callback after the failure')
-    eq(Streamer.entities.object.object_15, nil, 'failed row is absent from spatial entities')
+    eq(restoredRows[1], uuid(15), 'first row reaches the throwing callback')
+    eq(restoredRows[2], uuid(16), 'later row reaches the callback after the failure')
+    eq(Streamer.entities.object[uuid(15)], nil, 'failed row is absent from spatial entities')
     local chunkKey = Streamer.getChunkKey(100.0, 200.0)
     eq(Streamer.chunks[chunkKey], nil, 'failed row does not create a spatial chunk')
 
     local records = Streamer.getGroupEntityRecords(groupKey)
     eq(#records, 1, 'only the later valid row appears in the group registry')
-    eq(records[1].entityId, groupKey .. ':object_202', 'later valid row is restored into the group')
+    eq(records[1].entityId, uuid(202), 'later valid row keeps its persisted owner UUID')
 end)
 
 test('owner_type and owner_id alone keep an ordinary owned entity in spatial chunks', function()
     local Streamer = freshService({ entities = {
-        { id = 12, entity_type = 'object', model = 'prop_door', x = 10.0, y = 20.0, z = 0.0,
+        { id = uuid(12), entity_type = 'object', model = 'prop_door', x = 10.0, y = 20.0, z = 0.0,
           heading = 0.0, networked = false, enabled = true,
-          owner_type = 'garage_vehicle', owner_id = 42, data = json.encode({ door = true }) },
+          owner_type = 'garage_vehicle', owner_id = uuid(42), data = json.encode({ door = true }) },
     } })
 
-    eq(Streamer.entities.object.object_12 ~= nil, true, 'ordinary owned row is spatially registered by its entity row id')
+    eq(Streamer.entities.object[uuid(12)] ~= nil, true, 'ordinary owned row is spatially registered by its entity row id')
     local chunkKey = Streamer.getChunkKey(10.0, 20.0)
-    eq(Streamer.chunks[chunkKey].object.object_12, true, 'owner metadata does not imply group streaming')
+    eq(Streamer.chunks[chunkKey].object[uuid(12)], true, 'owner metadata does not imply group streaming')
     eq(#Streamer.getGroupEntityRecords('garage_vehicle:42'), 0)
 end)
 
 test('a grouped row without its owner plugin is skipped instead of falling back to spatial chunks', function()
     local Streamer = freshService({ entities = {
-        { id = 13, entity_type = 'object', model = 'prop_sofa_01', x = 100.0, y = 200.0, z = 30.0,
+        { id = uuid(13), entity_type = 'object', model = 'prop_sofa_01', x = 100.0, y = 200.0, z = 30.0,
           heading = 0.0, networked = false, enabled = true,
-          owner_type = 'removed_plugin_object', owner_id = 42,
+          owner_type = 'removed_plugin_object', owner_id = uuid(42),
           data = json.encode({ streamingGroup = 'removed-plugin:group:9' }) },
     } })
 
-    eq(Streamer.entities.object.object_13, nil, 'missing restorer cannot spatially expose the row')
+    eq(Streamer.entities.object[uuid(13)], nil, 'missing restorer cannot spatially expose the row')
     eq(Streamer.chunks[Streamer.getChunkKey(100.0, 200.0)], nil, 'missing restorer does not create a spatial chunk')
     eq(#Streamer.getGroupEntityRecords('removed-plugin:group:9'), 0, 'missing restorer does not guess group ownership')
 end)
 
 test('a malformed persisted group marker is skipped instead of falling back to spatial chunks', function()
     local Streamer = freshService({ entities = {
-        { id = 14, entity_type = 'object', model = 'prop_sofa_01', x = 100.0, y = 200.0, z = 30.0,
+        { id = uuid(14), entity_type = 'object', model = 'prop_sofa_01', x = 100.0, y = 200.0, z = 30.0,
           heading = 0.0, networked = false, enabled = true,
-          owner_type = 'some_owner', owner_id = 42, data = json.encode({ streamingGroup = false }) },
+          owner_type = 'some_owner', owner_id = uuid(42), data = json.encode({ streamingGroup = false }) },
     } })
 
-    eq(Streamer.entities.object.object_14, nil, 'invalid group metadata is quarantined')
+    eq(Streamer.entities.object[uuid(14)], nil, 'invalid group metadata is quarantined')
     eq(Streamer.chunks[Streamer.getChunkKey(100.0, 200.0)], nil, 'invalid group metadata does not leak to a chunk')
 end)
 
