@@ -56,9 +56,10 @@ assert(moduleServer < serverBootstrap and pluginServer < serverBootstrap,
     'module and plugin server scripts must load before bootstrap consumes their globals')
 
 local hasRelationships = assert(manifest:find("'core/server/ORM/HasRelationships.lua'", 1, true))
+local pivotInteractions = assert(manifest:find("'core/server/ORM/InteractsWithPivotTable.lua'", 1, true))
 local hasAttributes = assert(manifest:find("'core/server/ORM/HasAttributes.lua'", 1, true))
 local baseModel = assert(manifest:find("'core/server/ORM/BaseModel.lua'", 1, true))
-assert(hasRelationships < baseModel and hasAttributes < baseModel,
+assert(hasRelationships < pivotInteractions and pivotInteractions < baseModel and hasAttributes < baseModel,
     'ORM traits must load before BaseModel installs their methods')
 
 local moduleClient = assert(manifest:find("'modules/*?/client/**/*.lua'", 1, true))
