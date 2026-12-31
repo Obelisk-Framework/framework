@@ -554,37 +554,9 @@ function EntityStreamerService.releaseChunkRef(chunkKey)
     end
 end
 
---- Update player's active chunks, applying tier selection, boundary
---- hysteresis, and tier hysteresis.
---- @param player Player
---- @param x number
---- @param y number
---- @param facingChunk string the chunk key the player is currently facing
-function EntityStreamerService.updatePlayerChunks(player, x, y, facingChunk)
-    local currentChunk = EntityStreamerService.getChunkKey(x, y)
-
-    -- facingChunk is nil until Task 4 wires the real caller (which computes
-    -- it from heading); fall back to the current chunk so tier 2's candidate
-    -- set is still a safe, well-formed chunk pair rather than a nil key.
-    facingChunk = facingChunk or currentChunk
-
-    local src = player:getSource()
-    if not EntityStreamerService.playerLoad[src] then
-        EntityStreamerService.playerLoad[src] = { ped = 0, object = 0, pickup = 0 }
-    end
-
-    if not EntityStreamerService.playerChunks[player:getSource()] then
-        EntityStreamerService.playerChunks[player:getSource()] = {
-            currentChunk = currentChunk,
-            activeChunks = {},
-            pendingTier = nil,
-            pendingTierTicks = 0,
-        }
-    end
-    local playerData = EntityStreamerService.playerChunks[player:getSource()]
-
+local function selectTierWithHysteresis(playerData, currentChunk, facingChunk, source)
     local candidateChunks, candidateTier = EntityStreamerService.selectTier(
-        currentChunk, facingChunk, player:getSource())
+        currentChunk, facingChunk, source)
 
     -- Tier hysteresis: only commit a tier change after 2 consecutive ticks agree.
     if playerData.pendingTier == candidateTier then
@@ -599,11 +571,11 @@ function EntityStreamerService.updatePlayerChunks(player, x, y, facingChunk)
         committedTier = candidateTier
         playerData.committedTier = candidateTier
     end
-    local newActiveChunks = committedTier == candidateTier and candidateChunks
+    return committedTier == candidateTier and candidateChunks
         or select(1, EntityStreamerService.selectTierChunksForTier(currentChunk, facingChunk, committedTier))
+end
 
-    local oldActiveChunks = playerData.activeChunks
-
+local function getChunkDeltas(oldActiveChunks, newActiveChunks, x, y)
     -- Chunks to load: in the new set, not already active.
     local chunksToLoad = {}
     for _, chunk in ipairs(newActiveChunks) do
@@ -626,6 +598,42 @@ function EntityStreamerService.updatePlayerChunks(player, x, y, facingChunk)
             table.insert(chunksToUnload, oldChunk)
         end
     end
+    return chunksToLoad, chunksToUnload
+end
+
+--- Update player's active chunks, applying tier selection, boundary
+--- hysteresis, and tier hysteresis.
+--- @param player Player
+--- @param x number
+--- @param y number
+--- @param facingChunk string the chunk key the player is currently facing
+function EntityStreamerService.updatePlayerChunks(player, x, y, facingChunk)
+    local currentChunk = EntityStreamerService.getChunkKey(x, y)
+
+    -- facingChunk is nil until Task 4 wires the real caller (which computes
+    -- it from heading); fall back to the current chunk so tier 2's candidate
+    -- set is still a safe, well-formed chunk pair rather than a nil key.
+    facingChunk = facingChunk or currentChunk
+
+    local src = player:getSource()
+    if not EntityStreamerService.playerLoad[src] then
+        EntityStreamerService.playerLoad[src] = { ped = 0, object = 0, pickup = 0 }
+    end
+
+    if not EntityStreamerService.playerChunks[src] then
+        EntityStreamerService.playerChunks[src] = {
+            currentChunk = currentChunk,
+            activeChunks = {},
+            pendingTier = nil,
+            pendingTierTicks = 0,
+        }
+    end
+    local playerData = EntityStreamerService.playerChunks[src]
+
+    local oldActiveChunks = playerData.activeChunks
+    local newActiveChunks = selectTierWithHysteresis(
+        playerData, currentChunk, facingChunk, src)
+    local chunksToLoad, chunksToUnload = getChunkDeltas(oldActiveChunks, newActiveChunks, x, y)
 
     for _, chunk in ipairs(chunksToLoad) do
         EntityStreamerService.chunkPlayerRefs[chunk] = (EntityStreamerService.chunkPlayerRefs[chunk] or 0) + 1
