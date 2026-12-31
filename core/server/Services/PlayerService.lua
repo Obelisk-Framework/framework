@@ -1,6 +1,6 @@
 --- PlayerService - server-side registry of Player objects, one per connected
---- source, keyed by source, created on playerJoining and hydrated on resource
---- start, removed on playerDropped. See docs/superpowers/specs/2026-08-15-player-obelisk-foundation-design.md.
+--- source, keyed by source, created on playerJoining and removed on
+--- playerDropped. See docs/superpowers/specs/2026-08-15-player-obelisk-foundation-design.md.
 PlayerService = {}
 PlayerService.registry = {} -- source(number) -> Player
 
@@ -123,28 +123,8 @@ function PlayerService.get(source)
     return PlayerService.registry[source]
 end
 
---- @return Player[] dense array of registered players
-function PlayerService.getAll()
-    local players = {}
-    for _, player in pairs(PlayerService.registry) do
-        players[#players + 1] = player
-    end
-    return players
-end
-
-Obelisk.on('onResourceStart', function(resourceName)
-    if resourceName ~= GetCurrentResourceName() then return end
-    for _, source in ipairs(GetPlayers()) do
-        source = tonumber(source)
-        if source and not PlayerService.registry[source] then
-            PlayerService.registry[source] = Player.new(source)
-        end
-    end
-end)
-
 Obelisk.on('playerJoining', function()
     local source = source
-    if PlayerService.registry[source] then return end
     PlayerService.registry[source] = Player.new(source)
     SpawnManagerService.markConnecting(PlayerService.registry[source])
     print('[PlayerService] Player ' .. source .. ' joined')

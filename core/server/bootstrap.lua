@@ -161,7 +161,7 @@ local function registerCoreActions()
     ActionService.register('use_interaction', function(player, data)
         -- This is handled by InteractionService
         print('[Action] use_interaction called by player ' .. player:getSource())
-    end, { label = 'Interact', default_key = 'E', cooldown = 0 })
+    end, { label = 'Interact', default_key = 'E' })
 
     -- This action is registered after the initial migration-time flush while
     -- Database.isReady() is still false. Persist it before plugins proceed.

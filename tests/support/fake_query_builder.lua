@@ -159,10 +159,6 @@ function FakeQueryBuilder:get()
     return results
 end
 
-function FakeQueryBuilder:getSync()
-    return self:get()
-end
-
 function FakeQueryBuilder:insert(data)
     self.nextIds[self.tableName] = (self.nextIds[self.tableName] or 0) + 1
     local id = self.nextIds[self.tableName]

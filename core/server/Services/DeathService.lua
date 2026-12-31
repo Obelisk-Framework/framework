@@ -8,8 +8,9 @@ function DeathService:handlePlayerDeath(player)
             end
         end
 
-        local ped = player:getPed()
-        if not ped then return end
+        local ped = GetPlayerPed(player:getSource())
+        local coords = GetEntityCoords(ped)
+        --RespawnPedAtCoords(player, coords)
         SetEntityHealth(ped, GetEntityMaxHealth(ped))
     end, player)
 end
