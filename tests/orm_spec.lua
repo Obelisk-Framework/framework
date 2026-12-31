@@ -1381,6 +1381,51 @@ test('Collection keyBy and groupBy return plain dictionaries', function()
     eq(getmetatable(groups), nil, 'groupBy returns a plain table')
 end)
 
+test('Collection field helpers read hydrated model attributes without method or lazy lookup', function()
+    local Related, Widget = BaseModel:extend('related'), BaseModel:extend('widgets')
+    Widget.casts = { get = 'json' }
+    function Widget.relations:children() return self:hasMany(Related, 'widget_id') end
+
+    local fixture = {
+        { id = 1, attributes = 'model attributes column' },
+        { id = 2, get = '{"enabled":true}' },
+        { id = 3, get = false },
+        { id = 4, get = Database.NULL },
+    }
+    local queryCount, original = 0, Database.query
+    Database.query = function()
+        queryCount = queryCount + 1
+        return fixture
+    end
+
+    local rows = Widget:newQuery():get()
+    local plucked, keyed, grouped = rows:pluck('get'), rows:keyBy('get'), rows:groupBy('get')
+    local attributesColumn = rows:pluck('attributes')
+    local children = rows:pluck('children')
+
+    Database.query = function() return {{ id = 5, attributes = 'raw table column' }} end
+    local rawAttributesColumn = QueryBuilder.new('widgets'):get():pluck('attributes')
+    Database.query = original
+
+    local decoded = plucked[1]
+    eq(queryCount, 1, 'missing get field does not trigger relation queries')
+    eq(#plucked, 3, 'missing get field is omitted')
+    eq(#children, 0, 'missing relation field is omitted without lazy loading')
+    eq(decoded.enabled, true, 'casted get attribute remains decoded')
+    eq(plucked[2], false, 'false get attribute is retained')
+    eq(plucked[3], Database.NULL, 'Database.NULL get attribute is retained')
+    eq(keyed[Widget.get], nil, 'keyBy does not use the missing method as a key')
+    eq(keyed[decoded].id, 2)
+    eq(keyed[false].id, 3)
+    eq(keyed[Database.NULL].id, 4)
+    eq(grouped[Widget.get], nil, 'groupBy does not use the missing method as a key')
+    eq(grouped[decoded][1].id, 2)
+    eq(grouped[false][1].id, 3)
+    eq(grouped[Database.NULL][1].id, 4)
+    eq(attributesColumn[1], 'model attributes column', 'hydrated attributes column is preserved')
+    eq(rawAttributesColumn[1], 'raw table column', 'raw table attributes column is preserved')
+end)
+
 test('Collection helpers handle empty query results', function()
     local original = Database.query
     Database.query = function() return {} end
