@@ -27,8 +27,14 @@ import coreGlobalElements from './globalElements.js'
 import HudPositionFrame from './components/HudPositionFrame.vue'
 import { computeCanvasFit } from './lib/hudLayout.js'
 
+// Keep the existing array API and load generated element descriptors beside it.
 const contributedGlobalElementModules = import.meta.glob(
-  ['../../modules/*/web/globalElements.js', '../../plugins/*/web/globalElements.js'],
+  [
+    '../../modules/*/web/globalElements.js',
+    '../../modules/*/web/globalElements/**/*.js',
+    '../../plugins/*/web/globalElements.js',
+    '../../plugins/*/web/globalElements/**/*.js',
+  ],
   { eager: true }
 )
 
