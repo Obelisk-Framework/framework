@@ -222,7 +222,7 @@ local function initializeServer()
     local booted, bootError = LifecycleService.run('boot')
     if not booted then return false, bootError end
 
-    InteractionService.restoreFromDatabase()
+    InteractionService.load()
 
     -- Start scheduled jobs after the actions they may call have been registered.
     SchedulerService.startTickLoop()

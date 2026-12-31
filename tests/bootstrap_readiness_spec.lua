@@ -51,7 +51,7 @@ local function boot(databaseAvailable, withItems)
     MigrationService = {runPackages = function() return true end}
     ActionService = {flushPendingRegistrations = function() end, register = function() end}
     EntityStreamerService = {init = function() end}
-    InteractionService = {restoreFromDatabase = function() startupEvents[#startupEvents + 1] = 'interaction_restore' end}
+    InteractionService = {load = function() startupEvents[#startupEvents + 1] = 'interaction_load' end}
     SchedulerService = {startTickLoop = function() startupEvents[#startupEvents + 1] = 'scheduler_start' end}
     WeatherService = {
         boot = function() end,
@@ -79,7 +79,7 @@ assert(pending.deferred and not pending.done, 'connection must wait while boot i
 runBoot()
 assert(ready.isReady(), 'successful boot should mark the framework ready')
 local startupOrder = table.concat(startupEvents, ',')
-assert(startupOrder == 'lifecycle_boot,interaction_restore,scheduler_start',
+assert(startupOrder == 'lifecycle_boot,interaction_load,scheduler_start',
     'startup must complete lifecycle boot, restore interactions once, then start scheduler; got ' .. startupOrder)
 assert(pending.done and pending.reason == nil, 'successful boot should accept the connection')
 local lateSuccess = connection(connect)

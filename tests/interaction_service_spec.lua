@@ -43,7 +43,7 @@ test('registerFromDb: tracks the mapping and tags the registry entry', function(
     end)
 end)
 
-test('restoreFromDatabase: restores enabled rows with loaded handlers and stored data only', function()
+test('load: restores enabled rows with loaded handlers and stored data only', function()
     withFreshState(function()
         local rows = {
             { id = 11, x = 1, y = 2, z = 3, range = 4, label = 'Stored label', action_id = 'test:open', options = { mode = 'stored' }, enabled = 1 },
@@ -55,7 +55,7 @@ test('restoreFromDatabase: restores enabled rows with loaded handlers and stored
         Interaction = { all = function() return rows end }
         ActionService = { exists = function(actionId) return actionId == 'test:open' end }
 
-        eq(InteractionService.restoreFromDatabase(), 1)
+        eq(InteractionService.load(), 1)
         local liveId = InteractionService.byDbId[11][1]
         local restored = InteractionService.registry[liveId]
         eq(restored.x, 1)
@@ -73,13 +73,13 @@ test('restoreFromDatabase: restores enabled rows with loaded handlers and stored
         eq(rows[4].id, 14, 'row without an action stays in storage')
         eq(rows[4].action_id, nil, 'row without an action remains without one')
 
-        eq(InteractionService.restoreFromDatabase(), 0, 'repeated restoration must not duplicate live rows')
+        eq(InteractionService.load(), 0, 'repeated restoration must not duplicate live rows')
         eq(#InteractionService.byDbId[11], 1)
         Interaction, ActionService = previousInteraction, previousActionService
     end)
 end)
 
-test('restoreFromDatabase: skips rows already registered by a plugin', function()
+test('load: skips rows already registered by a plugin', function()
     withFreshState(function()
         local previousInteraction, previousActionService = Interaction, ActionService
         Interaction = { all = function() return {
@@ -88,7 +88,7 @@ test('restoreFromDatabase: skips rows already registered by a plugin', function(
         ActionService = { exists = function() return true end }
         local existingId = InteractionService.registerFromDb(15, { x = 1, y = 2, z = 3, action = 'test:plugin' })
 
-        eq(InteractionService.restoreFromDatabase(), 0)
+        eq(InteractionService.load(), 0)
         eq(#InteractionService.byDbId[15], 1)
         eq(InteractionService.registry[existingId].action, 'test:plugin')
         Interaction, ActionService = previousInteraction, previousActionService

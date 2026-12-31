@@ -58,7 +58,7 @@ end
 --- resource. Rows owned by plugins without an action_id keep their existing
 --- plugin-specific boot path.
 --- @return number number of interactions restored
-function InteractionService.restoreFromDatabase()
+function InteractionService.load()
     local restored = 0
     for _, interaction in ipairs(Interaction:all()) do
         local actionId = interaction.action_id
