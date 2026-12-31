@@ -61,21 +61,6 @@ The [installation guide](https://obelisk-framework.github.io/docs/guide/installa
 
 For framework concepts, see the [ORM guide](https://obelisk-framework.github.io/docs/concepts/orm.html) and [modules and plugins guide](https://obelisk-framework.github.io/docs/concepts/modules-and-plugins.html).
 
-## Query result collections
-
-- `Model:get()`, `Model:all()`, and `QueryBuilder:get()` return table-backed collections. List results keep normal Lua behavior: `#rows`, `rows[1]`, and `ipairs(rows)` work as before.
-- `each(fn)` visits rows in order and returns the same collection. `map(fn)`, `filter(fn)`, and `pluck(field)` return ordered collections. `map` and `pluck` omit nil results. `Database.NULL` is retained.
-- `keyBy(field)` and `groupBy(field)` return plain Lua dictionaries. `keyBy` keeps the last row for a duplicate key. Each `groupBy` value is an ordered collection.
-- Use `pairs()` to iterate dictionaries. Their iteration order is unspecified. `#` and `ipairs` are not meaningful for dictionaries.
-- Rows with nil keys are omitted. `Database.NULL` is non-nil and can be used as a key. Dictionaries have no collection methods, so a field named `map` is ordinary data and a missing field named `each` stays `nil`.
-
-```lua
-local vehicles = Vehicle:where('owner_id', characterId):get()
-local names = vehicles:filter(function(vehicle) return vehicle.active end):pluck('name')
-local byId = vehicles:keyBy('id')
-local byClass = vehicles:groupBy('class')
-```
-
 ## Client/server event migration
 
 Secure wrappers now use stable event names instead of rotating HMAC names. Restart the bundled resource on the server and clients together; old rotating-name clients cannot communicate with the stable-name server. Plugins using wrapper signatures need no code changes, while plugins using derived names or the old handshake must migrate.
