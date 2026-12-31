@@ -57,40 +57,35 @@ local function freshServices(withAdapter)
 end
 
 test('resolve: returns the action default when no override exists', function()
-    local tables = {}
-    local KeybindService = freshServices(tables)
+    local KeybindService = freshServices()
     eq(KeybindService.resolve('vehicle:seatbelt', nil, nil), 'B')
 end)
 
 test('resolve: returns nil for an action with no default and no override', function()
-    local tables = {}
-    local KeybindService = freshServices(tables)
+    local KeybindService = freshServices()
     eq(KeybindService.resolve('phone:toggle-dock', nil, nil), nil)
 end)
 
 test('resolve: account override beats the default', function()
-    local tables = {}
-    local KeybindService = freshServices(tables)
+    local KeybindService = freshServices()
     KeybindService.setOverride('account', 1, 'vehicle:seatbelt', 'J')
     eq(KeybindService.resolve('vehicle:seatbelt', 1, nil), 'J')
 end)
 
 test('resolve: character override beats account override', function()
-    local tables = {}
-    local KeybindService = freshServices(tables)
+    local KeybindService = freshServices()
     KeybindService.setOverride('account', 1, 'vehicle:seatbelt', 'J')
     KeybindService.setOverride('character', 5, 'vehicle:seatbelt', 'K')
     eq(KeybindService.resolve('vehicle:seatbelt', 1, 5), 'K')
 end)
 
-test('resolve: nil accountId/characterId still resolves the default', function()
-    local KeybindService = freshServices()
-    eq(KeybindService.resolve('vehicle:seatbelt', nil, nil), 'B')
+test('resolve: no adapter still resolves the default with identity ids', function()
+    local KeybindService = freshServices(false)
+    eq(KeybindService.resolve('vehicle:seatbelt', 1, 5), 'B')
 end)
 
 test('clearOverride: falls resolution back to the tier below', function()
-    local tables = {}
-    local KeybindService = freshServices(tables)
+    local KeybindService = freshServices()
     KeybindService.setOverride('account', 1, 'vehicle:seatbelt', 'J')
     KeybindService.setOverride('character', 5, 'vehicle:seatbelt', 'K')
 
@@ -102,8 +97,7 @@ test('clearOverride: falls resolution back to the tier below', function()
 end)
 
 test('resolveAll: returns every registered action, sharing a key across two actions is not an error', function()
-    local tables = {}
-    local KeybindService = freshServices(tables)
+    local KeybindService = freshServices()
     local all = KeybindService.resolveAll(nil, nil)
     eq(all['vehicle:seatbelt'], 'B')
     eq(all['interaction:point'], 'B')

@@ -73,13 +73,16 @@ The preferences module supplies identity lookups and storage. Character
 overrides take precedence over account overrides and the action default. Action
 options may include `default_key`. Without an adapter, default resolution and
 client sync still work. `setOverride` and `clearOverride` return `false` with a
-reason when persistence is unavailable.
+reason when persistence is unavailable. If either identity service is absent,
+its lookup returns `nil` and the remaining keybind tiers still resolve.
 
 ```lua
 KeybindService.registerPreferenceAdapter({
     resolveIds = function(player)
         local source = player:getSource()
-        return AccountService.getAccountId(source), CharacterService.getActiveCharacterId(source)
+        local accountId = AccountService and AccountService.getAccountId(source)
+        local characterId = CharacterService and CharacterService.getActiveCharacterId(player)
+        return accountId, characterId
     end,
     get = PreferenceService.get,
     set = PreferenceService.set,
