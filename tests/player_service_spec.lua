@@ -37,10 +37,11 @@ local function freshPlayerService()
         syncPlayer = function(player) syncedPlayers[#syncedPlayers + 1] = player end,
     }
     dofile(ROOT .. '/core/shared/Obelisk.lua')
-    -- PlayerService's playerJoining handler calls SpawnManagerService.markConnecting;
-    -- stub it since these tests don't assert on SpawnManagerService behavior.
+    -- Capture spawn lifecycle calls so tests can distinguish new joins from
+    -- resource-start hydration.
+    local connectingPlayers = {}
     _G.SpawnManagerService = {
-        markConnecting = function(player) end,
+        markConnecting = function(player) connectingPlayers[#connectingPlayers + 1] = player end,
     }
     -- No handshake/session should be started. Disconnect clears rate buckets.
     _G.SecureEventService = {
@@ -55,12 +56,55 @@ local function freshPlayerService()
     Obelisk.on = function(name, fn) handlers[name] = fn; realOn(name, fn) end
     Obelisk.onClient = function() error('PlayerService must not register a handshake receiver') end
     dofile(ROOT .. '/core/server/Services/PlayerService.lua')
-    return PlayerService, handlers, syncedPlayers
+    return PlayerService, handlers, syncedPlayers, connectingPlayers
 end
 
 test('get: returns nil before playerJoining fires', function()
     local PlayerService = freshPlayerService()
     eq(PlayerService.get(7), nil)
+end)
+
+test('getAll: returns a dense list of registered players', function()
+    local PlayerService, handlers = freshPlayerService()
+    _G.source = 7
+    handlers['playerJoining']()
+    _G.source = 42
+    handlers['playerJoining']()
+    _G.source = nil
+
+    local players = PlayerService.getAll()
+    eq(#players, 2)
+    local sources = { [players[1]:getSource()] = true, [players[2]:getSource()] = true }
+    truthy(sources[7] and sources[42], 'getAll must return each registered player in a dense array')
+end)
+
+test('onResourceStart: hydrates existing numeric sources without spawn side effects', function()
+    local PlayerService, handlers, _, connectingPlayers = freshPlayerService()
+    _G.GetCurrentResourceName = function() return 'obelisk' end
+    _G.GetPlayers = function() return { '41', '42' } end
+
+    handlers['onResourceStart']('other-resource')
+    eq(PlayerService.get(41), nil, 'other resources must not trigger hydration')
+
+    handlers['onResourceStart']('obelisk')
+    local player = PlayerService.get(41)
+    truthy(player ~= nil, 'connected players must be registered when this resource starts')
+    eq(player:getSource(), 41, 'native string ids must be normalized to numeric sources')
+    eq(PlayerService.get('41'), nil, 'registry keys must remain numeric')
+    eq(#PlayerService.getAll(), 2)
+    eq(#connectingPlayers, 0, 'hydration must not restart the spawn lifecycle')
+
+    _G.source = 41
+    handlers['playerJoining']()
+    _G.source = nil
+    eq(PlayerService.get(41), player, 'a duplicate lifecycle event must not replace the hydrated Player')
+    eq(#connectingPlayers, 0, 'a duplicate lifecycle event must not restart spawn')
+
+    _G.source = 43
+    handlers['playerJoining']()
+    _G.source = nil
+    eq(#connectingPlayers, 1, 'new joins must still enter the spawn lifecycle')
+    eq(connectingPlayers[1], PlayerService.get(43))
 end)
 
 test('Player:getPosition: returns coordinates and ped for the registered player', function()
@@ -79,20 +123,28 @@ test('Player:getPosition: returns coordinates and ped for the registered player'
     local coords, ped = player:getPosition()
     eq(coords, expectedCoords)
     eq(ped, 107)
+    eq(player:getPed(), 107)
 
     PlayerService.registry[7] = {}
     eq(player:getPosition(), nil, 'stale Player wrappers must not resolve a position')
+    eq(player:getPed(), nil, 'stale Player wrappers must not resolve a ped')
 end)
 
-test('Player:getPosition: rejects a missing ped', function()
+test('Player:getPed and getPosition: reject missing or zero ped', function()
     local PlayerService, handlers = freshPlayerService()
-    _G.GetPlayerPed = function() return 0 end
+    local ped = 0
+    _G.GetPlayerPed = function() return ped end
     _G.GetEntityCoords = function() error('coordinates must not be requested for ped 0') end
     _G.source = 8
     handlers['playerJoining']()
     _G.source = nil
 
-    eq(PlayerService.get(8):getPosition(), nil)
+    local player = PlayerService.get(8)
+    eq(player:getPed(), nil)
+    eq(player:getPosition(), nil)
+    ped = nil
+    eq(player:getPed(), nil)
+    eq(player:getPosition(), nil)
 end)
 
 test('playerJoining: creates a Player with source, name, identifiers', function()
