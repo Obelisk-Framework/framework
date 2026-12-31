@@ -57,6 +57,10 @@ async function makeModule(name) {
       ]
     }
   ]);
+
+  if (features.features.includes('vue')) {
+    makeWebAsset.assertTargetName(moduleName);
+  }
   
   console.log(chalk.cyan(`\n📦 Creating module: ${moduleName}...\n`));
   

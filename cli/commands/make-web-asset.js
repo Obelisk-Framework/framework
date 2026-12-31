@@ -22,6 +22,7 @@ function assertTargetName(name) {
   if (!/^[A-Za-z0-9][A-Za-z0-9 _-]*$/.test(name || '') || name !== name.trim()) {
     throw new Error('Target name must be a single module or plugin directory name');
   }
+  normalizeName(name);
 }
 
 function targetDirectory(root, targetType, targetName) {
@@ -155,4 +156,5 @@ async function makeWebAsset(kind, name, options = {}) {
 }
 
 makeWebAsset.createWebAsset = createWebAsset;
+makeWebAsset.assertTargetName = assertTargetName;
 module.exports = makeWebAsset;

@@ -93,10 +93,10 @@ async function main() {
     const allClientFeatures = [
       'clientActions', 'clientCommands', 'clientEvents', 'clientNui', 'clientServices', 'clientMain', 'vue',
     ];
-    await withPrompts([{ features: allClientFeatures }], () => makeModule('Garage', { root: projectRoot }));
+    await withPrompts([{ features: allClientFeatures }], () => makeModule('Garage'));
     await withPrompts([
       { description: 'Shop example', author: 'Test', features: allClientFeatures },
-    ], () => makePlugin('Market', { root: projectRoot }));
+    ], () => makePlugin('Market'));
     const generatedTargets = [
       path.join(projectRoot, 'modules/Garage'),
       path.join(projectRoot, 'plugins/Market'),
@@ -135,11 +135,36 @@ async function main() {
       'core client services, including WebView, must load before module callbacks');
 
     const minimalRoot = path.join(projectRoot, 'modules', 'Emergency-Response');
-    await withPrompts([{ features: ['clientServices'] }], () => makeModule('Emergency-Response', { root: projectRoot }));
+    await withPrompts([{ features: ['clientServices'] }], () => makeModule('Emergency-Response'));
     assert.equal(await fs.pathExists(path.join(minimalRoot, 'client/main.lua')), false,
       'client main remains optional');
     assert.match(await fs.readFile(path.join(minimalRoot, 'client/services/ClientService.lua'), 'utf8'),
       /ModuleEmergencyResponseClientService = \{\}/, 'Lua service identifiers must normalize and namespace target names');
+
+    for (const invalidName of ['24Seven', ' Bad', 'Bad\tName']) {
+      const moduleTarget = path.join(projectRoot, 'modules', invalidName);
+      await assert.rejects(
+        withPrompts([{ features: ['vue'] }], () => makeModule(invalidName)),
+        /Name must start|Target name must/,
+      );
+      assert.equal(await fs.pathExists(moduleTarget), false,
+        `invalid Vue module name must be rejected before writing ${moduleTarget}`);
+
+      const pluginTarget = path.join(projectRoot, 'plugins', invalidName);
+      await assert.rejects(
+        withPrompts([{ description: 'Test', author: 'Test', features: ['vue'] }], () => makePlugin(invalidName)),
+        /Name must start|Target name must/,
+      );
+      assert.equal(await fs.pathExists(pluginTarget), false,
+        `invalid Vue plugin name must be rejected before writing ${pluginTarget}`);
+    }
+
+    await withPrompts([{ features: ['clientServices'] }], () => makeModule('24Seven'));
+    assert(await fs.pathExists(path.join(projectRoot, 'modules/24Seven')),
+      'non-Vue module names keep their existing rules');
+    await withPrompts([{ description: 'Test', author: 'Test', features: [] }], () => makePlugin('24Seven'));
+    assert(await fs.pathExists(path.join(projectRoot, 'plugins/24Seven')),
+      'non-Vue plugin names keep their existing rules');
 
     const cliSource = await fs.readFile(path.join(root, 'cli/index.js'), 'utf8');
     for (const command of ['make:page', 'make:component', 'make:element', 'make:store']) {

@@ -73,6 +73,10 @@ async function makePlugin(name) {
       ]
     }
   ]);
+
+  if (details.features.includes('vue')) {
+    makeWebAsset.assertTargetName(pluginName);
+  }
   
   console.log(chalk.cyan(`\n📦 Creating plugin: ${pluginName}...\n`));
   
