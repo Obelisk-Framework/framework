@@ -227,22 +227,12 @@ local function matchesOption(interaction, key, value)
     return actual == value
 end
 
-local function findNearbyInteraction(coords, actionId, optionKey, optionValue, liveId)
+local function findNearbyInteraction(coords, actionId, optionKey, optionValue)
     local function isEligible(id, interaction)
         return interaction and interaction.id == id and interaction.action == actionId
             and matchesOption(interaction, optionKey, optionValue) and interactionInRange(coords, interaction)
     end
 
-    if liveId ~= nil then
-        if type(liveId) ~= 'number' and type(liveId) ~= 'string' then return nil end
-        liveId = tonumber(liveId)
-        if not liveId or liveId < 1 or liveId % 1 ~= 0 then return nil end
-        local interaction = InteractionService.registry[liveId]
-        if isEligible(liveId, interaction) then
-            return interaction
-        end
-        return nil
-    end
     local best, bestDistance
     for id, interaction in pairs(InteractionService.registry) do
         if isEligible(id, interaction) then
@@ -256,17 +246,15 @@ local function findNearbyInteraction(coords, actionId, optionKey, optionValue, l
 end
 
 --- Authorize a server-side operation against a live, nearby interaction.
---- A caller-provided live id only narrows the server registry lookup; no
---- client-supplied interaction record is accepted. This revalidates access
---- policies without charging action or interaction cooldowns.
+--- This revalidates access policies without charging action or interaction
+--- cooldowns; no client-supplied interaction record is accepted.
 --- @param player Player
 --- @param actionId string Registered physical interaction action
 --- @param optionKey string|nil Optional key in the server interaction options
 --- @param optionValue number|string|nil Expected value for optionKey
---- @param liveId number|string|nil Optional live registry id
 --- @return boolean allowed
 --- @return table|string interaction or denial reason
-function InteractionService.authorize(player, actionId, optionKey, optionValue, liveId)
+function InteractionService.authorize(player, actionId, optionKey, optionValue)
     if type(actionId) ~= 'string' or actionId == '' then return false, 'Invalid interaction action' end
     if optionKey ~= nil and (type(optionKey) ~= 'string' or optionKey == '' or optionValue == nil
         or (type(optionValue) ~= 'number' and type(optionValue) ~= 'string')) then
@@ -280,16 +268,16 @@ function InteractionService.authorize(player, actionId, optionKey, optionValue, 
     local coords, initialPed = player:getPosition()
     if not coords then return false, 'Player is unavailable' end
     local initialAccessContext = getAccessContext(player)
-    local interaction = findNearbyInteraction(coords, actionId, optionKey, optionValue, liveId)
+    local interaction = findNearbyInteraction(coords, actionId, optionKey, optionValue)
     if not interaction then return false, 'No matching interaction is nearby' end
 
-    if not PolicyService or type(PolicyService.checkSync) ~= 'function' then
+    if not PolicyService or type(PolicyService.check) ~= 'function' then
         return false, 'Access checks are unavailable'
     end
-    local allowed, policyReason = PolicyService.checkSync(player, 'action', actionId)
+    local allowed, policyReason = PolicyService.check(player, 'action', actionId, nil, { accessOnly = true })
     if not allowed then return false, policyReason or 'Action access denied' end
     if interaction.dbInteractionId then
-        allowed, policyReason = PolicyService.checkSync(player, 'interaction', interaction.dbInteractionId)
+        allowed, policyReason = PolicyService.check(player, 'interaction', interaction.dbInteractionId, nil, { accessOnly = true })
         if not allowed then return false, policyReason or 'Interaction access denied' end
     end
 
