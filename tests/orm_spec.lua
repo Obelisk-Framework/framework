@@ -1410,11 +1410,12 @@ test('BaseModel.load: belongsToMany keeps related id distinct from pivot id', fu
     function Player:roles() return self:belongsToMany(Role, 'player_roles', 'player_id', 'role_id') end
 
     local original = Database.query
-    local statement
+    local expectedSelectPrefix = 'SELECT `roles`.* FROM `roles`'
+    local selectPrefix
     Database.query = function(sql)
-        statement = sql
+        selectPrefix = sql:match('^(SELECT .- FROM `roles`)')
         -- The pivot has id 80; only roles.id (8) belongs in the loaded model.
-        if sql:find('SELECT `roles`%.%*') then
+        if selectPrefix == expectedSelectPrefix then
             return {{id = 8, name = 'admin'}}
         end
         return {{id = 80, player_id = 3, role_id = 8, name = 'admin'}}
@@ -1426,7 +1427,7 @@ test('BaseModel.load: belongsToMany keeps related id distinct from pivot id', fu
 
     eq(roles[1].id, 8, 'loaded relation keeps the related model primary key')
     eq(roles[1].name, 'admin')
-    truthy(statement:find('SELECT `roles`%.%*'), 'explicit load selects only related table columns')
+    eq(selectPrefix, expectedSelectPrefix, 'explicit load selects only related table columns')
 end)
 
 test('BaseModel.with: belongsToMany interns one shared instance per related row so nested paths populate for every owner', function()
