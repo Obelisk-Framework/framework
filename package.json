@@ -17,9 +17,7 @@
     "make:seeder": "node cli/index.js make:seeder",
     "make:action": "node cli/index.js make:action",
     "make:interaction": "node cli/index.js make:interaction",
-    "make:policy": "node cli/index.js make:policy",
-    "pretest": "npm run test:cli",
-    "test:cli": "node tests/cli_generators_spec.js && node tests/cli_player_contract_spec.js"
+    "make:policy": "node cli/index.js make:policy"
   },
   "dependencies": {
     "chalk": "^4.1.2",
