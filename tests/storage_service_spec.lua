@@ -48,6 +48,29 @@ test('url dispatches to the selected adapter without a put/delete call', functio
     eq(Storage.url('some/key.png'), '/storage/some/key.png')
 end)
 
+test('uploadUrl uses the configured public origin and includes the resource route', function()
+    local originalGetConvar, originalGetConvarInt = _G.GetConvar, _G.GetConvarInt
+    _G.GetConvar = function(name, default)
+        if name == 'storage_public_url' then return '' end
+        return default
+    end
+    _G.GetConvarInt = function(name, default)
+        if name == 'storage_http_port' then return 30120 end
+        return default
+    end
+
+    truthy(Storage.init())
+    eq(Storage.uploadUrl(), 'http://127.0.0.1:30120/core/storage/upload')
+
+    _G.GetConvar = function(name, default)
+        if name == 'storage_public_url' then return 'https://files.example.test/base/' end
+        return default
+    end
+    eq(Storage.uploadUrl(), 'https://files.example.test/base/core/storage/upload')
+
+    _G.GetConvar, _G.GetConvarInt = originalGetConvar, originalGetConvarInt
+end)
+
 test('an unknown storage_driver fails init loudly rather than defaulting silently', function()
     _G.GetConvar = function(name, default)
         if name == 'storage_driver' then return 'nonsense' end
