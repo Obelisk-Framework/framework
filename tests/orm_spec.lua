@@ -1411,6 +1411,32 @@ test('BaseModel.with: belongsToMany assigns each instance only its own related r
     eq(#posts[3].tags, 0, 'belongsToMany: post 3 has no tags')
 end)
 
+test('BaseModel.load: belongsToMany keeps related id distinct from pivot id', function()
+    local Role = BaseModel:extend('roles')
+    local Player = BaseModel:extend('players')
+    function Player:roles() return self:belongsToMany(Role, 'player_roles', 'player_id', 'role_id') end
+
+    local original = Database.query
+    local expectedSelectPrefix = 'SELECT `roles`.* FROM `roles`'
+    local selectPrefix
+    Database.query = function(sql)
+        selectPrefix = sql:match('^(SELECT .- FROM `roles`)')
+        -- The pivot has id 80; only roles.id (8) belongs in the loaded model.
+        if selectPrefix == expectedSelectPrefix then
+            return {{id = 8, name = 'admin'}}
+        end
+        return {{id = 80, player_id = 3, role_id = 8, name = 'admin'}}
+    end
+
+    local player = Player:newFromQuery({id = 3})
+    local roles = player:load('roles')
+    Database.query = original
+
+    eq(roles[1].id, 8, 'loaded relation keeps the related model primary key')
+    eq(roles[1].name, 'admin')
+    eq(selectPrefix, expectedSelectPrefix, 'explicit load selects only related table columns')
+end)
+
 test('BaseModel.with: belongsToMany interns one shared instance per related row so nested paths populate for every owner', function()
     local Creator = BaseModel:extend('creators')
     local Tag = BaseModel:extend('tags')
