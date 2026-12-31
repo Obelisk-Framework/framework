@@ -2,6 +2,7 @@ const inquirer = require('inquirer');
 const fs = require('fs-extra');
 const path = require('path');
 const chalk = require('chalk');
+const { buildMigrationTimestamp, registerMigration } = require('../utils');
 
 async function makePlugin(name) {
   console.log(chalk.blue('\n🔌 Obelisk Plugin Generator\n'));
@@ -113,7 +114,7 @@ return Config
   }
   
   // Create main server file
-  await generatePluginServer(pluginDir, pluginName, details.features);
+  await generatePluginServer(pluginDir, pluginName);
   
   // Create main client file
   await generatePluginClient(pluginDir, pluginName, details.features);
@@ -168,35 +169,6 @@ async function getFrameworkMajor() {
   return null;
 }
 
-function buildMigrationTimestamp() {
-  const now = new Date();
-  const year = now.getFullYear();
-  const month = String(now.getMonth() + 1).padStart(2, '0');
-  const day = String(now.getDate()).padStart(2, '0');
-  const hours = String(now.getHours()).padStart(2, '0');
-  const minutes = String(now.getMinutes()).padStart(2, '0');
-  const seconds = String(now.getSeconds()).padStart(2, '0');
-  return `${year}_${month}_${day}_${hours}${minutes}${seconds}`;
-}
-
-async function registerMigration(migrationsJsonPath, migrationName) {
-  let migrationsData = { migrations: [] };
-
-  if (await fs.pathExists(migrationsJsonPath)) {
-    migrationsData = await fs.readJson(migrationsJsonPath);
-  }
-
-  if (!migrationsData.migrations) {
-    migrationsData.migrations = [];
-  }
-
-  if (!migrationsData.migrations.includes(migrationName)) {
-    migrationsData.migrations.push(migrationName);
-  }
-
-  await fs.writeJson(migrationsJsonPath, migrationsData, { spaces: 2 });
-}
-
 async function generatePluginMigration(pluginDir, pluginName) {
   const migrationsDir = path.join(pluginDir, 'server', 'migrations');
   await fs.ensureDir(migrationsDir);
@@ -231,12 +203,14 @@ async function generatePluginActions(pluginDir, pluginName) {
   await fs.ensureDir(path.join(pluginDir, 'server', 'actions'));
   
   const actionContent = `-- Example action for ${pluginName}
-return function(source, data)
-    print('[${pluginName}] Example action triggered by player ' .. source)
+ActionService.register('plugin_${pluginName.toLowerCase()}_example', function(player, data)
+    if not player or type(player.getSource) ~= 'function' then return false, 'Player not found' end
+    local source = player:getSource()
+    print('[${pluginName}] Example action triggered by player ' .. tostring(source))
     
     -- Add your action logic here
-    NotificationService.success(source, '${pluginName}', 'Action executed successfully!')
-end
+    return true
+end, { label = 'Example' })
 `;
   
   await fs.writeFile(path.join(pluginDir, 'server', 'actions', 'ExampleAction.lua'), actionContent);
@@ -247,9 +221,7 @@ async function generatePluginCommands(pluginDir, pluginName) {
   await fs.ensureDir(path.join(pluginDir, 'server', 'commands'));
   
   const commandContent = `-- Example command for ${pluginName}
-RegisterCommand('${pluginName.toLowerCase()}', function(source, args, rawCommand)
-    local player = source
-    
+Obelisk.registerCommand('${pluginName.toLowerCase()}', function(player, args, rawCommand)
     -- Add your command logic here
     NotificationService.info(player, '${pluginName}', 'Command executed!')
 end, false)
@@ -309,7 +281,7 @@ import { ref } from 'vue'
   console.log(chalk.gray(`  ✓ Created Vue UI structure`));
 }
 
-async function generatePluginServer(pluginDir, pluginName, features) {
+async function generatePluginServer(pluginDir, pluginName) {
   await fs.ensureDir(path.join(pluginDir, 'server'));
   
   const serverContent = `--- ${pluginName} Plugin - Server Main
@@ -320,10 +292,6 @@ Citizen.CreateThread(function()
     print('[${pluginName}] Loaded successfully!')
 end)
 
--- Register actions
-${features.includes('actions') ? `ActionService.register('${pluginName.toLowerCase()}_example', function(source, data)
-    print('[${pluginName}] Action triggered')
-end)` : ''}
 `;
   
   await fs.writeFile(path.join(pluginDir, 'server', 'main.lua'), serverContent);

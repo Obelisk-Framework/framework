@@ -1209,21 +1209,28 @@ test('BaseModel load: belongsTo with a non-primary-key ownerKey matches on that 
 
     function ScheduledJob:action() return self:belongsTo(Action, 'action_id', 'name') end
 
+    local actionSql, actionParams
     local original = Database.query
     Database.query = function(sql, params)
         if sql:find('FROM `scheduled_jobs`') then
             return {{ id = 1, action_id = 'give_item' }}
         elseif sql:find('FROM `actions`') then
-            eqList(params, {'give_item'}, 'belongsTo: queried by ownerKey value, not the jobs.id row id')
+            actionSql, actionParams = sql, params
             return {{ id = 99, name = 'give_item', label = 'Give Item' }}
         end
         return {}
     end
 
-    local job = ScheduledJob:find(1)
-    local action = job:load('action')
+    local ok, action = pcall(function()
+        local job = ScheduledJob:find(1)
+        return job:load('action')
+    end)
     Database.query = original
+    if not ok then error(action, 2) end
 
+    truthy(actionSql, 'belongsTo: related row query issued')
+    truthy(actionSql:find('WHERE `name`', 1, true), 'belongsTo: queried by configured ownerKey')
+    eqList(actionParams, {'give_item'}, 'belongsTo: bound the foreign key value')
     truthy(action, 'belongsTo: related row found via ownerKey match')
     eq(action.label, 'Give Item', 'belongsTo: correct row returned despite id (99) != foreignValue (give_item)')
 end)
@@ -1841,6 +1848,32 @@ test('BaseModel.load: belongsToMany keeps the related ID when the pivot also has
     eq(tags[1].attributes.post_id, 1, 'pivot foreign key is available for grouping')
 end)
 
+test('BaseModel.load: belongsToMany keeps related id distinct from pivot id', function()
+    local Role = BaseModel:extend('roles')
+    local Player = BaseModel:extend('players')
+    function Player:roles() return self:belongsToMany(Role, 'player_roles', 'player_id', 'role_id') end
+
+    local original, relatedQuery = Database.query
+    Database.query = function(sql)
+        relatedQuery = sql
+        -- A joined projection must keep roles.id distinct from the pivot id.
+        if sql:find('JOIN `player_roles`', 1, true)
+            and not sql:find('SELECT `roles`.*', 1, true) then
+            return {{id = 80, player_id = 3, role_id = 8, name = 'admin'}}
+        end
+        return {{id = 8, player_id = 3, name = 'admin'}}
+    end
+
+    local player = Player:newFromQuery({id = 3})
+    local roles = player:load('roles')
+    Database.query = original
+
+    truthy(relatedQuery:find('JOIN `player_roles`', 1, true), 'relation is scoped through its pivot table')
+    truthy(relatedQuery:find('SELECT `roles`.*', 1, true), 'query selects related columns without the pivot id')
+    eq(roles[1].id, 8, 'loaded relation keeps the related model primary key')
+    eq(roles[1].name, 'admin')
+end)
+
 test('BaseModel.with: belongsToMany interns one shared instance per related row so nested paths populate for every owner', function()
     local Creator = BaseModel:extend('creators')
     local Tag = BaseModel:extend('tags')
@@ -2240,6 +2273,38 @@ test('parseConnectionString: postgres scheme defaults port 5432', function()
     local cfg = Database.parseConnectionString('postgres://obelisk:secret@db/fivem')
     eq(cfg.driver, 'postgres')
     eq(cfg.port, 5432)
+end)
+
+test('parseConnectionString: percent-encoded credential delimiters are decoded after parsing', function()
+    local cfg = Database.parseConnectionString('mysql://app%40service:p%3A%2F%2Fss%40word@db:3307/fivem')
+    eq(cfg.user, 'app@service')
+    eq(cfg.password, 'p://ss@word')
+    eq(cfg.host, 'db')
+    eq(cfg.port, 3307)
+end)
+
+test('parseConnectionString: an empty password overrides the configured fallback', function()
+    local originalConfig, originalDialect = Database.config, Database.dialect
+    local originalConnector, originalGetConvar = Database.connector, _G.GetConvar
+    local originalGetConvarInt, originalGetResourceState = _G.GetConvarInt, _G.GetResourceState
+    Database.config = {
+        host = 'old-db', port = 3306, user = 'old-user', password = 'fallback',
+        database = 'old-db-name', driver = 'mysql', charset = 'utf8mb4',
+    }
+    _G.GetConvar = function(name, default)
+        if name == 'mysql_connection_string' then return 'mysql://app:@db/fivem' end
+        return default
+    end
+    _G.GetConvarInt = function(_, default) return default end
+    _G.GetResourceState = function(name) return name == 'oxmysql' and 'started' or 'stopped' end
+
+    local ok = Database.init()
+    local passwordAfterInit = Database.config.password
+
+    Database.config, Database.dialect, Database.connector = originalConfig, originalDialect, originalConnector
+    _G.GetConvar, _G.GetConvarInt, _G.GetResourceState = originalGetConvar, originalGetConvarInt, originalGetResourceState
+    truthy(ok, 'init should preserve the normal MySQL connector path')
+    eq(passwordAfterInit, '', 'an explicit empty URI password must not leave the fallback configured')
 end)
 
 test('Database.init: db_driver convar wins over connection-string scheme', function()

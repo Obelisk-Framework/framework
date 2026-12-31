@@ -248,6 +248,27 @@ test('nil relations are cached and unsaved deletion completes immediately', func
     eq(#threads, 1)
 end)
 
+test('loadAsync belongsTo uses the configured owner key', function()
+    local Customer = BaseModel:extend('customers')
+    local Order = BaseModel:extend('orders')
+    function Order.relations:customer() return self:belongsTo(Customer, 'customer_code', 'code') end
+
+    Database.executeQuery = function(sql, params)
+        assert(sql:find('WHERE `code`', 1, true), 'belongsTo queries the owner key')
+        eq(params[1], 'cust-1')
+        coroutine.yield('read')
+        return {{id = 10, code = 'cust-1'}}
+    end
+
+    local order = Order.new({customer_code = 'cust-1'})
+    local customer
+    order:loadAsync('customer', function(value) customer = value end)
+    eq(customer, nil)
+    eq(resume(threads[1]), 'read')
+    finish()
+    eq(customer.id, 10)
+end)
+
 test('writes work without callbacks and failed writes do not fire success hooks', function()
     local Widget = BaseModel:extend('widgets')
     local hooks = 0

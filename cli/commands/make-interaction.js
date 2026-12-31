@@ -2,6 +2,7 @@ const inquirer = require('inquirer');
 const fs = require('fs-extra');
 const path = require('path');
 const chalk = require('chalk');
+const { getDirectories } = require('../utils');
 
 async function makeInteraction(name) {
   console.log(chalk.blue('\n🎯 Obelisk Interaction Generator\n'));
@@ -119,15 +120,6 @@ end)
   console.log(chalk.yellow(`\n  ⚠️  Don't forget to:`));
   console.log(chalk.gray(`  1. Update the coordinates in the file`));
   console.log(chalk.gray(`  2. Create the '${details.actionId}' action if it doesn't exist\n`));
-}
-
-async function getDirectories(source) {
-  try {
-    const items = await fs.readdir(source, { withFileTypes: true });
-    return items.filter(item => item.isDirectory()).map(item => item.name);
-  } catch (error) {
-    return [];
-  }
 }
 
 module.exports = makeInteraction;
