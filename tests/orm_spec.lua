@@ -1561,12 +1561,128 @@ test('BaseModel.relations: bare property access lazily resolves and caches', fun
     eq(queryCount, queryCountAfterFirst, 'second access should not requery')
 end)
 
+test('BaseModel direct relation methods: property access lazily loads and method calls stay lazy', function()
+    local Customer = BaseModel:extend('customers')
+    local Address = BaseModel:extend('addresses')
+    local Region = BaseModel:extend('regions')
+    local Order = BaseModel:extend('orders')
+    local customerDefinitionCalls = 0
+    function Order:customer()
+        customerDefinitionCalls = customerDefinitionCalls + 1
+        return self:belongsTo(Customer, 'customer_id')
+    end
+    function Customer:address() return self:belongsTo(Address, 'address_id') end
+    function Address:region() return self:belongsTo(Region, 'region_id') end
+
+    local originalQuery = Database.query
+    local queryCount = 0
+    Database.query = function(sql)
+        queryCount = queryCount + 1
+        if sql:find('FROM `customers`', 1, true) then
+            return {{ id = 1, name = 'Ada', key = 'customer-key', address_id = 2 }}
+        end
+        if sql:find('FROM `addresses`', 1, true) then
+            return {{ id = 2, city = 'Metropolis', region_id = 3 }}
+        end
+        if sql:find('FROM `regions`', 1, true) then
+            return {{ id = 3, name = 'North' }}
+        end
+        if sql:find('FROM `orders`', 1, true) then
+            return {{ id = 10, customer_id = 1 }}
+        end
+        return {}
+    end
+
+    local order = Order.new({ id = 10, customer_id = 1 })
+    local descriptor = order:customer()
+    eq(descriptor.type, 'belongsTo', 'a direct method call returns its descriptor')
+    eq(customerDefinitionCalls, 1, 'the direct method runs when called')
+    eq(queryCount, 0, 'calling the method does not load the relation')
+    local customerProxy = order.customer
+    eq(customerDefinitionCalls, 1, 'looking up the property does not probe the method')
+    eq(customerProxy.name, 'Ada', 'property access loads the relation')
+    eq(customerDefinitionCalls, 2, 'loading invokes the definition once')
+    eq(order.customer.key, 'customer-key', 'property names used by proxy internals pass through')
+    eq(order.customer.address.city, 'Metropolis', 'nested property access loads nested direct methods')
+    eq(queryCount, 2, 'repeated and nested cached property access does not add queries')
+
+    local loadedCustomer = order:load('customer')
+    eq(loadedCustomer, order.relations.customer, ':load returns the exact cached model instance')
+    eq(getmetatable(loadedCustomer), Customer, ':load returns a Customer model, not the property proxy')
+
+    local nestedOrder = Order.new({ id = 11, customer_id = 1 })
+    local nestedDescriptor = nestedOrder.customer:address()
+    eq(nestedDescriptor.type, 'belongsTo', 'nested direct method calls use the loaded model as self')
+    eq(queryCount, 3, 'calling a nested relation method loads its owner but not the relation')
+    local nestedAddress = nestedOrder.customer:load('address')
+    eq(nestedAddress.city, 'Metropolis', 'nested proxy :load() resolves an uncached relation')
+    eq(nestedAddress, nestedOrder:load('customer'):load('address'), 'nested :load() returns the exact model')
+    eq(queryCount, 4, 'nested :load() queries once and reuses the cached value')
+    local regionDescriptor = nestedOrder.customer.address:region()
+    eq(regionDescriptor.type, 'belongsTo', 'deeper direct method calls receive the loaded address as self')
+    eq(queryCount, 4, 'a deeper method call does not load its relation')
+    local region = nestedOrder.customer.address:load('region')
+    eq(region.name, 'North', 'deeper proxy :load() resolves an uncached relation')
+    eq(region, nestedOrder:load('customer'):load('address'):load('region'), 'deeper :load() returns the exact model')
+    eq(queryCount, 5, 'deeper :load() queries once and reuses the cached value')
+
+    local eagerOrders = Order:with('customer.address'):get()
+    eq(queryCount, 8, 'eager loading fetches the order and both relationship levels')
+    eq(eagerOrders[1].customer.address.city, 'Metropolis', 'eager values are visible through the proxy')
+    eq(queryCount, 8, 'reading eager values does not query again')
+    eq(eagerOrders[1]:customer().type, 'belongsTo', 'method calls remain callable after eager loading')
+    eq(queryCount, 8, 'calling the relation method after eager loading does not query')
+    Database.query = originalQuery
+end)
+
+test('BaseModel direct relation methods: missing values cache nil and list properties support indexing and length', function()
+    local Child = BaseModel:extend('children')
+    local Customer = BaseModel:extend('customers')
+    local Order = BaseModel:extend('orders')
+    function Order:customer() return self:belongsTo(Customer, 'customer_id') end
+    function Customer:children() return self:hasMany(Child, 'customer_id') end
+
+    local originalQuery = Database.query
+    local queryCount = 0
+    Database.query = function(sql)
+        queryCount = queryCount + 1
+        if sql:find('FROM `customers`', 1, true) then return {} end
+        if sql:find('FROM `children`', 1, true) then
+            return {
+                { id = 20, customer_id = 2, name = 'First' },
+                { id = 21, customer_id = 2, name = 'Second' },
+            }
+        end
+        return {}
+    end
+
+    local missing = Order.new({ id = 10, customer_id = 999 })
+    eq(missing:load('customer'), nil, 'a missing belongsTo returns nil')
+    eq(missing:load('customer'), nil, 'a missing value remains nil on repeated loads')
+    eq(missing.customer.name, nil, 'property traversal through a missing relation returns nil')
+    eq(queryCount, 1, 'a missing value is queried once and then cached')
+
+    local customer = Customer.new({ id = 2 })
+    eq(#customer.children, 2, 'length reads the lazily loaded list')
+    eq(customer.children[1].name, 'First', 'numeric indexing reads a list item')
+    eq(customer.children[2].name, 'Second', 'numeric indexing reaches later list items')
+    eq(queryCount, 2, 'length and indexing share the cached list')
+    Database.query = originalQuery
+end)
+
 test('BaseModel.relations: does not collide with regular methods', function()
     local Widget = BaseModel:extend('widgets')
     function Widget:describe() return 'a widget' end
+    function Widget:format(value, suffix) return tostring(self.id) .. value .. suffix end
 
     local widget = Widget.new({id = 1})
     eq(widget:describe(), 'a widget', 'a plain method (not registered via .relations) is untouched')
+    eq(widget:format('a', 'b'), '1ab', 'custom methods remain callable with colon syntax')
+    eq(widget.format(widget, 'c', 'd'), '1cd', 'custom methods preserve dot-call arguments')
+    local extractedFormat = widget.format
+    eq(extractedFormat(widget, 'e', 'f'), '1ef', 'extracted methods receive their explicit receiver')
+    eq(widget.load, BaseModel.load, 'framework methods remain unwrapped')
+    eq(widget.new, Widget.new, 'the per-model framework factory remains unwrapped')
 end)
 
 test('BaseModel:relation() returns the descriptor, both from a class and an instance', function()
@@ -1656,8 +1772,8 @@ end)
 test('BaseModel.relations: old-style (function directly on the model) relations still work via :with()', function()
     -- Backward compatibility: `function Model:xRelation() return
     -- self:hasOne(...) end` (not registered via `Model.relations`) must
-    -- keep working for :with()/eagerLoad -- it just doesn't get the new
-    -- bare-property lazy-load behavior.
+    -- keep working for :with()/eagerLoad and can be traversed through its
+    -- direct-method property proxy without explicit registration.
     local Customer = BaseModel:extend('customers')
     local Order = BaseModel:extend('orders')
     function Customer:ordersRelation() return self:hasMany(Order, 'customer_id') end
@@ -1670,6 +1786,7 @@ test('BaseModel.relations: old-style (function directly on the model) relations 
 
     local customers = Customer:with('ordersRelation'):get()
     eq(#customers[1]:load('ordersRelation'), 1, 'old-style definer still eager-loads via :with()')
+    eq(customers[1].ordersRelation[1].total, 5, 'old-style definer works through property access')
 end)
 
 test('BaseModel instance: .field reads attributes directly', function()

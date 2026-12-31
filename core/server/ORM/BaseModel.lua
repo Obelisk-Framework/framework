@@ -21,6 +21,46 @@ assert(type(HasAttributes) == 'table', '[ORM] HasAttributes.lua must load before
 local HOOK_NAMES = { afterSave = true, afterDelete = true }
 
 BaseModel = {}
+local directMethodProxyTargets = setmetatable({}, { __mode = 'k' })
+
+local function directMethodProxy(instance, key, method)
+    local proxy
+    proxy = setmetatable({}, {
+        __call = function(_, receiver, ...)
+            if directMethodProxyTargets[receiver] == instance then
+                receiver = instance
+            end
+            return method(receiver, ...)
+        end,
+        __index = function(_, property)
+            local relation = instance:load(key)
+            directMethodProxyTargets[proxy] = relation
+            if not relation then return nil end
+
+            local value = relation[property]
+            local attributes = rawget(relation, 'attributes')
+            if (attributes and attributes[property] ~= nil) or rawget(relation, property) ~= nil then
+                return value
+            end
+
+            if type(value) == 'function' then
+                return function(receiver, ...)
+                    if receiver == proxy then
+                        receiver = relation
+                    end
+                    return value(receiver, ...)
+                end
+            end
+            return value
+        end,
+        __len = function()
+            local relation = instance:load(key)
+            return relation and #relation or 0
+        end,
+    })
+    return proxy
+end
+
 local function modelIndex(instance, key)
     local class = getmetatable(instance) or BaseModel
     local attrs = rawget(instance, 'attributes')
@@ -29,7 +69,10 @@ local function modelIndex(instance, key)
     end
     local method = class[key]
     if type(method) == 'function' then
-        return method
+        if method == BaseModel[key] or (key == 'new' and rawget(class, key) == method) then
+            return method
+        end
+        return directMethodProxy(instance, key, method)
     end
     local rels = rawget(instance, 'relations')
     if rels and rels[key] ~= nil then

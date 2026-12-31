@@ -222,6 +222,8 @@ local shells = character:shells()
 
 Relation reads support `where`, `whereIn`, null filters, ordering, limits, offsets, `with`, `get`, `first`, `count`, and `exists`. Direct methods stay callable after `with()` or `load()`; read their eager or cached value with `character:load('shells')`.
 
+Direct relationship methods can also be traversed as properties: `order.customer.name`, `customer.orders[1]`, and `#customer.orders` lazily use `:load()`. Calling `order:customer()` still returns the relationship descriptor without loading. Instance methods are exposed through callable proxies to support both forms, so use `order:load('customer')` when you need the related model itself or need to check whether it is `nil`; the bare `order.customer` proxy is not the related model and does not compare equal to it.
+
 Keep relation definitions bare: return the relationship descriptor without chaining query methods. Apply filters and eager loads at the call site, such as `character:shells():where('enabled', true):get()`. `:load()`, `:with()`, and `whereHas()` use the relationship metadata and reject definitions that already chain filters or `with()`.
 
 Many-to-many relation descriptors provide scoped pivot writes:
