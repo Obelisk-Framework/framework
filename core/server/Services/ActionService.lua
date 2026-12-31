@@ -5,12 +5,11 @@ ActionService = {}
 ActionService.registry = {}
 ActionService.idToActionId = {}
 ActionService.pendingRegistrations = {}
-ActionService.cooldowns = {}
 
 --- Register a new action
 --- @param actionId string Unique identifier for the action
 --- @param handler function Function to execute: function(player, data)
---- @param options table Optional metadata; cooldown is per-player milliseconds, and 0 disables it.
+--- @param options table Optional metadata (description, etc.)
 function ActionService.register(actionId, handler, options)
     options = options or {}
     if ActionService.registry[actionId] then
@@ -79,39 +78,11 @@ function ActionService.resolveDbId(dbId)
     return ActionService.idToActionId[dbId]
 end
 
-local function notifyDenied(player, reason)
-    if not NotificationService or not player then return end
-    NotificationService.notify(player, {
-        type = 'error',
-        title = player:_('core.access_denied_title'),
-        description = reason or player:_('core.action_denied')
-    })
-end
-
-local function reserveCooldown(player, actionId, action)
-    local duration = action.options and action.options.cooldown
-    if duration == nil then duration = Settings.actions.defaultCooldown end
-    if duration <= 0 or not player or type(player.getSource) ~= 'function' then return true end
-
-    local source = player:getSource()
-    local playerCooldowns = ActionService.cooldowns[source]
-    local now = GetGameTimer()
-    local lastUse = playerCooldowns and playerCooldowns[actionId]
-    if lastUse and now - lastUse < duration then
-        return false
-    end
-
-    playerCooldowns = playerCooldowns or {}
-    playerCooldowns[actionId] = now
-    ActionService.cooldowns[source] = playerCooldowns
-    return true
-end
-
 --- Execute an action and return its final outcome, awaiting asynchronous work.
 --- @param player Player|nil
 --- @param actionId string
 --- @param data table|nil
---- @param serverGuard function|nil Internal server-only guard run after before-hooks and before cooldown reservation.
+--- @param serverGuard function|nil Internal server-only guard run after before-hooks and before the action handler.
 --- @return boolean ok
 --- @return string reason
 function ActionService.execute(player, actionId, data, serverGuard)
@@ -154,12 +125,6 @@ function ActionService.execute(player, actionId, data, serverGuard)
                 end
             end
 
-            if not reserveCooldown(player, actionId, action) then
-                notifyDenied(player)
-                finish(false, 'denied')
-                return
-            end
-
             local success, result, reason = pcall(action.handler, player, data)
             if not success then
                 print('[ActionService] Error executing action ' .. actionId .. ': ' .. tostring(result))
@@ -188,7 +153,13 @@ function ActionService.execute(player, actionId, data, serverGuard)
             if not allowed then
                 local source = player and player:getSource() or 'system'
                 print('[ActionService] Action denied by policy: ' .. actionId .. ' for player ' .. tostring(source))
-                notifyDenied(player, reason)
+                if NotificationService and player then
+                    NotificationService.notify(player, {
+                        type = 'error',
+                        title = player:_('core.access_denied_title'),
+                        description = reason or player:_('core.action_denied')
+                    })
+                end
                 finish(false, 'denied')
                 return
             end
@@ -239,10 +210,6 @@ end
 --- Net event handler for client-triggered actions
 Obelisk.onClient('core:client:action-execute', function(player, actionId, data)
     ActionService.execute(player, actionId, data)
-end)
-
-Obelisk.on('playerDropped', function()
-    ActionService.cooldowns[source] = nil
 end)
 
 return ActionService

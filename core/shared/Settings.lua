@@ -10,11 +10,9 @@ local DEFAULTS = {
     currencySymbol = '$',
     currencyPosition = 'before',
     timezoneOffsetMinutes = 0,
-    actionDefaultCooldown = 1000,
 }
 
 Settings.format = {}
-Settings.actions = {}
 
 function Settings.init()
     Settings.format = {
@@ -24,9 +22,6 @@ function Settings.init()
         currencySymbol = GetConvar('currency_symbol', DEFAULTS.currencySymbol),
         currencyPosition = GetConvar('currency_position', DEFAULTS.currencyPosition),
         timezoneOffsetMinutes = GetConvarInt('timezone_offset_minutes', DEFAULTS.timezoneOffsetMinutes),
-    }
-    Settings.actions = {
-        defaultCooldown = GetConvarInt('action_default_cooldown', DEFAULTS.actionDefaultCooldown),
     }
 end
 
