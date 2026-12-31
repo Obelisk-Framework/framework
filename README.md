@@ -61,24 +61,31 @@ The [installation guide](https://obelisk-framework.github.io/docs/guide/installa
 
 For framework concepts, see the [ORM guide](https://obelisk-framework.github.io/docs/concepts/orm.html) and [modules and plugins guide](https://obelisk-framework.github.io/docs/concepts/modules-and-plugins.html).
 
-## Action keybind preferences
+## Optional module adapters
 
-Action options may include `default_key`. Server keybind resolution uses that
-default when no preference adapter is installed. A module can register identity
-lookups and persistence with `KeybindService.registerPreferenceAdapter`:
+Core defines the behavior, defaults, and a small interface for each optional
+capability. The module registers its adapter directly with the core service
+that uses it.
+
+### Action keybind preferences
+
+The preferences module supplies identity lookups and storage. Character
+overrides take precedence over account overrides and the action default. Action
+options may include `default_key`. Without an adapter, default resolution and
+client sync still work. `setOverride` and `clearOverride` return `false` with a
+reason when persistence is unavailable.
 
 ```lua
 KeybindService.registerPreferenceAdapter({
-    resolveIds = function(player) return accountId, characterId end,
-    get = getPreference,
-    set = setPreference,
-    clear = clearPreference,
+    resolveIds = function(player)
+        local source = player:getSource()
+        return AccountService.getAccountId(source), CharacterService.getActiveCharacterId(source)
+    end,
+    get = PreferenceService.get,
+    set = PreferenceService.set,
+    clear = PreferenceService.clear,
 })
 ```
-
-Without an adapter, keybind sync still works with action defaults, while
-`setOverride` and `clearOverride` return `false` with a reason.
-
 
 ## Client/server event migration
 
