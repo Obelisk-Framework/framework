@@ -1729,6 +1729,28 @@ test('BaseModel.with: single-level eager load batches into one query per relatio
     eq(orders[2]:load('customer').name, 'Bob', 'with: relation is cached for :load()')
 end)
 
+test('BaseModel.with: belongsTo matches string IDs to integer owner keys without folding leading zeros', function()
+    local Customer = BaseModel:extend('customers')
+    local Order = BaseModel:extend('orders')
+    function Order:customer() return self:belongsTo(Customer, 'customer_id') end
+
+    local original = Database.query
+    Database.query = function(sql)
+        if sql:find('FROM `orders`') then
+            return {{id = 1, customer_id = '4'}, {id = 2, customer_id = '004'}}
+        elseif sql:find('FROM `customers`') then
+            return {{id = 4, name = 'Four'}}
+        end
+        return {}
+    end
+
+    local orders = Order:with('customer'):get()
+    Database.query = original
+
+    eq(orders[1]:load('customer').name, 'Four', 'canonical string FK matches integer owner key')
+    eq(orders[2]:load('customer'), nil, 'leading-zero string FK remains distinct from integer owner key')
+end)
+
 test('BaseModel.with: nested dot-path batches one query per segment', function()
     local Address = BaseModel:extend('addresses')
     local Customer = BaseModel:extend('customers')
@@ -1802,8 +1824,8 @@ test('BaseModel.with: belongsToMany assigns each instance only its own related r
         elseif sql:find('FROM `tags`') then
             -- Post 1 -> tag A only, Post 2 -> tag B only, Post 3 -> no tags.
             return {
-                {id = 100, name = 'A', post_id = 1},
-                {id = 200, name = 'B', post_id = 2},
+                {id = 100, name = 'A', __obelisk_pivot_owner_key = 1},
+                {id = 200, name = 'B', __obelisk_pivot_owner_key = 2},
             }
         end
         return {}
@@ -1820,25 +1842,52 @@ test('BaseModel.with: belongsToMany assigns each instance only its own related r
     eq(#posts[3]:load('tags'), 0, 'belongsToMany: post 3 has no tags')
 end)
 
-test('BaseModel.load: belongsToMany keeps the related ID when the pivot also has an id', function()
+test('BaseModel.load: belongsToMany isolates the pivot key from same-named related columns and writes', function()
     local Tag, Post = BaseModel:extend('tags'), BaseModel:extend('posts')
     function Post:tags() return self:belongsToMany(Tag, 'post_tags', 'post_id', 'tag_id') end
 
-    local original, relatedQuery = Database.query
-    Database.query = function(sql)
-        relatedQuery = sql
-        return {{ id = 101, name = 'A', post_id = 1 }}
+    local originalQuery, originalExecuteQuery = Database.query, Database.executeQuery
+    local relatedQuery, relatedParams, writes = nil, nil, {}
+    Database.executeQuery = function(sql, params)
+        if sql:find('SELECT ', 1, true) == 1 then
+            relatedQuery = sql
+            relatedParams = params
+            return {
+                {id = 101, name = 'A', __obelisk_pivot_owner_key = 1},
+                {id = 102, name = 'B', post_id = 'tag-owned', __obelisk_pivot_owner_key = 1},
+            }
+        end
+        writes[#writes + 1] = {sql = sql, params = params}
+        return {affectedRows = 1}
+    end
+    Database.query = function(sql, params)
+        return Database.executeQuery(sql, params)
     end
 
-    local tags = Post.new({ id = 1 }):load('tags')
-    Database.query = original
+    local tags = Post.new({ id = '1' }):load('tags')
+    tags[1]:update({name = 'A2'})
+    tags[2]:update({name = 'B2'})
+    Database.query, Database.executeQuery = originalQuery, originalExecuteQuery
 
-    truthy(relatedQuery:find('SELECT `tags`.*, `post_tags`.`post_id`', 1, true),
-        'query selects related columns and only the pivot key needed for grouping')
-    falsy(relatedQuery:find('SELECT *', 1, true), 'query avoids colliding related and pivot ids')
-    eq(#tags, 1)
+    eqList(relatedParams, {'1'}, 'belongsToMany binds the string owner ID')
+    truthy(relatedQuery:find('SELECT `tags`.*, `post_tags`.`post_id` AS `__obelisk_pivot_owner_key`', 1, true),
+        'query aliases the pivot grouping key outside the related model columns')
+    falsy(relatedQuery:find('SELECT *', 1, true), 'query avoids colliding related and pivot IDs')
+    eq(#tags, 2, 'string owner ID matches the numeric pivot key')
     eq(tags[1].attributes.id, 101, 'related primary key is retained')
-    eq(tags[1].attributes.post_id, 1, 'pivot foreign key is available for grouping')
+    eq(tags[1].attributes.post_id, nil, 'pivot foreign key is not exposed as a related attribute')
+    eq(tags[1].attributes.__obelisk_pivot_owner_key, nil, 'internal grouping alias is removed after hydration')
+    eq(tags[1].original.__obelisk_pivot_owner_key, nil, 'internal grouping alias is absent from the original snapshot')
+    eq(tags[2].attributes.post_id, 'tag-owned', 'a real related column with the same name is preserved')
+    eq(#writes, 2, 'both hydrated tags can be updated')
+    falsy(writes[1].sql:find('`post_id` =', 1, true), 'pivot key is not written to a related table')
+    truthy(writes[2].sql:find('`post_id` =', 1, true), 'real related post_id remains writable')
+    local hasRelatedPostId = false
+    for _, value in ipairs(writes[2].params) do
+        if value == 'tag-owned' then hasRelatedPostId = true end
+        falsy(value == 1, 'pivot owner key is absent from related write bindings')
+    end
+    truthy(hasRelatedPostId, 'related write keeps the same-named real column value')
 end)
 
 test('BaseModel.with: belongsToMany interns one shared instance per related row so nested paths populate for every owner', function()
@@ -1858,8 +1907,8 @@ test('BaseModel.with: belongsToMany interns one shared instance per related row 
             -- Both posts share the SAME tag (id = 100) via two distinct
             -- pivot rows.
             return {
-                {id = 100, name = 'A', post_id = 1},
-                {id = 100, name = 'A', post_id = 2},
+                {id = 100, name = 'A', __obelisk_pivot_owner_key = 1},
+                {id = 100, name = 'A', __obelisk_pivot_owner_key = 2},
             }
         elseif sql:find('FROM `creators`') then
             creatorQueryCount = creatorQueryCount + 1

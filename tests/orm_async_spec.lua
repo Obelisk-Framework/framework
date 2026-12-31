@@ -210,7 +210,7 @@ for _, kind in ipairs({ 'hasOne', 'hasMany', 'belongsTo', 'belongsToMany', 'morp
             coroutine.yield('read')
             local row = { id = 9 }
             if kind == 'hasOne' or kind == 'hasMany' then row.related_id = 1 end
-            if kind == 'belongsToMany' then row.owner_id = 1 end
+            if kind == 'belongsToMany' then row.__obelisk_pivot_owner_key = 1 end
             if kind == 'morphOne' or kind == 'morphMany' then
                 row.owner_id = 1
                 row.owner_type = 'Owner'
