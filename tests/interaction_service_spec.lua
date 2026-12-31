@@ -41,8 +41,10 @@ local function withFreshState(fn)
     GetPlayerPed = function(source) return pedsBySource[source] or source + 1000 end
     GetEntityCoords = function(ped) return positionsByPed[ped] end
     PolicyService = {
-        checkSync = function() return true end,
-        check = function(_, _, _, callback) callback(true) end,
+        check = function(_, _, _, callback)
+            if callback then callback(true) end
+            return true
+        end,
     }
     ActionService = { execute = function() end }
     NotificationService = { notify = function() end }
@@ -174,7 +176,9 @@ test('authorize: matches a nearby live action and numeric target ids canonically
             x = 1, y = 0, z = 0, action = 'shop:open', options = { shopId = 12 },
         })
         local checks = {}
-        PolicyService.checkSync = function(_, resourceType, resourceId)
+        PolicyService.check = function(_, resourceType, resourceId, callback, options)
+            eq(callback, nil)
+            eq(options.accessOnly, true)
             checks[#checks + 1] = { resourceType, resourceId }
             return true
         end
@@ -190,19 +194,15 @@ test('authorize: matches a nearby live action and numeric target ids canonically
     end)
 end)
 
-test('authorize: chooses the nearest matching interaction and can narrow by live id', function()
+test('authorize: chooses the nearest matching interaction', function()
     withFreshState(function()
         local player = playerAt(8, 0, 0, 0)
-        local farther = InteractionService.register({ x = 2, y = 0, z = 0, action = 'shop:open' })
+        InteractionService.register({ x = 2, y = 0, z = 0, action = 'shop:open' })
         local nearer = InteractionService.register({ x = 1, y = 0, z = 0, action = 'shop:open' })
 
         local allowed, interaction = InteractionService.authorize(player, 'shop:open')
         eq(allowed, true)
         eq(interaction.id, nearer)
-
-        allowed, interaction = InteractionService.authorize(player, 'shop:open', nil, nil, tostring(farther))
-        eq(allowed, true)
-        eq(interaction.id, farther)
     end)
 end)
 
@@ -216,8 +216,6 @@ test('authorize: rejects invalid target values, mismatches, disabled and distant
         local allowed = InteractionService.authorize(player, 'shop:open', 'shopId', { id = 12 })
         eq(allowed, false)
         allowed = InteractionService.authorize(player, 'shop:open', 'shopId', 13)
-        eq(allowed, false)
-        allowed = InteractionService.authorize(player, 'shop:open', nil, nil, {})
         eq(allowed, false)
 
         InteractionService.setEnabled(liveId, false)
@@ -259,7 +257,7 @@ test('authorize: requires the active player and rechecks the live entry after po
         eq(allowed, false)
 
         activePlayers[10] = player
-        PolicyService.checkSync = function(_, resourceType)
+        PolicyService.check = function(_, resourceType)
             if resourceType == 'action' then InteractionService.unregister(liveId) end
             return true
         end
@@ -268,7 +266,7 @@ test('authorize: requires the active player and rechecks the live entry after po
     end)
 end)
 
-test('authorize: rejects a changed active character or ped after policy checks yield', function()
+test('authorize: rejects a changed active character or ped during policy checks', function()
     withFreshState(function()
         local player = playerAt(13, 0, 0, 0)
         local accessContexts = { [13] = 100 }
@@ -277,7 +275,7 @@ test('authorize: rejects a changed active character or ped after policy checks y
         end)
         local liveId = InteractionService.register({ x = 1, y = 0, z = 0, action = 'shop:open' })
 
-        PolicyService.checkSync = function(_, resourceType)
+        PolicyService.check = function(_, resourceType)
             if resourceType == 'action' then accessContexts[13] = 101 end
             return true
         end
@@ -286,7 +284,7 @@ test('authorize: rejects a changed active character or ped after policy checks y
         eq(InteractionService.registry[liveId] ~= nil, true)
 
         accessContexts[13] = 100
-        PolicyService.checkSync = function(_, resourceType)
+        PolicyService.check = function(_, resourceType)
             if resourceType == 'action' then
                 pedsBySource[13] = 1300
                 positionsByPed[1300] = { x = 0, y = 0, z = 0 }
@@ -304,7 +302,7 @@ test('authorize: denies action and persisted interaction policy failures', funct
         InteractionService.registerFromDb(42, {
             x = 1, y = 0, z = 0, action = 'shop:open',
         })
-        PolicyService.checkSync = function(_, resourceType)
+        PolicyService.check = function(_, resourceType)
             if resourceType == 'action' then return false, 'action denied' end
             return true
         end
@@ -312,7 +310,7 @@ test('authorize: denies action and persisted interaction policy failures', funct
         eq(allowed, false)
         eq(reason, 'action denied')
 
-        PolicyService.checkSync = function(_, resourceType)
+        PolicyService.check = function(_, resourceType)
             if resourceType == 'interaction' then return false, 'interaction denied' end
             return true
         end
@@ -328,19 +326,20 @@ test('use: checks the persisted interaction id once before handing action to Act
         local liveId = InteractionService.registerFromDb(42, {
             x = 1, y = 0, z = 0, action = 'shop:open',
         })
-        local checkedId, syncChecks, actionCount, hookCount = nil, 0, 0, 0
-        PolicyService.check = function(_, resourceType, resourceId, callback)
+        local checkedId, checkOptions, actionCount, hookCount = nil, nil, 0, 0
+        PolicyService.check = function(_, resourceType, resourceId, callback, options)
             eq(resourceType, 'interaction')
             checkedId = resourceId
+            checkOptions = options
             callback(true)
+            return true
         end
-        PolicyService.checkSync = function() syncChecks = syncChecks + 1; return true end
         ActionService.execute = function() actionCount = actionCount + 1; return true end
         Hooks.runHook = function() hookCount = hookCount + 1 end
 
         InteractionService.use(player, liveId)
         eq(checkedId, 42)
-        eq(syncChecks, 0)
+        eq(checkOptions, nil)
         eq(actionCount, 1)
         eq(hookCount, 1)
     end)
