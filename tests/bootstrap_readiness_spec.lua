@@ -9,13 +9,14 @@ local globals = {
     'Obelisk', 'IsDuplicityVersion', 'AddEventHandler', 'Wait', 'Citizen',
     'Storage', 'ItemService', 'Database', 'LoadResourceFile', 'Schema',
     'MigrationService', 'ActionService', 'EntityStreamerService',
-    'SchedulerService', 'WeatherService', 'SetNuiFocus', 'PluginService', 'LifecycleService', 'print',
+    'SchedulerService', 'WeatherService', 'InteractionService', 'SetNuiFocus', 'PluginService', 'LifecycleService', 'print',
 }
 local saved = {}
 for _, name in ipairs(globals) do saved[name] = _G[name] end
 
 local function boot(databaseAvailable, withItems)
     local handlers, threads = {}, {}
+    local interactionRestoreCalls = 0
     local files = {
         ['modules/registry.json'] = '{"modules":[]}',
         ['plugins/registry.json'] = '{"plugins":[]}',
@@ -42,6 +43,7 @@ local function boot(databaseAvailable, withItems)
     MigrationService = {runPackages = function() return true end}
     ActionService = {flushPendingRegistrations = function() end, register = function() end}
     EntityStreamerService = {init = function() end}
+    InteractionService = {restoreFromDatabase = function() interactionRestoreCalls = interactionRestoreCalls + 1 end}
     SchedulerService = {startTickLoop = function() end}
     WeatherService = {
         boot = function() end,
@@ -50,7 +52,7 @@ local function boot(databaseAvailable, withItems)
     }
 
     dofile(ROOT .. '/core/server/bootstrap.lua')
-    return Obelisk, handlers.playerConnecting, threads[1]
+    return Obelisk, handlers.playerConnecting, threads[1], function() return interactionRestoreCalls end
 end
 
 local function connection(handler)
@@ -63,11 +65,12 @@ local function connection(handler)
     return result
 end
 
-local ready, connect, runBoot = boot(true)
+local ready, connect, runBoot, interactionRestoreCalls = boot(true)
 local pending = connection(connect)
 assert(pending.deferred and not pending.done, 'connection must wait while boot is pending')
 runBoot()
 assert(ready.isReady(), 'successful boot should mark the framework ready')
+assert(interactionRestoreCalls() == 1, 'successful boot should restore persisted interactions')
 assert(pending.done and pending.reason == nil, 'successful boot should accept the connection')
 local lateSuccess = connection(connect)
 assert(lateSuccess.done and lateSuccess.reason == nil, 'late connection should be accepted without a reason')

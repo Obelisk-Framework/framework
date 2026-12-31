@@ -18,6 +18,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y lua5.4
 
+      - name: Install Node dependencies
+        run: npm ci --ignore-scripts
+
       - name: Install web dependencies
         run: npm ci --prefix web
 
