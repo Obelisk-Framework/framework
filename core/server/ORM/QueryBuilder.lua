@@ -1,68 +1,6 @@
 --- QueryBuilder - Fluent interface for building SQL queries
 --- Inspired by Laravel's Eloquent Query Builder
 
---- Table-backed query result lists. keyBy()/groupBy() deliberately return
---- plain dictionaries so fields like "map" remain ordinary data.
-local Collection = {}
-Collection.__index = Collection
-
-local function newCollection(items)
-    return setmetatable(items, Collection)
-end
-
-function Collection:each(callback)
-    for index, item in ipairs(self) do
-        callback(item, index)
-    end
-    return self
-end
-
-function Collection:map(callback)
-    local result = {}
-    for index, item in ipairs(self) do
-        local value = callback(item, index)
-        if value ~= nil then table.insert(result, value) end
-    end
-    return newCollection(result)
-end
-
-function Collection:filter(callback)
-    local result = {}
-    for index, item in ipairs(self) do
-        if callback(item, index) then table.insert(result, item) end
-    end
-    return newCollection(result)
-end
-
-function Collection:pluck(key)
-    return self:map(function(item) return item[key] end)
-end
-
-function Collection:keyBy(key)
-    local result = {}
-    for _, item in ipairs(self) do
-        local value = item[key]
-        if value ~= nil then result[value] = item end
-    end
-    return result
-end
-
-function Collection:groupBy(key)
-    local result = {}
-    for _, item in ipairs(self) do
-        local value = item[key]
-        if value ~= nil then
-            local group = result[value]
-            if not group then
-                group = newCollection({})
-                result[value] = group
-            end
-            table.insert(group, item)
-        end
-    end
-    return result
-end
-
 QueryBuilder = {}
 QueryBuilder.__index = QueryBuilder
 
@@ -621,7 +559,7 @@ function QueryBuilder:get()
     local sql, params = self:toSql()
     local results = Database.query(sql, params)
     if not self.model then
-        return type(results) == 'table' and newCollection(results) or results
+        return type(results) == 'table' and Collection.new(results) or results
     end
     local models = {}
     for _, result in ipairs(results) do
@@ -632,7 +570,7 @@ function QueryBuilder:get()
             self.model:eagerLoad(models, path)
         end
     end
-    return newCollection(models)
+    return Collection.new(models)
 end
 
 --- Compatibility alias for plugins that still call the older explicit sync
