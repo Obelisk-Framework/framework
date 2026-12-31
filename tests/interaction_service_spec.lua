@@ -66,7 +66,12 @@ test('restoreFromDatabase: restores enabled rows with loaded handlers and stored
         eq(InteractionService.byDbId[12], nil)
         eq(InteractionService.byDbId[13], nil)
         eq(InteractionService.byDbId[14], nil)
-        eq(#rows, 4, 'skipped rows stay in storage')
+        eq(rows[2].id, 12, 'disabled row stays in storage')
+        eq(rows[2].enabled, 0, 'disabled row remains disabled')
+        eq(rows[3].id, 13, 'row with an unloaded action stays in storage')
+        eq(rows[3].action_id, 'plugin:not_loaded', 'unloaded action remains unchanged')
+        eq(rows[4].id, 14, 'row without an action stays in storage')
+        eq(rows[4].action_id, nil, 'row without an action remains without one')
 
         eq(InteractionService.restoreFromDatabase(), 0, 'repeated restoration must not duplicate live rows')
         eq(#InteractionService.byDbId[11], 1)
