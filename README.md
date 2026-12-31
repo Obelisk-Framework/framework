@@ -57,18 +57,6 @@ FiveM client                         FXServer
 
 The [installation guide](https://obelisk-framework.github.io/docs/guide/installation.html) covers local server setup. For modules and generators, start with the [quick-start guide](https://obelisk-framework.github.io/docs/guide/quick-start.html) and the [CLI reference](https://obelisk-framework.github.io/docs/cli/).
 
-### Media upload URLs
-
-`Storage.uploadUrl()` returns the resource-scoped `/storage/upload` endpoint. ScreenCapture's server-side upload exports send requests from FXServer, so the default `http://127.0.0.1:<storage_http_port>` origin works for captures on the same host. If an upload caller runs outside that host or needs a reverse-proxy route, set `storage_public_url` to an origin reachable by that caller:
-
-```cfg
-set storage_public_url "https://uploads.example.com"
-```
-
-The framework appends `/<resource>/storage/upload` (for example, `/core/storage/upload`). Configure the HTTP port with `storage_http_port` when the FXServer endpoint uses a non-default port.
-
-The upload endpoint uses the selected storage driver. With `storage_driver "local"`, files go under `storage_local_path` (default `storage`). With `storage_driver "s3"`, uploads go to the configured S3-compatible bucket and returned media URLs point to that bucket; the local storage path is not required.
-
 ## Learn the framework
 
 For framework concepts, see the [ORM guide](https://obelisk-framework.github.io/docs/concepts/orm.html) and [modules and plugins guide](https://obelisk-framework.github.io/docs/concepts/modules-and-plugins.html).
