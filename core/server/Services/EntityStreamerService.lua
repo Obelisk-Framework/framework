@@ -20,7 +20,7 @@ EntityStreamerService.playerLoad = {} -- {[source]={ped=N, object=N, pickup=N}}
 --- follow-up design). Entirely separate from `.entities`/`.chunks` -- no
 --- budget, no tier, no hysteresis; a group's caller is responsible for
 --- knowing who should see it (see `registerGroupEntity`'s `targetSources`).
-EntityStreamerService.groups = {} -- {groupKey: {entityType: {entityId: record}}}
+EntityStreamerService.groups = EntityGroupService.groups -- compatibility alias
 EntityStreamerService.restorers = {} -- {ownerType: callback(row, decodedData) -> descriptor}
 EntityStreamerService.initialized = false
 
@@ -62,7 +62,7 @@ function EntityStreamerService.init()
         EntityStreamerService.entities[entityType] = {}
     end
     EntityStreamerService.chunks = {}
-    EntityStreamerService.groups = {}
+    EntityGroupService.clear()
     EntityStreamerService.playerLoad = {}
     EntityStreamerService.globalSpawnedCounts = { ped = 0, object = 0, pickup = 0 }
 
@@ -440,102 +440,22 @@ function EntityStreamerService.unregister(entityType, entityId)
     print('[EntityStreamerService] Unregistered ' .. entityType .. ' #' .. entityId)
 end
 
+--- Register a group entity through the existing plugin API.
 --- @param groupKey string
 --- @param entityType string
 --- @param entityData table same shape `register` accepts
 --- @param targetSources number[]|nil player sources to immediately notify
----   via entityAdd; nil/empty registers without broadcasting (e.g. loading
----   at boot before anyone's connected)
 --- @return string entityId
 function EntityStreamerService.registerGroupEntity(groupKey, entityType, entityData, targetSources)
-    -- Namespaced with `groupKey` so this id can never collide with a chunk
-    -- entity's id in the client's flat `EntityStreamerService.entities`
-    -- keyspace: `register()` mints `entityType_id` off an `entities.id`,
-    -- this mints off a `shell_objects.id` (or similar per-group primary
-    -- key) from a completely different table, so the two spaces overlap
-    -- once both registries are populated at runtime.
-    local entityId
-    if entityData.id ~= nil then
-        entityId = groupKey .. ':' .. entityType .. '_' .. tostring(entityData.id)
-    else
-        entityId = groupKey .. ':' .. entityType .. '_' .. os.time() .. '_' .. math.random(1000, 9999)
-    end
-
-    local record = EntityStreamerService.buildEntityRecord(entityType, entityData, entityId)
-
-    EntityStreamerService.groups[groupKey] = EntityStreamerService.groups[groupKey] or {}
-    EntityStreamerService.groups[groupKey][entityType] = EntityStreamerService.groups[groupKey][entityType] or {}
-    EntityStreamerService.groups[groupKey][entityType][entityId] = record
-
-    for _, target in ipairs(targetSources or {}) do
-        Obelisk.emitClient('core:server:streamer-entityAdd', target, {
-            entityId = entityId, entityType = entityType, data = record,
-        })
-    end
-
-    return entityId
+    return EntityGroupService.registerGroupEntity(
+        groupKey, entityType, entityData, targetSources, EntityStreamerService.buildEntityRecord)
 end
 
---- @param groupKey string
---- @param entityType string
---- @param entityId string the BARE id (`entityType .. '_' .. id`, matching
----   what a caller like ShellObjectService.remove already constructs) --
----   NOT the full namespaced id `registerGroupEntity` returns. This function
----   namespaces it the same way `registerGroupEntity` does, so the two stay
----   symmetric and existing callers that already mint `entityType_id`
----   strings need no change.
---- @param targetSources number[]|nil player sources to notify via entityRemove
-function EntityStreamerService.unregisterGroupEntity(groupKey, entityType, entityId, targetSources)
-    local namespacedId = groupKey .. ':' .. entityId
-
-    local group = EntityStreamerService.groups[groupKey]
-    if group and group[entityType] then
-        group[entityType][namespacedId] = nil
-    end
-
-    for _, target in ipairs(targetSources or {}) do
-        Obelisk.emitClient('core:server:streamer-entityRemove', target, {
-            entityId = namespacedId, entityType = entityType,
-        })
-    end
-end
-
---- @param groupKey string
---- @return table[] { entityId, entityType, data }
-function EntityStreamerService.getGroupEntityRecords(groupKey)
-    local records = {}
-    for entityType, entityIds in pairs(EntityStreamerService.groups[groupKey] or {}) do
-        for entityId, record in pairs(entityIds) do
-            table.insert(records, { entityId = entityId, entityType = entityType, data = record })
-        end
-    end
-    return records
-end
-
---- Sends every entity currently in `groupKey` to `player` as entityAdd
---- events -- the "catch this player up" call for whenever they enter a
---- shell that already has furniture in it.
---- @param player Player
---- @param groupKey string
-function EntityStreamerService.sendGroupEntitiesTo(player, groupKey)
-    for _, record in ipairs(EntityStreamerService.getGroupEntityRecords(groupKey)) do
-        player:emit('core:server:streamer-entityAdd', record)
-    end
-end
-
---- Despawns every entity currently in `groupKey` for `player` -- the
---- counterpart to sendGroupEntitiesTo, called when a player leaves a
---- group (e.g. exits a shell) so their client doesn't keep rendering
---- furniture they can no longer legitimately see.
---- @param player Player
---- @param groupKey string
-function EntityStreamerService.despawnGroupEntitiesFor(player, groupKey)
-    for _, record in ipairs(EntityStreamerService.getGroupEntityRecords(groupKey)) do
-        player:emit('core:server:streamer-entityRemove', {
-            entityId = record.entityId, entityType = record.entityType,
-        })
-    end
-end
+--- Existing plugin API aliases for group entity access and delivery.
+EntityStreamerService.unregisterGroupEntity = EntityGroupService.unregisterGroupEntity
+EntityStreamerService.getGroupEntityRecords = EntityGroupService.getGroupEntityRecords
+EntityStreamerService.sendGroupEntitiesTo = EntityGroupService.sendGroupEntitiesTo
+EntityStreamerService.despawnGroupEntitiesFor = EntityGroupService.despawnGroupEntitiesFor
 
 --- Drop one player's reference to a chunk, and once nobody references it,
 --- give its entities' budget cost back to the global pool. Shared by the
@@ -601,18 +521,8 @@ local function getChunkDeltas(oldActiveChunks, newActiveChunks, x, y)
     return chunksToLoad, chunksToUnload
 end
 
---- Update player's active chunks, applying tier selection, boundary
---- hysteresis, and tier hysteresis.
---- @param player Player
---- @param x number
---- @param y number
---- @param facingChunk string the chunk key the player is currently facing
-function EntityStreamerService.updatePlayerChunks(player, x, y, facingChunk)
-    local currentChunk = EntityStreamerService.getChunkKey(x, y)
-
-    -- facingChunk is nil until Task 4 wires the real caller (which computes
-    -- it from heading); fall back to the current chunk so tier 2's candidate
-    -- set is still a safe, well-formed chunk pair rather than a nil key.
+local function updatePlayerChunksAtChunk(player, x, y, currentChunk, facingChunk)
+    -- Keep tier 2 well-formed even when a caller doesn't provide a facing chunk.
     facingChunk = facingChunk or currentChunk
 
     local src = player:getSource()
@@ -676,6 +586,17 @@ function EntityStreamerService.updatePlayerChunks(player, x, y, facingChunk)
 
     playerData.currentChunk = currentChunk
     playerData.activeChunks = rebuiltActive
+end
+
+--- Update player's active chunks, applying tier selection, boundary
+--- hysteresis, and tier hysteresis.
+--- @param player Player
+--- @param x number
+--- @param y number
+--- @param facingChunk string the chunk key the player is currently facing
+function EntityStreamerService.updatePlayerChunks(player, x, y, facingChunk)
+    local currentChunk = EntityStreamerService.getChunkKey(x, y)
+    return updatePlayerChunksAtChunk(player, x, y, currentChunk, facingChunk)
 end
 
 --- Re-derive the chunk list for an already-committed tier, without
@@ -846,7 +767,7 @@ Obelisk.onClient('core:client:streamer-updatePosition', function(player, x, y, h
     local currentChunk = EntityStreamerService.getChunkKey(x, y)
     local facingChunk, lookaheadChunk = EntityStreamerService.getPrecacheChunk(currentChunk, heading or 0.0)
 
-    EntityStreamerService.updatePlayerChunks(player, x, y, facingChunk)
+    updatePlayerChunksAtChunk(player, x, y, currentChunk, facingChunk)
 
     player:emit('core:server:streamer-precache', {
         chunkKey = lookaheadChunk,
@@ -859,6 +780,7 @@ end)
 -- tier/budget/ref-count accounting in updatePlayerChunks entirely and letting
 -- a client claim networked-entity ownership for free. Nothing in the codebase
 -- ever emitted it, so it was removed rather than retrofitted. Any future
--- client-driven chunk request must go through updatePlayerChunks.
+-- client-driven chunk request must go through updatePlayerChunksAtChunk so it
+-- shares the public API's tier, budget, and reference accounting.
 
 return EntityStreamerService
