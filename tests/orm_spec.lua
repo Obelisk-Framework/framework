@@ -2648,12 +2648,33 @@ test('expectedAffectedRows cannot be silently ignored outside a transaction', fu
     local original, calls = Database.executeQuery, 0
     Database.executeQuery = function() calls = calls + 1 return { affectedRows = 1 } end
 
-    throws(function()
+    local queryRejected = not pcall(function()
         BaseModel:extend('items'):where('id', 42):update({ weight = 5 }, { expectedAffectedRows = 1 })
     end)
 
+    local Item = BaseModel:extend('items')
+    Item.timestamps = false
+    local item = Item:newFromQuery({ id = 42, weight = 5 })
+    local hookCalls = 0
+    Item.hooks:afterSave(function() hookCalls = hookCalls + 1 end)
+    Item.hooks:afterDelete(function() hookCalls = hookCalls + 1 end)
+
+    local updateRejected = not pcall(function()
+        item:update({ weight = 6 }, { expectedAffectedRows = 1 })
+    end)
+    local deleteRejected = not pcall(function()
+        item:delete({ expectedAffectedRows = 1 })
+    end)
+
     Database.executeQuery = original
+    truthy(queryRejected, 'model query updates reject guards outside a transaction')
+    truthy(updateRejected, 'instance updates reject guards outside a transaction')
+    truthy(deleteRejected, 'instance deletes reject guards outside a transaction')
+    eq(item.weight, 5, 'rejected instance writes leave attributes unchanged')
+    eq(item.original.weight, 5, 'rejected instance writes leave the original snapshot unchanged')
+    truthy(item.exists, 'rejected instance writes leave the model persisted')
     eq(calls, 0)
+    eq(hookCalls, 0, 'rejected writes do not dispatch lifecycle hooks')
 end)
 
 test('transaction callback false aborts without committing queued writes', function()
