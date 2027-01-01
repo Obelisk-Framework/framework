@@ -42,12 +42,14 @@ docker-compose --profile mariadb down
 ### Tests
 
 ```bash
-npm test             # runs the Lua unit tests (requires lua5.4)
+npm test             # Lua, JavaScript, plugin/module, and web unit tests
+npm run test:lua     # recursively runs tests/**/*.lua (excluding helpers/integration)
+npm run test:js      # recursively runs tests/**/*.js and the web package tests
 ```
 
 The pure ORM logic (query building, escaping, schema DDL) has unit tests under
-`tests/` runnable without a FiveM server — see `tests/README.md`. Runtime code
-(net events, NUI, natives, real DB I/O) is still tested manually on a server.
+`tests/` runnable without a FiveM server. Runtime code (net events, NUI,
+natives, real DB I/O) is still tested manually on a server.
 
 ## MySQL Setup
 
