@@ -162,6 +162,32 @@ test('resolveDbId: returns nil for an unknown integer id', function()
     eq(ActionService.resolveDbId(999999), nil)
 end)
 
+test('warnDuplicateDefaultKeys: warns exact-key collisions without blocking actions', function()
+    local savedRegistry = ActionService.registry
+    ActionService.registry = {
+        ['test:alpha'] = { options = { default_key = 'Tab' } },
+        ['test:beta'] = { options = { default_key = 'Tab' } },
+        ['test:upper'] = { options = { default_key = 'TAB' } },
+        ['test:unique'] = { options = { default_key = 'E' } },
+    }
+    local warnings = {}
+    local originalPrint = print
+    print = function(message) warnings[#warnings + 1] = message end
+    ActionService.warnDuplicateDefaultKeys()
+    local actionsRemainRegistered = ActionService.registry['test:alpha'] ~= nil and
+        ActionService.registry['test:beta'] ~= nil and ActionService.registry['test:upper'] ~= nil and
+        ActionService.registry['test:unique'] ~= nil
+    print = originalPrint
+    ActionService.registry = savedRegistry
+
+    eq(#warnings, 1)
+    eq(actionsRemainRegistered, true)
+    truthy(warnings[1]:find('default key "Tab"', 1, true) ~= nil)
+    truthy(warnings[1]:find('test:alpha', 1, true) ~= nil)
+    truthy(warnings[1]:find('test:beta', 1, true) ~= nil)
+    eq(warnings[1]:find('test:upper', 1, true), nil)
+end)
+
 test('execute: returns the final successful handler outcome', function()
     ActionService.registry['test:execute-ok'] = {handler = function() return true end}
     local ok, reason = ActionService.execute(nil, 'test:execute-ok', {})

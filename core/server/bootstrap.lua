@@ -233,6 +233,8 @@ local function initializeServer()
     local started, startError = LifecycleService.run('start')
     if not started then return false, startError end
 
+    ActionService.warnDuplicateDefaultKeys()
+
     print([[
 
   ╔═══════════════════════════════════════╗
