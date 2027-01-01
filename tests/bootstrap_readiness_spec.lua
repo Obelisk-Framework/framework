@@ -8,7 +8,7 @@ dofile(scriptDir .. 'support/fivem_stubs.lua')
 local globals = {
     'Obelisk', 'IsDuplicityVersion', 'AddEventHandler', 'Wait', 'Citizen',
     'Storage', 'ItemService', 'Database', 'LoadResourceFile', 'Schema',
-    'MigrationService', 'ActionService', 'EntityStreamerService',
+    'MigrationService', 'ActionService', 'KeybindService', 'EntityStreamerService',
     'SchedulerService', 'WeatherService', 'SetNuiFocus', 'PluginService', 'LifecycleService', 'print',
 }
 local saved = {}
@@ -43,8 +43,8 @@ local function boot(databaseAvailable, withItems)
     ActionService = {
         flushPendingRegistrations = function() end,
         register = function() end,
-        warnDuplicateDefaultKeys = function() end,
     }
+    KeybindService = {warnDuplicateDefaultKeys = function() end}
     EntityStreamerService = {init = function() end}
     SchedulerService = {startTickLoop = function() end}
     WeatherService = {

@@ -40,6 +40,28 @@ function KeybindService.resolveAll(accountId, characterId)
     return resolved
 end
 
+--- Warn about startup actions that share a default key. Sharing remains
+--- allowed because some servers intentionally expose multiple actions on
+--- one key for their own dispatch setup.
+function KeybindService.warnDuplicateDefaultKeys()
+    local actionIdsByKey = {}
+    for actionId, action in pairs(ActionService.getAll()) do
+        local key = action.options and action.options.default_key
+        if type(key) == 'string' and key:match('%S') then
+            actionIdsByKey[key] = actionIdsByKey[key] or {}
+            table.insert(actionIdsByKey[key], actionId)
+        end
+    end
+
+    for key, actionIds in pairs(actionIdsByKey) do
+        if #actionIds > 1 then
+            table.sort(actionIds)
+            print('[KeybindService] Warning: default key "' .. key .. '" is shared by actions: ' ..
+                table.concat(actionIds, ', '))
+        end
+    end
+end
+
 --- @param scope string 'account'|'character'
 --- @param ownerId number
 --- @param actionId string

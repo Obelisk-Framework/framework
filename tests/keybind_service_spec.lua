@@ -103,6 +103,35 @@ test('resolveAll: returns every registered action, sharing a key across two acti
     eq(all['phone:toggle-dock'], nil)
 end)
 
+test('warnDuplicateDefaultKeys: warns exact-key collisions without blocking actions', function()
+    local KeybindService = freshServices({})
+    local savedRegistry = ActionService.registry
+    ActionService.registry = {
+        ['test:alpha'] = { options = { default_key = 'Tab' } },
+        ['test:beta'] = { options = { default_key = 'Tab' } },
+        ['test:upper'] = { options = { default_key = 'TAB' } },
+        ['test:unique'] = { options = { default_key = 'E' } },
+    }
+    local warnings = {}
+    local originalPrint = print
+    print = function(message) warnings[#warnings + 1] = message end
+    local ok, err = pcall(KeybindService.warnDuplicateDefaultKeys)
+    print = originalPrint
+    local actionsRemainRegistered = ActionService.registry['test:alpha'] ~= nil and
+        ActionService.registry['test:beta'] ~= nil and ActionService.registry['test:upper'] ~= nil and
+        ActionService.registry['test:unique'] ~= nil
+    ActionService.registry = savedRegistry
+
+    eq(ok, true, tostring(err))
+    eq(#warnings, 1)
+    eq(actionsRemainRegistered, true)
+    eq(warnings[1]:find('[KeybindService] Warning:', 1, true) ~= nil, true)
+    eq(warnings[1]:find('default key "Tab"', 1, true) ~= nil, true)
+    eq(warnings[1]:find('test:alpha', 1, true) ~= nil, true)
+    eq(warnings[1]:find('test:beta', 1, true) ~= nil, true)
+    eq(warnings[1]:find('test:upper', 1, true), nil)
+end)
+
 test('setOverride: rejects an unknown scope', function()
     local tables = {}
     local KeybindService = freshServices(tables)
