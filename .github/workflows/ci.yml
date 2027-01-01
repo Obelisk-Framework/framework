@@ -28,3 +28,4 @@ jobs:
           npm test
           npm run test:web-contributions
           npm run test:cli:web
+          node tests/cli_model_generator_spec.js
