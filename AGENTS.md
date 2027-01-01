@@ -106,6 +106,13 @@ set mysql_connection_string "mysql://obelisk:obelisk_password@mariadb:3306/fivem
 > **NEVER commit anything inside `plugins/` except `plugins/.gitkeep`.**
 > Plugins live in their own repositories (e.g. `Obelisk-Framework/oblsk_auditlog`) and are placed into `plugins/` locally; `plugins/*` is gitignored on purpose. Do not force-add plugin files.
 
+## Documentation
+
+Keep the root README focused on the project overview, quick start, and links.
+Put feature explanations, API contracts, architecture guidance, and integration
+examples in the [Obelisk-Framework/docs repository](https://github.com/Obelisk-Framework/docs).
+Update the relevant guide there when framework behavior changes.
+
 ## Common Patterns
 
 **Register Action**: `ActionService.register('action_id', handler, options)`
