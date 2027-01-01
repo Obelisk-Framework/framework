@@ -1,21 +1,26 @@
 # Tests
 
-Unit tests for the parts of Obelisk that are **pure Lua logic** and therefore
-runnable without a FiveM server.
+Automated Lua and JavaScript tests for framework logic that can run without a
+FiveM server, plus an opt-in MariaDB integration suite.
 
 ## Running
 
-Requires a standalone Lua 5.4 interpreter:
+Requires Lua 5.4, Node.js, and the root and web npm dependencies:
 
 ```bash
-npm test          # Lua suite, package specs, and web unit tests
+npm test              # Lua, JavaScript, plugin/module, and web unit tests
+npm run test:lua      # recursively runs Lua files under tests/
+npm run test:js       # recursively runs JavaScript files under tests/, then web tests
 lua5.4 tests/orm_spec.lua
 ```
 
-The normal `npm test` command also runs the manifest glob/load-order, bootstrap
-preflight and registry, migration registry/runner, database readiness, and
-schema safety regression specs. The MariaDB container integration remains a
-separate opt-in command because it needs Docker and a cached image.
+The language runners execute every matching file recursively, not only files
+ending in `_spec`. Both skip `tests/support/`; the Lua runner also skips the
+MariaDB integration entrypoint, which remains a separate opt-in command because
+it needs Docker and a cached image. `npm test` also runs the plugin/module suite
+and the existing web package tests. The Lua suite includes the manifest
+glob/load-order, bootstrap preflight and registry, migration registry/runner,
+database readiness, and schema safety regression specs.
 
 ## MariaDB migration integration
 
