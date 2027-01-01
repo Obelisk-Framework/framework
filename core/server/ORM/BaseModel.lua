@@ -13,8 +13,10 @@ local function loadSibling(name, module)
     end
 end
 loadSibling('HasRelationships.lua', HasRelationships)
+loadSibling('InteractsWithPivotTable.lua', InteractsWithPivotTable)
 loadSibling('HasAttributes.lua', HasAttributes)
 assert(type(HasRelationships) == 'table', '[ORM] HasRelationships.lua must load before BaseModel.lua')
+assert(type(InteractsWithPivotTable) == 'table', '[ORM] InteractsWithPivotTable.lua must load before BaseModel.lua')
 assert(type(HasAttributes) == 'table', '[ORM] HasAttributes.lua must load before BaseModel.lua')
 
 --- Valid hook names for lifecycle callbacks

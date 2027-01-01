@@ -56,6 +56,13 @@ end
 
 local BS = string.char(92) -- a single backslash
 
+test('BaseModel standalone loader loads pivot interaction methods', function()
+    eq(type(InteractsWithPivotTable), 'table')
+    eq(type(InteractsWithPivotTable.install), 'function')
+    eq(type(BaseModel.attach), 'function')
+    eq(type(BaseModel.detach), 'function')
+end)
+
 --------------------------------------------------------------------------------
 -- Database.escape
 --------------------------------------------------------------------------------
