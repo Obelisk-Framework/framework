@@ -12,6 +12,7 @@ dofile(ROOT .. '/core/server/ORM/Database.lua')
 dofile(ROOT .. '/core/server/ORM/Collection.lua')
 dofile(ROOT .. '/core/server/ORM/QueryBuilder.lua')
 dofile(ROOT .. '/core/server/ORM/BaseModel.lua')
+dofile(ROOT .. '/core/server/Models/Policy.lua')
 dofile(ROOT .. '/core/server/Models/ActionPolicy.lua')
 dofile(ROOT .. '/core/server/Models/InteractionPolicy.lua')
 dofile(ROOT .. '/core/server/Services/internal/DefinitionRegistry.lua')
@@ -39,8 +40,8 @@ end
 
 local translatedPlayer = dofile(scriptDir .. 'support/translated_player.lua')(ROOT)
 
-local function withFakeDb(fn)
-    local tables = {}
+local function withFakeDb(fn, initialTables)
+    local tables = initialTables or {}
     local original = QueryBuilder
     QueryBuilder = makeFakeQueryBuilderModule(tables)
 
@@ -87,6 +88,67 @@ test('register: duplicate policies keep the first validator and report both sour
     PolicyService.check(nil, 'action', 'test:duplicate-policy', function(result) allowed = result end)
     PolicyService.getPolicies = originalGetPolicies
     eq(allowed, true, 'the first validator remains active')
+end)
+
+test('sync: reuses persisted IDs, keeps database overrides, and resolves legacy policy links', function()
+    local originalReady = Database.ready
+    Database.ready = false
+    local ok, err = pcall(function()
+        withFakeDb(function(tables)
+            tables.policies = {{
+                id = 73,
+                name = 'legacy-admin',
+                identifier = 'test:stable-admin',
+                label = 'Database label',
+                description = 'Database description',
+            }}
+            tables.action_policy = {{
+                id = 19,
+                action_id = 'legacy-open',
+                policy_id = 'legacy-admin',
+                data = {role = 'moderator'},
+            }}
+
+            PolicyService.register('test:stable-admin', function() return true end, {label = 'Code label'})
+            Database.ready = true
+            local synced, reason = PolicyService.sync()
+            eq(synced, true, reason)
+
+            local policies = PolicyService.getPolicies('action', 'legacy-open')
+            eq(#policies, 1)
+            eq(policies[1].policyId, 'test:stable-admin')
+            eq(policies[1].config.role, 'moderator')
+            local persisted = 0
+            local stableRow
+            for _, row in ipairs(tables.policies) do
+                if row.identifier == 'test:stable-admin' then
+                    persisted = persisted + 1
+                    stableRow = row
+                end
+            end
+            eq(persisted, 1)
+            eq(stableRow.id, 73)
+            eq(stableRow.name, 'legacy-admin')
+            eq(stableRow.label, 'Database label')
+            eq(PolicyService.getDbId('test:stable-admin'), 73)
+            eq(PolicyService.resolveIdentifier('legacy-admin'), 'test:stable-admin')
+            eq(PolicyService.resolveDbId(73), 'test:stable-admin')
+
+            local policyCount = #tables.policies
+            PolicyService.register('test:late-policy', function() return true end, {label = 'Late'})
+            eq(#tables.policies, policyCount + 1)
+            eq(tables.policies[#tables.policies].identifier, 'test:late-policy')
+            truthy(PolicyService.getDbId('test:late-policy'))
+
+            policyCount = #tables.policies
+            local repeated, repeatedReason = PolicyService.sync()
+            eq(repeated, true, repeatedReason)
+            eq(#tables.policies, policyCount)
+            eq(#tables.action_policy, 1)
+        end)
+    end)
+    Database.ready = originalReady
+    if not ok then error(err, 2) end
 end)
 
 test('attach: fails when the policy was never registered', function()

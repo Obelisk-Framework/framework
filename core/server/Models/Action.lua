@@ -3,7 +3,7 @@ Action = BaseModel:extend('actions')
 Action.primaryKey = 'id'
 Action.timestamps = true
 Action.fillable = {
-    'name', 'label', 'description', 'options', 'enabled',
+    'name', 'identifier', 'label', 'description', 'options', 'enabled',
 }
 Action.casts = { options = 'json' }
 

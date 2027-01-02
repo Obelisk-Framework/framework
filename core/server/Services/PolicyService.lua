@@ -3,6 +3,10 @@
 --- Uses database tables for policy attachments: action_policy, interaction_policy
 PolicyService = {}
 local definitions = InternalDefinitionRegistry
+local idToPolicyId = {}
+local legacyNameToIdentifier = {}
+local identifierToLegacyName = {}
+local pendingRegistrations = {}
 
 local function copy(value, seen)
     if type(value) ~= 'table' then return value end
@@ -22,6 +26,7 @@ local function metadata(entry)
     return {
         id = entry.id,
         identifier = entry.identifier,
+        dbId = entry.dbId,
         options = copy(entry.options),
     }
 end
@@ -47,6 +52,22 @@ local function resolveResourceModel(resourceType)
     return entry.model, entry.idColumn
 end
 
+local function resourceIdentifiers(resourceType, resourceId)
+    if resourceType == 'action' and ActionService then
+        resourceId = ActionService.resolveIdentifier(resourceId) or resourceId
+        local legacyName = ActionService.resolveLegacyName(resourceId)
+        if legacyName ~= resourceId then return {resourceId, legacyName} end
+    end
+    return {resourceId}
+end
+
+local function policyIdentifiers(policyId)
+    local identifier = PolicyService.resolveIdentifier(policyId) or policyId
+    local legacyName = PolicyService.resolveLegacyName(identifier)
+    if legacyName ~= identifier then return identifier, {identifier, legacyName} end
+    return identifier, {identifier}
+end
+
 --- Register a policy validator
 --- @param policyId string Unique policy identifier
 --- @param validator function function(player, resource, config) return boolean, reason
@@ -70,15 +91,117 @@ function PolicyService.register(policyId, validator, options)
     }
     if not definitions.register('policy', policyId, entry) then return false end
 
+    table.insert(pendingRegistrations, policyId)
     print('[PolicyService] Registered policy: ' .. policyId)
+    if Database.isReady() then PolicyService.flushPendingRegistrations() end
     return true
+end
+
+--- Resolve a persisted legacy policy name to its stable identifier.
+--- @param policyId string
+--- @return string|nil
+function PolicyService.resolveIdentifier(policyId)
+    if type(policyId) ~= 'string' then return nil end
+    if definitions.get('policy', policyId) then return policyId end
+    return legacyNameToIdentifier[policyId]
+end
+
+--- Return the persisted legacy name for a stable identifier when one exists.
+--- @param identifier string
+--- @return string
+function PolicyService.resolveLegacyName(identifier)
+    return identifierToLegacyName[identifier] or identifier
+end
+
+local function rememberPolicy(policy)
+    if not policy then return end
+    local identifier = policy.identifier or policy.name
+    if type(identifier) ~= 'string' or identifier == '' then return end
+
+    if type(policy.name) == 'string' and policy.name ~= '' then
+        legacyNameToIdentifier[policy.name] = identifier
+        identifierToLegacyName[identifier] = policy.name
+    end
+    if policy.id then idToPolicyId[policy.id] = identifier end
+
+    local entry = definitions.get('policy', identifier)
+    if entry then entry.dbId = policy.id end
+end
+
+--- Persist new code definitions without replacing database configuration.
+function PolicyService.flushPendingRegistrations()
+    local stillPending = {}
+    for _, policyId in ipairs(pendingRegistrations) do
+        local entry = definitions.get('policy', policyId)
+        if entry and not entry.dbId then
+            local existing = Policy:where('identifier', policyId):first()
+            if not existing then existing = Policy:where('name', policyId):first() end
+            local dbId
+            if existing then
+                dbId = existing.id
+                rememberPolicy(existing)
+            else
+                local options = entry.options
+                local policy = Policy:create({
+                    name = policyId,
+                    identifier = policyId,
+                    label = options.label,
+                    description = options.description,
+                })
+                dbId = policy and policy.id
+                rememberPolicy(policy)
+            end
+            if dbId then
+                entry.dbId = dbId
+            else
+                table.insert(stillPending, policyId)
+            end
+        end
+    end
+    pendingRegistrations = stillPending
+    if #stillPending > 0 then return false, 'persistence_failed' end
+    return true
+end
+
+--- Reconcile policy definitions with persisted identities.
+--- @return boolean success
+--- @return string|nil reason
+function PolicyService.sync()
+    if not Database.isReady() and not Database.connector then
+        return false, 'database_not_ready'
+    end
+
+    local ok, synced, reason = pcall(PolicyService.flushPendingRegistrations)
+    if not ok then return false, tostring(synced) end
+    if not synced then return false, reason end
+
+    local indexed, indexError = pcall(function()
+        for _, policy in ipairs(Policy:all()) do rememberPolicy(policy) end
+    end)
+    if not indexed then return false, tostring(indexError) end
+    return true
+end
+
+--- @param policyId string
+--- @return number|nil
+function PolicyService.getDbId(policyId)
+    local identifier = PolicyService.resolveIdentifier(policyId) or policyId
+    local entry = definitions.get('policy', identifier)
+    return entry and entry.dbId or nil
+end
+
+--- @param dbId number
+--- @return string|nil
+function PolicyService.resolveDbId(dbId)
+    return idToPolicyId[dbId]
 end
 
 --- Return safe policy metadata without exposing its validator or mutable entry.
 --- @param policyId string
 --- @return table|nil
 function PolicyService.get(policyId)
-    return metadata(definitions.get('policy', policyId))
+    local identifier = PolicyService.resolveIdentifier(policyId) or policyId
+    return metadata(definitions.get('policy', identifier))
 end
 
 --- Return safe metadata for every registered policy.
@@ -94,7 +217,8 @@ end
 --- @param policyId string
 --- @return boolean
 function PolicyService.exists(policyId)
-    return definitions.get('policy', policyId) ~= nil
+    local identifier = PolicyService.resolveIdentifier(policyId) or policyId
+    return definitions.get('policy', identifier) ~= nil
 end
 
 --- Attach a policy to a resource (stores in database)
@@ -103,27 +227,30 @@ end
 --- @param policyId string Policy to attach
 --- @param config table Optional pivot data for policy configuration
 function PolicyService.attach(resourceType, resourceId, policyId, config)
-    if not definitions.get('policy', policyId) then
+    local identifier, policyIds = policyIdentifiers(policyId)
+    if not definitions.get('policy', identifier) then
         print('[PolicyService] Error: Policy not found: ' .. policyId)
         return false
     end
+    local resourceIds = resourceIdentifiers(resourceType, resourceId)
+    resourceId = resourceIds[1]
     
     local model, idColumn = resolveResourceModel(resourceType)
 
     -- Check if already attached
-    local existing = model:where(idColumn, resourceId):where('policy_id', policyId):first()
+    local existing = model:whereIn(idColumn, resourceIds):whereIn('policy_id', policyIds):first()
 
     if existing then
         existing:set('data', config or {})
         existing:save()
-        print('[PolicyService] Updated policy ' .. policyId .. ' for ' .. resourceType .. '#' .. tostring(resourceId))
+        print('[PolicyService] Updated policy ' .. identifier .. ' for ' .. resourceType .. '#' .. tostring(resourceId))
     else
         model:create({
             [idColumn] = resourceId,
-            policy_id = policyId,
+            policy_id = identifier,
             data = config or {},
         })
-        print('[PolicyService] Attached policy ' .. policyId .. ' to ' .. resourceType .. '#' .. tostring(resourceId))
+        print('[PolicyService] Attached policy ' .. identifier .. ' to ' .. resourceType .. '#' .. tostring(resourceId))
     end
     
     return true
@@ -135,14 +262,16 @@ end
 --- @param policyId string Optional, detaches all if nil
 function PolicyService.detach(resourceType, resourceId, policyId)
     local model, idColumn = resolveResourceModel(resourceType)
+    local resourceIds = resourceIdentifiers(resourceType, resourceId)
 
     if policyId then
+        local _, policyIds = policyIdentifiers(policyId)
         -- Remove specific policy
-        model:where(idColumn, resourceId):where('policy_id', policyId):delete()
+        model:whereIn(idColumn, resourceIds):whereIn('policy_id', policyIds):delete()
         print('[PolicyService] Detached policy ' .. policyId .. ' from ' .. resourceType .. '#' .. tostring(resourceId))
     else
         -- Remove all policies
-        model:where(idColumn, resourceId):delete()
+        model:whereIn(idColumn, resourceIds):delete()
         print('[PolicyService] Detached all policies from ' .. resourceType .. '#' .. tostring(resourceId))
     end
 end
@@ -154,12 +283,12 @@ end
 function PolicyService.getPolicies(resourceType, resourceId)
     local model, idColumn = resolveResourceModel(resourceType)
 
-    local rows = model:where(idColumn, resourceId):get()
+    local rows = model:whereIn(idColumn, resourceIdentifiers(resourceType, resourceId)):get()
 
     local policies = {}
     for _, row in ipairs(rows) do
         table.insert(policies, {
-            policyId = row.policy_id,
+            policyId = PolicyService.resolveIdentifier(row.policy_id) or row.policy_id,
             config = row.data or {}
         })
     end

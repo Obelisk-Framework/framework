@@ -16,6 +16,7 @@
     "2026_08_17_000000_create_weather_forecast_table",
     "2026_08_17_180000_add_owner_to_interactions_table",
     "2026_08_21_140500_rename_actions_action_id_to_name",
-    "2026_08_21_140501_rename_policies_policy_id_to_name"
+    "2026_08_21_140501_rename_policies_policy_id_to_name",
+    "2027_01_02_000001_add_action_registry_identifiers"
   ]
 }
