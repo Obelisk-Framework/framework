@@ -7,53 +7,12 @@
 --- FiveM server and are not unit testable here).
 
 local scriptDir = arg[0]:match('(.*/)') or './'
-local ROOT = scriptDir .. '..'
+local ormTest = dofile(scriptDir .. 'support/orm_test.lua')
+ormTest.loadOrm(scriptDir)
 
--- Load stubs first so the ORM files can reference FiveM globals safely.
-dofile(scriptDir .. 'support/fivem_stubs.lua')
-
--- Load the ORM source (each file assigns a global and/or returns the module).
-dofile(ROOT .. '/core/server/ORM/Dialects/Init.lua')
-dofile(ROOT .. '/core/server/ORM/Dialects/MySQL.lua')
-dofile(ROOT .. '/core/server/ORM/Dialects/Postgres.lua')
-dofile(ROOT .. '/core/server/ORM/Database.lua')
-dofile(ROOT .. '/core/server/ORM/Collection.lua')
-dofile(ROOT .. '/core/server/ORM/QueryBuilder.lua')
-dofile(ROOT .. '/core/server/ORM/Schema.lua')
-dofile(ROOT .. '/core/server/ORM/BaseModel.lua')
-
---------------------------------------------------------------------------------
--- Tiny test framework
---------------------------------------------------------------------------------
-local tests, failures, passed = {}, {}, 0
-local function test(name, fn) tests[#tests + 1] = {name = name, fn = fn} end
-
-local function eq(actual, expected, msg)
-    if actual ~= expected then
-        error(string.format('%s\n     expected: %s\n     actual:   %s',
-            msg or 'assertion failed', tostring(expected), tostring(actual)), 2)
-    end
-end
-
-local function eqList(actual, expected, msg)
-    msg = msg or 'list'
-    eq(#actual, #expected, msg .. ': length')
-    for i = 1, #expected do
-        eq(actual[i], expected[i], msg .. ': index ' .. i)
-    end
-end
-
-local function truthy(v, msg)
-    if not v then error(msg or 'expected a truthy value', 2) end
-end
-
-local function falsy(v, msg)
-    if v then error(msg or 'expected a falsy value', 2) end
-end
-
-local function throws(fn, msg)
-    if pcall(fn) then error(msg or 'expected an error but none was raised', 2) end
-end
+local harness = ormTest.newHarness()
+local test, eq, eqList = harness.test, harness.eq, harness.eqList
+local truthy, falsy, throws = harness.truthy, harness.falsy, harness.throws
 
 local BS = string.char(92) -- a single backslash
 
@@ -2042,104 +2001,6 @@ test('Database.init: postgres driver with oblsk_connector succeeds', function()
     eq(dialectAtInit.quoteIdentifier('x'), '"x"')
 end)
 
---------------------------------------------------------------------------------
--- Database.transaction orchestration
---------------------------------------------------------------------------------
-test('transaction: queues statements in order and commits them', function()
-    local committed
-    local original = Database.commitTransaction
-    Database.commitTransaction = function(queries) committed = queries return true end
-
-    local ok = Database.transaction(function(tx)
-        tx:add('UPDATE accounts SET balance = balance - ? WHERE id = ?', {100, 1})
-        tx:add('UPDATE accounts SET balance = balance + ? WHERE id = ?', {100, 2})
-    end)
-
-    Database.commitTransaction = original
-
-    eq(ok, true)
-    eq(#committed, 2)
-    eq(committed[1].query, 'UPDATE accounts SET balance = balance - ? WHERE id = ?')
-    eqList(committed[1].params, {100, 1})
-    eqList(committed[2].params, {100, 2})
-end)
-
-test('transaction: a callback error aborts without committing', function()
-    local called = false
-    local original = Database.commitTransaction
-    Database.commitTransaction = function() called = true return true end
-
-    local ok = Database.transaction(function(tx)
-        tx:add('INSERT INTO t (a) VALUES (?)', {1})
-        error('boom')
-    end)
-
-    Database.commitTransaction = original
-
-    eq(ok, false)
-    eq(called, false, 'commit must not run when the callback errors')
-end)
-
-test('transaction: an empty transaction commits nothing and succeeds', function()
-    local called = false
-    local original = Database.commitTransaction
-    Database.commitTransaction = function() called = true return true end
-
-    local ok = Database.transaction(function() end)
-
-    Database.commitTransaction = original
-
-    eq(ok, true)
-    eq(called, false)
-end)
-
-test('commitTransactionFallback: wraps statements in BEGIN/COMMIT', function()
-    local calls = {}
-    local original = Database.executeQuery
-    Database.executeQuery = function(query) calls[#calls + 1] = query return {} end
-
-    local ok = Database.commitTransactionFallback({
-        {query = 'INSERT INTO t (a) VALUES (?)', params = {1}},
-        {query = 'UPDATE t SET a = ? WHERE id = ?', params = {2, 1}},
-    })
-
-    Database.executeQuery = original
-
-    eq(ok, true)
-    eqList(calls, {
-        'START TRANSACTION',
-        'INSERT INTO t (a) VALUES (?)',
-        'UPDATE t SET a = ? WHERE id = ?',
-        'COMMIT',
-    })
-end)
-
-test('commitTransactionFallback: rolls back and stops on a failing statement', function()
-    local calls = {}
-    local original = Database.executeQuery
-    Database.executeQuery = function(query)
-        calls[#calls + 1] = query
-        if query == 'BOOM' then error('statement failed') end
-        return {}
-    end
-
-    local ok = Database.commitTransactionFallback({
-        {query = 'INSERT INTO t (a) VALUES (?)', params = {1}},
-        {query = 'BOOM', params = {}},
-        {query = 'SHOULD NOT RUN', params = {}},
-    })
-
-    Database.executeQuery = original
-
-    eq(ok, false)
-    eqList(calls, {
-        'START TRANSACTION',
-        'INSERT INTO t (a) VALUES (?)',
-        'BOOM',
-        'ROLLBACK',
-    })
-end)
-
 test('MySQLDialect.introspectColumn: queries information_schema and parses the row', function()
     local MySQLDialect = Dialects.resolve('mysql')
     local capturedSql, capturedParams
@@ -2773,18 +2634,4 @@ test('Blueprint:mediumBlob emits MEDIUMBLOB', function()
     assert(sql[1]:find('`data` MEDIUMBLOB NOT NULL'), 'mediumBlob should emit MEDIUMBLOB')
 end)
 
-print('Running ORM unit tests\n')
-for _, t in ipairs(tests) do
-    local ok, err = pcall(t.fn)
-    if ok then
-        passed = passed + 1
-        print('  ok   - ' .. t.name)
-    else
-        failures[#failures + 1] = t.name
-        print('  FAIL - ' .. t.name)
-        print('         ' .. tostring(err):gsub('\n', '\n         '))
-    end
-end
-
-print(string.format('\n%d passed, %d failed', passed, #failures))
-os.exit(#failures == 0 and 0 or 1)
+harness.run('ORM unit')

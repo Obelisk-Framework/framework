@@ -75,9 +75,20 @@ function Database.parseConnectionString(connectionString)
     return config
 end
 
---- Detect the first available MySQL connector resource.
+--- Detect the explicitly configured resource or the first available MySQL connector.
+--- @param configuredConnector string|nil Explicit db_connector resource name
 --- @return string|nil connector resource name, or nil if none is started
-function Database.detectConnector()
+function Database.detectConnector(configuredConnector)
+    configuredConnector = configuredConnector or GetConvar('db_connector', '')
+    if configuredConnector ~= '' then
+        -- An explicit connector is an operator choice. Do not silently switch
+        -- to another installed resource if it is unavailable.
+        if GetResourceState(configuredConnector) == 'started' then
+            return configuredConnector
+        end
+        return nil
+    end
+
     for _, name in ipairs(CONNECTORS) do
         if GetResourceState(name) == 'started' then
             return name
@@ -126,9 +137,14 @@ function Database.init()
     Database.config.driver = Database.config.driver or 'mysql'
     Database.dialect = Dialects.resolve(Database.config.driver)
 
-    Database.connector = Database.detectConnector()
+    local configuredConnector = GetConvar('db_connector', '') or ''
+    Database.connector = Database.detectConnector(configuredConnector)
 
     if not Database.connector then
+        if configuredConnector ~= '' then
+            print('[Database] FATAL: configured db_connector "' .. configuredConnector .. '" is not started; automatic connector detection is disabled.')
+            return false
+        end
         print('[Database] ============================================================')
         print('[Database] FATAL: No MySQL connector resource found.')
         print('[Database] Obelisk requires a database and has no in-memory fallback.')
@@ -303,12 +319,11 @@ function Database.prepareQuery(query, params)
 end
 
 --- Execute a query against the detected MySQL connector.
---- oxmysql and ghmattimysql bind parameters themselves (real prepared
---- statements), so the raw query + params array is forwarded to them untouched.
---- Connectors whose parameter API we can't rely on (oblsk_connector /
---- mysql-async) receive an interpolated string built by prepareQuery(), which
---- escapes every value via Database.escape(). There is no in-memory fallback:
---- if no connector is available this errors rather than silently losing data.
+--- oxmysql, ghmattimysql, oblsk_connector, and a configured custom connector
+--- receive the raw query and params array through executeSync(). mysql-async
+--- receives a string built by prepareQuery(), which escapes every value via
+--- Database.escape(). There is no in-memory fallback: if no connector is
+--- available this errors rather than silently losing data.
 --- @param query string SQL query
 --- @param params table Parameters
 --- @return table result
@@ -324,19 +339,11 @@ function Database.executeQuery(query, params)
         error('[Database] No MySQL connector available (Database.init must succeed first)', 2)
     end
 
-    if connector == 'oblsk_connector' then
-        -- oblsk_connector escapes/interpolates the params itself, so forward
-        -- them rather than pre-interpolating (single source of escaping).
-        return exports.oblsk_connector:executeSync(query, params)
-    elseif connector == 'oxmysql' then
-        return exports.oxmysql:executeSync(query, params)
-    elseif connector == 'ghmattimysql' then
-        return exports.ghmattimysql:executeSync(query, params)
-    elseif connector == 'mysql-async' then
+    if connector == 'mysql-async' then
         return exports['mysql-async']:mysql_fetch_all_sync(Database.prepareQuery(query, params))
     end
 
-    error('[Database] Unknown connector: ' .. tostring(connector), 2)
+    return exports[connector]:executeSync(query, params)
 end
 
 --- Create a transaction accumulator. Statements queued on it are executed
@@ -348,9 +355,14 @@ function Database.newTransaction()
     --- Queue a raw statement.
     --- @param query string
     --- @param params table|nil
+    --- @param options table|nil Optional transaction invariants
     --- @return table tx (chainable)
-    function tx:add(query, params)
-        table.insert(self.queries, { query = query, params = params or {} })
+    function tx:add(query, params, options)
+        table.insert(self.queries, {
+            query = query,
+            params = params or {},
+            expectedAffectedRows = options and options.expectedAffectedRows,
+        })
         return self
     end
 
@@ -361,11 +373,11 @@ end
 ---
 --- FiveM MySQL connectors pool connections, so issuing START TRANSACTION and
 --- COMMIT as separate executeSync() calls can land on different connections and
---- would NOT be atomic. Statements are therefore collected and submitted
---- together to the connector's native transaction API (oxmysql / ghmattimysql),
---- which wraps them in a single START TRANSACTION ... COMMIT, rolling back on
---- any error. Because the whole batch is sent at once, the callback cannot
---- branch on the result of an earlier statement in the same transaction.
+--- would NOT be atomic. Statements are submitted together through the selected
+--- connector's native transactionSync API. oxmysql, ghmattimysql, and a custom
+--- db_connector support unguarded batches. Guarded statements are supported
+--- only by oblsk_connector; other adapters reject them before dispatch. The
+--- callback cannot branch on statement results.
 ---
 --- Usage:
 ---   Database.transaction(function(tx)
@@ -375,9 +387,10 @@ end
 ---
 --- @param callback function Receives the transaction accumulator (tx)
 --- @return boolean success True on commit (or when nothing was queued)
+--- @return 'committed'|'rolled_back'|'not_started'|'unsupported' outcome (unknown outcomes throw)
 function Database.transaction(callback)
     if type(callback) ~= 'function' then
-        return false
+        return false, 'not_started'
     end
 
     local tx = Database.newTransaction()
@@ -386,83 +399,83 @@ function Database.transaction(callback)
     local ok, err = pcall(callback, tx)
     if not ok then
         print('[Database] Transaction aborted before commit: ' .. tostring(err))
-        return false
+        return false, 'not_started'
     end
 
     if #tx.queries == 0 then
-        return true
+        return true, 'committed'
     end
 
     return Database.commitTransaction(tx.queries)
 end
 
 --- Commit a list of { query, params } statements atomically.
---- Prefers the connector's native batch-transaction API; otherwise falls back
---- to a manual START TRANSACTION / COMMIT wrapper (see caveat below).
---- @param queries table Array of { query = string, params = table }
+--- A native connector transaction is mandatory. Once invoked, statements are
+--- never replayed: a transport or commit-phase error has an unknown outcome.
+--- Each statement may include expectedAffectedRows; only oblsk_connector enforces it.
+--- @param queries table Array of { query = string, params = table, expectedAffectedRows = integer|nil }
 --- @return boolean success
+--- @return 'committed'|'rolled_back'|'not_started'|'unsupported' outcome (unknown outcomes throw)
 function Database.commitTransaction(queries)
-    local success, result = pcall(function()
-        -- Any connector that exports transactionSync gets the native atomic
-        -- path. oblsk_connector is listed here so it wires up automatically
-        -- once it gains a transaction endpoint.
-        local resName = Database.connector
-        if resName == 'oxmysql' or resName == 'ghmattimysql' or resName == 'oblsk_connector' then
-            local connector = exports[resName]
-            if connector and connector.transactionSync then
-                -- Connectors take an array of { query = , values = }.
-                local batch = {}
-                for _, q in ipairs(queries) do
-                    batch[#batch + 1] = { query = q.query, values = q.params }
-                end
-                return connector:transactionSync(batch)
+    local resName = Database.connector
+    if not resName or resName == 'mysql-async' then
+        print('[Database] Transaction rejected: connector "' .. tostring(resName) .. '" has no native atomic transaction adapter.')
+        return false, 'unsupported'
+    end
+
+    local supportsAffectedRows = resName == 'oblsk_connector'
+    if not supportsAffectedRows then
+        for _, query in ipairs(queries) do
+            if query.expectedAffectedRows ~= nil then
+                print('[Database] Transaction rejected: ' .. resName .. ' does not enforce expectedAffectedRows.')
+                return false, 'unsupported'
             end
         end
+    end
 
-        return nil
+    local lookupOk, connector, transactionSync = pcall(function()
+        local resolved = exports[resName]
+        return resolved, resolved and resolved.transactionSync or nil
     end)
-
-    if success and result ~= nil then
-        return result and true or false
+    if not lookupOk or not transactionSync then
+        print('[Database] Transaction rejected: connector "' .. tostring(resName) .. '" has no usable transactionSync export.')
+        return false, 'unsupported'
     end
 
-    -- Fallback: connectors without a batch-transaction API (oblsk_connector /
-    -- mysql-async) and the in-memory store. Best effort only — with a
-    -- connection-pooling connector this is NOT guaranteed atomic, which is why
-    -- the native path above is strongly preferred.
-    return Database.commitTransactionFallback(queries)
-end
-
---- Manual START TRANSACTION / COMMIT / ROLLBACK fallback.
---- @param queries table
---- @return boolean success
-Database._warnedNonAtomic = Database._warnedNonAtomic or {}
-
-function Database.commitTransactionFallback(queries)
-    -- Warn once per connector: the manual wrapper is NOT guaranteed atomic on a
-    -- connection-pooling connector (each statement may run on a different
-    -- connection). Surfaced loudly rather than failing silently.
-    local key = Database.connector or 'none'
-    if not Database._warnedNonAtomic[key] then
-        print('[Database] WARNING: connector "' .. tostring(Database.connector) ..
-              '" has no native transaction API; using a manual START TRANSACTION/COMMIT ' ..
-              'wrapper that is NOT guaranteed atomic on a pooling connector.')
-        Database._warnedNonAtomic[key] = true
-    end
-
-    Database.executeQuery('START TRANSACTION', {})
-
+    local batch = {}
     for _, q in ipairs(queries) do
-        local ok = pcall(Database.executeQuery, q.query, q.params)
-        if not ok then
-            pcall(Database.executeQuery, 'ROLLBACK', {})
-            print('[Database] Transaction rolled back')
-            return false
+        local item = { query = q.query }
+        if resName == 'ghmattimysql' then
+            item.parameters = q.params
+        else
+            item.values = q.params
         end
+        if supportsAffectedRows then
+            item.expectedAffectedRows = q.expectedAffectedRows
+        end
+        batch[#batch + 1] = item
     end
 
-    Database.executeQuery('COMMIT', {})
-    return true
+    local invoked, result, outcome = pcall(function()
+        return transactionSync(connector, batch)
+    end)
+    if not invoked then
+        error('[Database] Native transaction outcome unknown; do not retry automatically: ' .. tostring(result), 2)
+    end
+    if result == true then
+        if outcome == nil or outcome == 'committed' then
+            return true, 'committed'
+        end
+        error('[Database] Native transaction returned contradictory success; outcome unknown; do not retry automatically.', 2)
+    end
+    if result == false then
+        if outcome == 'rolled_back' or outcome == 'not_started' or outcome == 'unsupported' then
+            return false, outcome
+        end
+        error('[Database] Native transaction outcome unknown; do not retry automatically.', 2)
+    end
+
+    error('[Database] Native transaction returned no definitive outcome; do not retry automatically.', 2)
 end
 
 --- Escape value for SQL
