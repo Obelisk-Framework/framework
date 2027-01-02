@@ -79,12 +79,13 @@ end)
 test('afterDelete fires with before = attrs at time of delete', function()
     withFakeDb(function()
         local Widget = freshModel()
+        eq(Widget.new({ name = 'unsaved' }):delete(), false, 'unsaved delete reports false')
         local w = Widget.new({ name = 'a', count = 1 })
         w:save()
 
         local seen
         Widget.hooks:afterDelete(function(instance, ctx) seen = ctx end)
-        w:delete()
+        eq(w:delete(), true, 'persisted delete reports true')
 
         truthy(seen, 'hook did not fire')
         eq(seen.before.name, 'a')
