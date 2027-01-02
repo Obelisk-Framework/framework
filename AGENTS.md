@@ -42,12 +42,14 @@ docker-compose --profile mariadb down
 ### Tests
 
 ```bash
-npm test             # runs the Lua unit tests (requires lua5.4)
+npm test             # Lua, JavaScript, plugin/module, and web unit tests
+npm run test:lua     # recursively runs tests/**/*.lua (excluding helpers/integration)
+npm run test:js      # recursively runs tests/**/*.js and the web package tests
 ```
 
 The pure ORM logic (query building, escaping, schema DDL) has unit tests under
-`tests/` runnable without a FiveM server — see `tests/README.md`. Runtime code
-(net events, NUI, natives, real DB I/O) is still tested manually on a server.
+`tests/` runnable without a FiveM server. Runtime code (net events, NUI,
+natives, real DB I/O) is still tested manually on a server.
 
 ## MySQL Setup
 
@@ -103,6 +105,13 @@ set mysql_connection_string "mysql://obelisk:obelisk_password@mariadb:3306/fivem
 
 > **NEVER commit anything inside `plugins/` except `plugins/.gitkeep`.**
 > Plugins live in their own repositories (e.g. `Obelisk-Framework/oblsk_auditlog`) and are placed into `plugins/` locally; `plugins/*` is gitignored on purpose. Do not force-add plugin files.
+
+## Documentation
+
+Keep the root README focused on the project overview, quick start, and links.
+Put feature explanations, API contracts, architecture guidance, and integration
+examples in the [Obelisk-Framework/docs repository](https://github.com/Obelisk-Framework/docs).
+Update the relevant guide there when framework behavior changes.
 
 ## Common Patterns
 

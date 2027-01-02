@@ -7,8 +7,9 @@
     "obelisk": "./cli/index.js"
   },
   "scripts": {
-    "test": "bash scripts/test-lua-specs.sh && bash scripts/test-plugins.sh && cd web && npm test && cd ..",
-    "test:lua": "bash scripts/test-lua-specs.sh",
+    "test": "npm run test:lua && npm run test:js && bash scripts/test-plugins.sh",
+    "test:lua": "bash scripts/test-specs.sh lua",
+    "test:js": "bash scripts/test-specs.sh js && npm --prefix web test",
     "test:web-contributions": "node tests/web_contribution_build_spec.js",
     "cli": "node cli/index.js",
     "make:module": "node cli/index.js make:module",
@@ -19,7 +20,6 @@
     "make:action": "node cli/index.js make:action",
     "make:interaction": "node cli/index.js make:interaction",
     "make:policy": "node cli/index.js make:policy",
-    "pretest": "npm run test:cli",
     "test:cli": "node tests/cli_generators_spec.js && node tests/cli_player_contract_spec.js",
     "make:page": "node cli/index.js make:page",
     "make:component": "node cli/index.js make:component",
