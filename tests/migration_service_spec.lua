@@ -18,6 +18,9 @@ end
 local function setup(sourceByPath, options)
     options = options or {}
     local markers = {}
+    for name in pairs(options.markers or {}) do
+        markers[name] = true
+    end
     local calls = {}
     local originalQuery = Database.query
     local originalInsert = Database.insert
@@ -55,6 +58,27 @@ end
 
 local function migrationSource(label, body)
     return "return { up = function() table.insert(migrationCalls, '" .. label .. "'); " .. (body or '') .. ' end }'
+end
+
+do
+    local existingMigrations = {
+        '2026_08_17_010000_create_player_injuries_table',
+        '2026_08_17_010001_create_player_illnesses_table',
+        '2026_08_17_010002_create_player_states_table',
+    }
+    local existingMarkers = {}
+    for _, name in ipairs(existingMigrations) do existingMarkers[name] = true end
+    local markers, calls, cleanup = setup({}, {markers = existingMarkers})
+    local ok, err = MigrationService.runPackages({
+        {label = 'oblsk_characters', basePath = 'modules/oblsk_characters/server/', tier = 2,
+            migrations = existingMigrations},
+    })
+    cleanup()
+    assert(ok, tostring(err))
+    for _, name in ipairs(existingMigrations) do
+        equal(markers[name], true, 'a pre-existing core migration marker remains valid after ownership moves')
+    end
+    equal(table.concat(calls, ''), '', 'migrations recorded under the old owner must not run again')
 end
 
 do

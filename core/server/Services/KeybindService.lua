@@ -1,12 +1,35 @@
 --- KeybindService - resolves the key bound to an action via a three-tier
 --- model: action-declared default -> account override -> character
---- override. Overrides are stored in oblsk_preferences (`keybind:<actionId>`
---- preference keys); the default lives on `actions.options.default_key`,
+--- override. Overrides are supplied by an optional preference adapter; the
+--- default lives on `actions.options.default_key`,
 --- set by whichever plugin calls ActionService.register. See
 --- docs/superpowers/specs/2026-08-13-keybind-layering-design.md.
 KeybindService = {}
 
 local VALID_SCOPES = { account = true, character = true }
+local preferenceAdapter
+
+--- @class KeybindPreferenceAdapter
+--- @field resolveIds fun(player: Player): number|nil, number|nil
+--- @field get fun(scope: string, ownerId: number, key: string): any
+--- @field set fun(scope: string, ownerId: number, key: string, value: any): boolean|nil, string|nil
+--- @field clear fun(scope: string, ownerId: number, key: string): boolean|nil, string|nil
+--- Register the optional module that resolves player identity and stores key overrides.
+--- @param adapter KeybindPreferenceAdapter
+function KeybindService.registerPreferenceAdapter(adapter)
+    if type(adapter) ~= 'table' then
+        error('KeybindService.registerPreferenceAdapter: adapter must be a table', 2)
+    end
+    for _, name in ipairs({ 'resolveIds', 'get', 'set', 'clear' }) do
+        if type(adapter[name]) ~= 'function' then
+            error('KeybindService.registerPreferenceAdapter: adapter.' .. name .. ' must be a function', 2)
+        end
+    end
+    if preferenceAdapter then
+        error('KeybindService.registerPreferenceAdapter: an adapter is already registered', 2)
+    end
+    preferenceAdapter = adapter
+end
 
 --- @param actionId string
 --- @param accountId number|nil
@@ -16,13 +39,13 @@ function KeybindService.resolve(actionId, accountId, characterId)
     local action = ActionService.get(actionId)
     local key = action and action.options and action.options.default_key or nil
 
-    if accountId then
-        local override = PreferenceService.get('account', accountId, 'keybind:' .. actionId)
+    if preferenceAdapter and accountId then
+        local override = preferenceAdapter.get('account', accountId, 'keybind:' .. actionId)
         if override ~= nil then key = override end
     end
 
-    if characterId then
-        local override = PreferenceService.get('character', characterId, 'keybind:' .. actionId)
+    if preferenceAdapter and characterId then
+        local override = preferenceAdapter.get('character', characterId, 'keybind:' .. actionId)
         if override ~= nil then key = override end
     end
 
@@ -44,38 +67,42 @@ end
 --- @param ownerId number
 --- @param actionId string
 --- @param key string
+--- @return boolean success, string|nil reason
 function KeybindService.setOverride(scope, ownerId, actionId, key)
     if not VALID_SCOPES[scope] then
         error('KeybindService.setOverride: invalid scope "' .. tostring(scope) .. '"')
     end
-    PreferenceService.set(scope, ownerId, 'keybind:' .. actionId, key)
+    if not preferenceAdapter then
+        return false, 'preference adapter is not registered'
+    end
+    local saved, reason = preferenceAdapter.set(scope, ownerId, 'keybind:' .. actionId, key)
+    if saved == false then return false, reason end
+    return true
 end
 
 --- @param scope string 'account'|'character'
 --- @param ownerId number
 --- @param actionId string
+--- @return boolean success, string|nil reason
 function KeybindService.clearOverride(scope, ownerId, actionId)
     if not VALID_SCOPES[scope] then
         error('KeybindService.clearOverride: invalid scope "' .. tostring(scope) .. '"')
     end
-    PreferenceService.clear(scope, ownerId, 'keybind:' .. actionId)
-end
-
---- Resolve source -> accountId/characterId softly: AccountService/
---- CharacterService are optional modules, so a core-only server (or one
---- mid-boot before they've loaded) still resolves default-only keybinds.
---- @param source number
---- @return number|nil accountId, number|nil characterId
-local function resolveIdsForSource(source)
-    local accountId = AccountService and AccountService.getAccountId(source) or nil
-    local characterId = CharacterService and CharacterService.getActiveCharacterId(source) or nil
-    return accountId, characterId
+    if not preferenceAdapter then
+        return false, 'preference adapter is not registered'
+    end
+    local cleared, reason = preferenceAdapter.clear(scope, ownerId, 'keybind:' .. actionId)
+    if cleared == false then return false, reason end
+    return true
 end
 
 --- Send this player's fully-resolved keybind map to their client.
 --- @param player Player
 function KeybindService.syncToClient(player)
-    local accountId, characterId = resolveIdsForSource(player:getSource())
+    local accountId, characterId
+    if preferenceAdapter then
+        accountId, characterId = preferenceAdapter.resolveIds(player)
+    end
     local resolved = KeybindService.resolveAll(accountId, characterId)
     player:emit('core:server:keybinds-sync', resolved)
 end

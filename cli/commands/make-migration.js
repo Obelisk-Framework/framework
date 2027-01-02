@@ -2,6 +2,7 @@ const inquirer = require('inquirer');
 const fs = require('fs-extra');
 const path = require('path');
 const chalk = require('chalk');
+const { buildMigrationTimestamp, getDirectories, registerMigration } = require('../utils');
 
 async function makeMigration(name) {
   console.log(chalk.blue('\n📊 Obelisk Migration Generator\n'));
@@ -82,16 +83,7 @@ async function makeMigration(name) {
   // Ensure directory exists
   await fs.ensureDir(migrationDir);
   
-  // Generate migration file with yyyy_mm_dd_time format
-  const now = new Date();
-  const year = now.getFullYear();
-  const month = String(now.getMonth() + 1).padStart(2, '0');
-  const day = String(now.getDate()).padStart(2, '0');
-  const hours = String(now.getHours()).padStart(2, '0');
-  const minutes = String(now.getMinutes()).padStart(2, '0');
-  const seconds = String(now.getSeconds()).padStart(2, '0');
-  
-  const migrationName = `${year}_${month}_${day}_${hours}${minutes}${seconds}_${name}`;
+  const migrationName = `${buildMigrationTimestamp()}_${name}`;
   const fileName = `${migrationName}.lua`;
   const filePath = path.join(migrationDir, fileName);
   
@@ -148,38 +140,13 @@ return {
   
   // Add migration to migrations.json
   try {
-    let migrationsData = { migrations: [] };
-    
-    if (await fs.pathExists(migrationsJsonPath)) {
-      migrationsData = await fs.readJson(migrationsJsonPath);
-    }
-    
-    if (!migrationsData.migrations) {
-      migrationsData.migrations = [];
-    }
-    
-    if (!migrationsData.migrations.includes(migrationName)) {
-      migrationsData.migrations.push(migrationName);
-    }
-    
-    await fs.writeJson(migrationsJsonPath, migrationsData, { spaces: 2 });
+    await registerMigration(migrationsJsonPath, migrationName);
   } catch (error) {
     console.log(chalk.yellow(`\n⚠ Warning: Could not update migrations.json: ${error.message}`));
   }
   
   console.log(chalk.green(`\n✓ Migration created successfully!`));
   console.log(chalk.gray(`\n  Location: ${filePath}\n`));
-}
-
-async function getDirectories(source) {
-  try {
-    const items = await fs.readdir(source, { withFileTypes: true });
-    return items
-      .filter(item => item.isDirectory())
-      .map(item => item.name);
-  } catch (error) {
-    return [];
-  }
 }
 
 module.exports = makeMigration;
