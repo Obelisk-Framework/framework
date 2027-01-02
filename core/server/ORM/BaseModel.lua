@@ -2,15 +2,20 @@
 --- Inspired by Laravel's Eloquent ORM
 
 -- Standalone test loaders historically dofile BaseModel.lua directly. FiveM
--- preloads this sibling through fxmanifest.lua; direct loaders use the source
+-- preloads these siblings through fxmanifest.lua; direct loaders use the source
 -- path, or './' when invoked as dofile('BaseModel.lua') from this directory.
 local source = debug and debug.getinfo and debug.getinfo(1, 'S').source
 local siblingPath = source and source:match('^@(.*/)BaseModel%.lua$')
 if not siblingPath and source == '@BaseModel.lua' then siblingPath = './' end
-if not HasRelationships and siblingPath and type(dofile) == 'function' then
-    dofile(siblingPath .. 'HasRelationships.lua')
+local function loadSibling(name, module)
+    if not module and siblingPath and type(dofile) == 'function' then
+        dofile(siblingPath .. name)
+    end
 end
+loadSibling('HasRelationships.lua', HasRelationships)
+loadSibling('HasAttributes.lua', HasAttributes)
 assert(type(HasRelationships) == 'table', '[ORM] HasRelationships.lua must load before BaseModel.lua')
+assert(type(HasAttributes) == 'table', '[ORM] HasAttributes.lua must load before BaseModel.lua')
 
 --- Valid hook names for lifecycle callbacks
 local HOOK_NAMES = { afterSave = true, afterDelete = true }
@@ -45,6 +50,7 @@ BaseModel.casts = {}
 
 HasRelationships.initializeClass(BaseModel)
 HasRelationships.install(BaseModel)
+HasAttributes.install(BaseModel)
 
 --- Create a new model instance
 --- @param attributes table
@@ -243,7 +249,7 @@ function BaseModel:newFromQuery(attributes)
     attributes = self:decodeJsonCasts(attributes)
     local instance = self.new(attributes)
     instance.exists = true
-    instance.original = self:copyTable(attributes)
+    instance:syncOriginal()
     instance.table = self.table
     instance.primaryKey = self.primaryKey
     instance.timestamps = self.timestamps
@@ -439,13 +445,12 @@ function BaseModel:save()
     if self.exists then
         local pk = self.attributes[self.primaryKey]
         self:newQuery():where(self.primaryKey, pk):update(writeAttributes)
-        self.original = self:copyTable(self.attributes)
     else
         local insertId = self:newQuery():insert(writeAttributes)
         self.attributes[self.primaryKey] = insertId
         self.exists = true
-        self.original = self:copyTable(self.attributes)
     end
+    self:syncOriginal()
 
     self:dispatchHooks('afterSave', {
         action = wasExisting and 'update' or 'insert',
@@ -526,29 +531,6 @@ function BaseModel:deleteAsync(callback)
     Database.runAsync(function() return self:delete() end, callback)
 end
 
---- Set attribute value
---- @param key string
---- @param value any
-function BaseModel:set(key, value)
-    self.attributes[key] = value
-end
-
---- Check if attribute has changed
---- @param key string
---- @return boolean
-function BaseModel:isDirty(key)
-    if key then
-        return self.attributes[key] ~= self.original[key]
-    end
-    
-    for k, v in pairs(self.attributes) do
-        if v ~= self.original[k] then
-            return true
-        end
-    end
-    return false
-end
-
 --- Convert model to table (for JSON serialization)
 --- @return table
 function BaseModel:toTable()
@@ -575,54 +557,6 @@ function BaseModel:toTable()
     end
     
     return result
-end
-
---- Helper: Deep copy table
---- @param t table
---- @return table
-function BaseModel:copyTable(t)
-    if t == Database.NULL then return t end
-
-    local copy = {}
-    for k, v in pairs(t) do
-        if type(v) == 'table' then
-            copy[k] = self:copyTable(v)
-        else
-            copy[k] = v
-        end
-    end
-    return copy
-end
-
---- Encode any `casts[key] == 'json'` table attributes to JSON strings for
---- writing to the database. Returns a copy; never mutates `attributes`.
---- @param attributes table
---- @return table
-function BaseModel:encodeJsonCasts(attributes)
-    local encoded = self:copyTable(attributes)
-    for key, castType in pairs(self.casts or {}) do
-        if castType == 'json' and type(encoded[key]) == 'table' and encoded[key] ~= Database.NULL then
-            encoded[key] = json.encode(encoded[key])
-        end
-    end
-    return encoded
-end
-
---- Decode any `casts[key] == 'json'` string attributes into tables after
---- reading from the database. Mutates and returns `attributes`. A malformed
---- JSON string decodes to an empty table rather than erroring, matching how
---- the rest of the codebase tolerates unparseable JSON (see
---- core/server/bootstrap.lua's migration runner).
---- @param attributes table
---- @return table
-function BaseModel:decodeJsonCasts(attributes)
-    for key, castType in pairs(self.casts or {}) do
-        if castType == 'json' and type(attributes[key]) == 'string' then
-            local ok, decoded = pcall(json.decode, attributes[key])
-            attributes[key] = (ok and decoded) or {}
-        end
-    end
-    return attributes
 end
 
 return BaseModel

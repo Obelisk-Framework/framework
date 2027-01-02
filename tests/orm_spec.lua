@@ -877,6 +877,26 @@ test('BaseModel casts: json cast field decodes from a JSON string on find', func
     eq(widget.attributes.meta.a, 1)
 end)
 
+test('BaseModel attributes: original snapshots stay isolated for dirty tracking', function()
+    local Widget = BaseModel:extend('widgets')
+    local widget = Widget.new({ name = 'before' })
+    widget:syncOriginal()
+
+    falsy(widget:isDirty('name'), 'synced scalar attributes start clean')
+    widget:set('name', 'after')
+    truthy(widget:isDirty('name'), 'set marks a changed field dirty')
+    truthy(widget:isDirty(), 'the whole model is dirty when a field changes')
+    eq(widget.original.name, 'before', 'original scalar stays unchanged')
+
+    widget:syncOriginal()
+    falsy(widget:isDirty('name'), 'syncing originals clears scalar dirty state')
+
+    local nested = Widget.new({ metadata = { enabled = true } })
+    nested:syncOriginal()
+    nested.metadata.enabled = false
+    eq(nested.original.metadata.enabled, true, 'nested original value stays isolated')
+end)
+
 test('BaseModel casts: json cast field is JSON-encoded for the write, stays a table in memory', function()
     withCapture(function(get)
         local Widget = setmetatable({}, {__index = BaseModel})
