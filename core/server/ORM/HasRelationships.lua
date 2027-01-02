@@ -175,8 +175,8 @@ function Relation:existsAsync(callback) return Database.runAsync(function() retu
 --- Delete related rows matching this relation scope and any added WHEREs.
 --- QueryBuilder DELETE ignores ordering and pagination, so reject them rather
 --- than silently widening the requested delete.
---- @return number|nil affectedRows; nil, 'deferred' inside Database.transaction
---- @return string|nil 'deferred' when the write is staged
+--- @return number|nil affectedRows; nil when the write is queued in batch mode
+--- @return string|nil 'deferred' for queued batch writes
 function Relation:delete()
     local query = relationQuery(self)
     if not query then return 0 end
@@ -874,8 +874,8 @@ end
 
 --- Detach one or more related IDs, or all rows when id is nil.
 --- @param id any|nil Related ID, dense array of IDs, or nil for all
---- @return number|nil affectedRows
---- @return string|nil status 'deferred' inside an outer transaction
+--- @return number|nil affectedRows; nil when the write is queued in batch mode
+--- @return string|nil 'deferred' for queued batch writes
 function Relation:detach(id)
     return performDetach(prepareDetach(self, id))
 end
