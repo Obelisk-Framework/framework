@@ -702,61 +702,6 @@ function BaseModel:eagerLoad(instances, path)
     end
 end
 
---- Attach a many-to-many relationship
---- @param relationName string
---- @param id any
---- @param pivotData table Optional pivot attributes
---- @param callback function
-function BaseModel:attach(relationName, id, pivotData, callback)
-    -- getmetatable(self).__relationDefs, not self[relationName] -- an
-    -- instance property lookup for relationName would re-enter the lazy-
-    -- relation __index hook and recurse; the class registry is unaffected.
-    local class = getmetatable(self)
-    local relation = (class.__relationDefs[relationName] or class[relationName])(self)
-
-    if relation.type ~= 'belongsToMany' then
-        error('attach() only works with belongsToMany relationships')
-    end
-
-    local data = {
-        [relation.foreignPivotKey] = self.attributes[self.primaryKey],
-        [relation.relatedPivotKey] = id
-    }
-
-    if pivotData then
-        for k, v in pairs(pivotData) do
-            data[k] = v
-        end
-    end
-
-    QueryBuilder.new(relation.pivotTable):insertAsync(data, callback)
-end
-
---- Detach a many-to-many relationship
---- @param relationName string
---- @param id any Optional, detaches all if nil
---- @param callback function
-function BaseModel:detach(relationName, id, callback)
-    -- getmetatable(self).__relationDefs, not self[relationName] -- an
-    -- instance property lookup for relationName would re-enter the lazy-
-    -- relation __index hook and recurse; the class registry is unaffected.
-    local class = getmetatable(self)
-    local relation = (class.__relationDefs[relationName] or class[relationName])(self)
-
-    if relation.type ~= 'belongsToMany' then
-        error('detach() only works with belongsToMany relationships')
-    end
-
-    local query = QueryBuilder.new(relation.pivotTable)
-        :where(relation.foreignPivotKey, self.attributes[self.primaryKey])
-
-    if id then
-        query:where(relation.relatedPivotKey, id)
-    end
-
-    query:deleteAsync(callback)
-end
-
 local function validRelationshipId(id)
     if type(id) == 'string' then return id ~= '' end
     return type(id) == 'number' and id == id and id % 1 == 0 and id ~= math.huge and id ~= -math.huge

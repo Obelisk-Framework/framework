@@ -243,6 +243,11 @@ test('named pivot callbacks snapshot owners, IDs and metadata before async work 
     local post = Post.new({id = 7})
 
     local insertBatch, deletes, callbacks = nil, {}, {}
+    local originalConnector, originalExport = Database.connector, rawget(exports, 'oblsk_connector')
+    Database.connector = 'oblsk_connector'
+    exports.oblsk_connector = {
+        transactionSync = function() return true, 'committed' end,
+    }
     local originalCommit, originalExecute = Database.commitTransaction, Database.executeQuery
     Database.commitTransaction = function(statements)
         insertBatch = statements
@@ -273,6 +278,8 @@ test('named pivot callbacks snapshot owners, IDs and metadata before async work 
 
     local ok, err = pcall(finish)
     Database.commitTransaction, Database.executeQuery = originalCommit, originalExecute
+    Database.connector = originalConnector
+    rawset(exports, 'oblsk_connector', originalExport)
     assert(ok, err)
 
     local function pivotValues(statement)
