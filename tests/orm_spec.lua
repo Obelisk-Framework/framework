@@ -1692,28 +1692,27 @@ test('BaseModel.with: belongsToMany assigns each instance only its own related r
     eq(#posts[3].tags, 0, 'belongsToMany: post 3 has no tags')
 end)
 
-test('BaseModel.load: belongsToMany keeps related id distinct from pivot id', function()
-    local Role = BaseModel:extend('roles')
-    local Player = BaseModel:extend('players')
-    function Player:roles() return self:belongsToMany(Role, 'player_roles', 'player_id', 'role_id') end
+test('BaseModel.load: belongsToMany keeps the related ID when the pivot also has an id', function()
+    local Tag, Post = BaseModel:extend('tags'), BaseModel:extend('posts')
+    function Post:tags() return self:belongsToMany(Tag, 'post_tags', 'post_id', 'tag_id') end
 
-    local original = Database.query
-    local selectSql
+    local original, relatedQuery = Database.query
     Database.query = function(sql)
-        selectSql = sql
-        -- The pivot has id 80; only roles.id (8) belongs in the loaded model.
-        return {{id = 8, name = 'admin', __obelisk_pivot_owner_key = 3}}
+        relatedQuery = sql
+        return {{ id = 101, name = 'A', __obelisk_pivot_owner_key = 1 }}
     end
 
-    local player = Player:newFromQuery({id = 3})
-    local roles = player:load('roles')
+    local tags = Post.new({ id = 1 }):load('tags')
     Database.query = original
 
-    eq(roles[1].id, 8, 'loaded relation keeps the related model primary key')
-    eq(roles[1].name, 'admin')
-    truthy(selectSql:find('SELECT `roles`.*', 1, true), 'query selects related table columns')
-    truthy(selectSql:find('`player_roles`.`player_id` AS `__obelisk_pivot_owner_key`', 1, true),
-        'pivot owner key is selected under a private alias')
+    truthy(relatedQuery:find('`post_tags`.`post_id` AS `__obelisk_pivot_owner_key`', 1, true),
+        'query aliases the pivot grouping key')
+    falsy(relatedQuery:find('SELECT *', 1, true), 'query avoids colliding related and pivot ids')
+    eq(#tags, 1)
+    eq(tags[1].attributes.id, 101, 'related primary key is retained')
+    eq(tags[1].attributes.post_id, nil, 'pivot foreign key does not become a related attribute')
+    eq(tags[1].attributes.__obelisk_pivot_owner_key, nil, 'internal alias is removed after hydration')
+    eq(tags[1].original.__obelisk_pivot_owner_key, nil, 'internal alias is absent from the original snapshot')
 end)
 
 test('BaseModel.load: belongsToMany removes pivot keys from related attributes and writes', function()
@@ -1751,6 +1750,7 @@ test('BaseModel.load: belongsToMany removes pivot keys from related attributes a
     falsy(writes[1].sql:find('`post_id` =', 1, true), 'pivot key does not leak into related writes')
     truthy(writes[2].sql:find('`post_id` =', 1, true), 'real related column remains writable')
 end)
+
 
 test('BaseModel.with: belongsToMany interns one shared instance per related row so nested paths populate for every owner', function()
     local Creator = BaseModel:extend('creators')

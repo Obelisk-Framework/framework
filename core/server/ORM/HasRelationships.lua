@@ -1,0 +1,516 @@
+--- Relationship definitions, lazy loading, eager loading, and pivot operations.
+HasRelationships = {}
+
+local LAZY_LOAD_WARN_THRESHOLD = 10
+local lazyLoadCounts = {}
+
+function HasRelationships.resolveRelation(class, instance, key)
+    local def = class.__relationDefs[key]
+    if not def then
+        return nil
+    end
+    local countKey = class.table .. '.' .. key
+    lazyLoadCounts[countKey] = (lazyLoadCounts[countKey] or 0) + 1
+    if lazyLoadCounts[countKey] == LAZY_LOAD_WARN_THRESHOLD then
+        print(("[ORM] relation '%s' lazy-loaded %d+ times -- consider :with('%s')")
+            :format(countKey, LAZY_LOAD_WARN_THRESHOLD, key))
+    end
+    class:eagerLoad({ instance }, key)
+    return rawget(instance, 'relations')[key]
+end
+
+function HasRelationships.initializeClass(class, parent)
+    class.__relationDefs = parent and setmetatable({}, { __index = parent.__relationDefs }) or {}
+    class.relations = setmetatable({}, {
+        __newindex = function(_, key, fn)
+            assert(type(fn) == 'function', ("relation %q must be a function"):format(key))
+            rawset(class.__relationDefs, key, fn)
+        end,
+        __index = class.__relationDefs,
+    })
+end
+
+function HasRelationships.install(BaseModel)
+    --- Explicit accessor for the relation definer.
+    --- @param key string
+    --- @return table relation descriptor
+    function BaseModel:relation(key)
+        local relationDefs = rawget(self, '__relationDefs') or getmetatable(self).__relationDefs
+        local def = relationDefs[key]
+        assert(def, ("no relation %q"):format(key))
+        return def(self)
+    end
+
+local function singularize(tableName)
+    return (tableName:gsub('s$', ''))
+end
+
+--- Define a hasOne relationship
+--- @param relatedModel BaseModel
+--- @param foreignKey string
+--- @param localKey string
+--- @return table
+function BaseModel:hasOne(relatedModel, foreignKey, localKey)
+    foreignKey = foreignKey or (singularize(self.table) .. '_id')
+    localKey = localKey or self.primaryKey
+    return {
+        type = 'hasOne',
+        relatedModel = relatedModel,
+        foreignKey = foreignKey,
+        localKey = localKey
+    }
+end
+
+--- Define a hasMany relationship
+--- @param relatedModel BaseModel
+--- @param foreignKey string
+--- @param localKey string
+--- @return table
+function BaseModel:hasMany(relatedModel, foreignKey, localKey)
+    foreignKey = foreignKey or (singularize(self.table) .. '_id')
+    localKey = localKey or self.primaryKey
+    return {
+        type = 'hasMany',
+        relatedModel = relatedModel,
+        foreignKey = foreignKey,
+        localKey = localKey
+    }
+end
+
+--- Define a belongsTo relationship
+--- @param relatedModel BaseModel
+--- @param foreignKey string
+--- @param ownerKey string
+--- @return table
+function BaseModel:belongsTo(relatedModel, foreignKey, ownerKey)
+    ownerKey = ownerKey or relatedModel.primaryKey
+    return {
+        type = 'belongsTo',
+        relatedModel = relatedModel,
+        foreignKey = foreignKey,
+        ownerKey = ownerKey
+    }
+end
+
+--- Define a manyToMany relationship
+--- @param relatedModel BaseModel
+--- @param pivotTable string
+--- @param foreignPivotKey string
+--- @param relatedPivotKey string
+--- @return table
+function BaseModel:belongsToMany(relatedModel, pivotTable, foreignPivotKey, relatedPivotKey)
+    return {
+        type = 'belongsToMany',
+        relatedModel = relatedModel,
+        pivotTable = pivotTable,
+        foreignPivotKey = foreignPivotKey,
+        relatedPivotKey = relatedPivotKey
+    }
+end
+
+--- Define a morphOne relationship (this model owns one related row via owner_type/owner_id)
+--- owner_type value must equal the Lua global name of this model class.
+function BaseModel:morphOne(relatedModel, ownerIdKey, ownerTypeKey, ownerTypeValue)
+    return {
+        type = 'morphOne',
+        relatedModel = relatedModel,
+        ownerIdKey = ownerIdKey,
+        ownerTypeKey = ownerTypeKey,
+        ownerTypeValue = ownerTypeValue,
+        localKey = self.primaryKey,
+    }
+end
+
+--- Define a morphMany relationship (this model owns many related rows via owner_type/owner_id)
+function BaseModel:morphMany(relatedModel, ownerIdKey, ownerTypeKey, ownerTypeValue)
+    return {
+        type = 'morphMany',
+        relatedModel = relatedModel,
+        ownerIdKey = ownerIdKey,
+        ownerTypeKey = ownerTypeKey,
+        ownerTypeValue = ownerTypeValue,
+        localKey = self.primaryKey,
+    }
+end
+
+--- Define a morphTo relationship (resolve this row's polymorphic owner)
+--- Reads self.attributes[ownerTypeKey] as a _G key to find the model class,
+--- then calls :find(self.attributes[ownerIdKey]) on it.
+function BaseModel:morphTo(ownerTypeKey, ownerIdKey)
+    return {
+        type = 'morphTo',
+        ownerTypeKey = ownerTypeKey,
+        ownerIdKey = ownerIdKey,
+    }
+end
+
+--- Load relationship synchronously
+--- @param relationName string
+--- @return any
+function BaseModel:load(relationName)
+    if self.relations[relationName] ~= nil then
+        return self.relations[relationName]
+    end
+    if self.__loaded[relationName] then
+        return nil
+    end
+
+    local class = getmetatable(self)
+    class:eagerLoad({ self }, relationName)
+
+    return self.relations[relationName]
+end
+
+--- Load a relationship (lazy loading, async)
+--- @param relationName string
+--- @param callback function
+function BaseModel:loadAsync(relationName, callback)
+    if self.relations[relationName] ~= nil then
+        callback(self.relations[relationName])
+        return
+    end
+    if self.__loaded[relationName] then
+        callback(nil)
+        return
+    end
+
+    Database.runAsync(function() return self:load(relationName) end, callback)
+end
+
+--- Shared by the hasOne and hasMany strategies below -- identical batching,
+--- differing only in whether each instance gets the first match or all of
+--- them.
+--- @param segment string
+--- @param relation table
+--- @param related BaseModel
+--- @param instances table
+--- @param single boolean
+local function collectRelationValues(instances, getValue)
+    local values = {}
+    for _, inst in ipairs(instances) do
+        local value = getValue(inst)
+        if value ~= nil and value ~= Database.NULL then
+            table.insert(values, value)
+        end
+    end
+    return values
+end
+
+--- Normalize numeric IDs returned by SQL drivers while keeping string keys
+--- with leading zeros distinct from their numeric forms.
+local function relationIdentityKey(value)
+    if type(value) == 'number' then
+        return tostring(math.tointeger(value) or value)
+    end
+    return value
+end
+
+local PIVOT_OWNER_KEY = '__obelisk_pivot_owner_key'
+
+local function eagerLoadHasOneOrMany(segment, relation, related, instances, single)
+    local localValues = collectRelationValues(instances, function(inst)
+        return inst.attributes[relation.localKey]
+    end)
+    local rows = #localValues > 0
+        and related:newQuery():whereIn(relation.foreignKey, localValues):get()
+        or {}
+    local byForeign = {}
+    for _, row in ipairs(rows) do
+        local fk = relationIdentityKey(row.attributes[relation.foreignKey])
+        byForeign[fk] = byForeign[fk] or {}
+        table.insert(byForeign[fk], row)
+    end
+    for _, inst in ipairs(instances) do
+        local matches = byForeign[relationIdentityKey(inst.attributes[relation.localKey])] or {}
+        local value = matches
+        if single then value = matches[1] end
+        inst.relations[segment] = value
+        inst.__loaded[segment] = true
+    end
+end
+
+--- Shared by the morphOne and morphMany strategies below -- identical
+--- batching (filtered by both localKey IN and a fixed ownerType), differing
+--- only in whether each instance gets the first match or all of them.
+--- @param segment string
+--- @param relation table
+--- @param related BaseModel
+--- @param instances table
+--- @param single boolean
+local function eagerLoadMorphOneOrMany(segment, relation, related, instances, single)
+    local localValues = collectRelationValues(instances, function(inst)
+        return inst.attributes[relation.localKey]
+    end)
+    -- Embed owner_type as a SQL literal so only the IN-list IDs appear in params.
+    local typeFilter = QueryBuilder.quoteIdentifier(relation.ownerTypeKey)
+                    .. " = '" .. relation.ownerTypeValue:gsub("'", "''") .. "'"
+    local rows = #localValues > 0 and related:newQuery()
+        :whereRaw(typeFilter)
+        :whereIn(relation.ownerIdKey, localValues)
+        :get() or {}
+    if single then
+        local byOwnerId = {}
+        for _, row in ipairs(rows) do
+            byOwnerId[relationIdentityKey(row.attributes[relation.ownerIdKey])] = row
+        end
+        for _, inst in ipairs(instances) do
+            inst.relations[segment] = byOwnerId[relationIdentityKey(inst.attributes[relation.localKey])]
+            inst.__loaded[segment] = true
+        end
+    else
+        local byOwnerId = {}
+        for _, inst in ipairs(instances) do
+            inst.relations[segment] = {}
+            inst.__loaded[segment] = true
+        end
+        for _, row in ipairs(rows) do
+            local ownerKey = relationIdentityKey(row.attributes[relation.ownerIdKey])
+            byOwnerId[ownerKey] = byOwnerId[ownerKey] or {}
+            table.insert(byOwnerId[ownerKey], row)
+        end
+        for _, inst in ipairs(instances) do
+            inst.relations[segment] = byOwnerId[relationIdentityKey(inst.attributes[relation.localKey])] or {}
+        end
+    end
+end
+
+--- One entry per relation type: `run` performs the batched eager-load for
+--- that type (populating `inst.relations[segment]`/`inst.__loaded[segment]`
+--- for every instance); `isList` says whether the resolved value is an
+--- array (hasMany/belongsToMany/morphMany) or a single instance/nil
+--- (everything else) -- eagerLoad's own dot-path recursion below needs to
+--- know which, to walk into the right shape.
+local EAGER_LOAD_STRATEGIES = {
+    hasOne = {
+        isList = false,
+        run = function(segment, relation, related, instances)
+            eagerLoadHasOneOrMany(segment, relation, related, instances, true)
+        end,
+    },
+    hasMany = {
+        isList = true,
+        run = function(segment, relation, related, instances)
+            eagerLoadHasOneOrMany(segment, relation, related, instances, false)
+        end,
+    },
+    belongsTo = {
+        isList = false,
+        run = function(segment, relation, related, instances)
+            local foreignValues = collectRelationValues(instances, function(inst)
+                return inst.attributes[relation.foreignKey]
+            end)
+            local rows = #foreignValues > 0
+                and related:newQuery():whereIn(relation.ownerKey, foreignValues):get()
+                or {}
+            local byOwner = {}
+            for _, row in ipairs(rows) do
+                byOwner[relationIdentityKey(row.attributes[relation.ownerKey])] = row
+            end
+            for _, inst in ipairs(instances) do
+                inst.relations[segment] = byOwner[relationIdentityKey(inst.attributes[relation.foreignKey])]
+                inst.__loaded[segment] = true
+            end
+        end,
+    },
+    belongsToMany = {
+        isList = true,
+        run = function(segment, relation, related, instances)
+            local localIds = collectRelationValues(instances, function(inst)
+                return inst.attributes[inst.primaryKey]
+            end)
+            -- Keep the pivot grouping key separate from related model attributes.
+            local pivotFkColumn = relation.pivotTable .. '.' .. relation.foreignPivotKey
+            local rows = #localIds > 0 and related:newQuery()
+                :selectRaw(QueryBuilder.quoteIdentifier(related.table .. '.*') .. ', '
+                    .. QueryBuilder.quoteIdentifier(pivotFkColumn) .. ' AS '
+                    .. QueryBuilder.quoteIdentifier(PIVOT_OWNER_KEY))
+                :join(relation.pivotTable,
+                      related.table .. '.' .. related.primaryKey,
+                      '=',
+                      relation.pivotTable .. '.' .. relation.relatedPivotKey)
+                :whereIn(pivotFkColumn, localIds)
+                :get() or {}
+            local byOwner = {}
+            -- Reuse a hydrated related model when multiple pivot rows target it.
+            local byRelatedId = {}
+            for _, row in ipairs(rows) do
+                local ownerKey = relationIdentityKey(row.attributes[PIVOT_OWNER_KEY])
+                row.attributes[PIVOT_OWNER_KEY] = nil
+                row.original[PIVOT_OWNER_KEY] = nil
+                if ownerKey ~= nil then
+                    local relatedId = row.attributes[row.primaryKey]
+                    local relatedKey = relationIdentityKey(relatedId)
+                    local shared = byRelatedId[relatedKey]
+                    if not shared then
+                        shared = row
+                        byRelatedId[relatedKey] = shared
+                    end
+                    byOwner[ownerKey] = byOwner[ownerKey] or {}
+                    table.insert(byOwner[ownerKey], shared)
+                end
+            end
+            for _, inst in ipairs(instances) do
+                inst.relations[segment] = byOwner[relationIdentityKey(inst.attributes[inst.primaryKey])] or {}
+                inst.__loaded[segment] = true
+            end
+        end,
+    },
+    morphOne = {
+        isList = false,
+        run = function(segment, relation, related, instances)
+            eagerLoadMorphOneOrMany(segment, relation, related, instances, true)
+        end,
+    },
+    morphMany = {
+        isList = true,
+        run = function(segment, relation, related, instances)
+            eagerLoadMorphOneOrMany(segment, relation, related, instances, false)
+        end,
+    },
+    morphTo = {
+        isList = false,
+        run = function(segment, relation, related, instances)
+            -- Group instances by owner_type; batch one query per distinct type.
+            local byType = {}
+            for _, inst in ipairs(instances) do
+                local ownerType = inst.attributes[relation.ownerTypeKey]
+                if ownerType then
+                    byType[ownerType] = byType[ownerType] or {}
+                    table.insert(byType[ownerType], inst)
+                else
+                    inst.relations[segment] = nil
+                    inst.__loaded[segment] = true
+                end
+            end
+            for ownerType, group in pairs(byType) do
+                local model = _G[ownerType]
+                local byId = {}
+                if model then
+                    local ids = collectRelationValues(group, function(inst)
+                        return inst.attributes[relation.ownerIdKey]
+                    end)
+                    if #ids > 0 then
+                        local rows = model:newQuery():whereIn(model.primaryKey, ids):get()
+                        for _, row in ipairs(rows) do
+                            byId[relationIdentityKey(row.attributes[model.primaryKey])] = row
+                        end
+                    end
+                end
+                for _, inst in ipairs(group) do
+                    local ownerId = inst.attributes[relation.ownerIdKey]
+                    inst.relations[segment] = model and ownerId ~= nil and ownerId ~= Database.NULL
+                        and byId[relationIdentityKey(ownerId)] or nil
+                    inst.__loaded[segment] = true
+                end
+            end
+        end,
+    },
+}
+
+--- Eager-load a (possibly dot-separated) relation path across a batch of
+--- already-fetched model instances, one batched query per path segment.
+--- @param instances table Array of model instances sharing this model's relations
+--- @param path string e.g. 'customer' or 'customer.address'
+function BaseModel:eagerLoad(instances, path)
+    local segment, rest = path:match('^([^.]+)%.?(.*)$')
+    if #instances == 0 then
+        return
+    end
+
+    -- self.__relationDefs, not instances[1][segment] -- reading it off an
+    -- instance would re-enter the lazy-relation __index hook for `segment`
+    -- and recurse; the class's registry is unaffected by instance state.
+    local relation = (self.__relationDefs[segment] or self[segment])(instances[1])
+    local related = relation.relatedModel
+
+    local strategy = EAGER_LOAD_STRATEGIES[relation.type]
+    assert(strategy, ("eagerLoad: unknown relation type %q"):format(relation.type))
+    local pending = {}
+    for _, inst in ipairs(instances) do
+        if not inst.__loaded[segment] and inst.relations[segment] == nil then
+            table.insert(pending, inst)
+        end
+    end
+    if #pending > 0 then
+        strategy.run(segment, relation, related, pending)
+    end
+
+    if rest ~= '' then
+        local nextLevelInstances = {}
+        local seenInstances = {}
+        for _, inst in ipairs(instances) do
+            local rel = inst.relations[segment]
+            local relList = strategy.isList and rel or {rel}
+            for _, relInst in ipairs(relList) do
+                if relInst and not seenInstances[relInst] then
+                    seenInstances[relInst] = true
+                    table.insert(nextLevelInstances, relInst)
+                end
+            end
+        end
+        -- morphTo resolves to a per-instance class at runtime; recursive eager-loading
+        -- on a polymorphic inverse is not supported — callers must load nested paths
+        -- on each concrete type separately.
+        if related then
+            related:eagerLoad(nextLevelInstances, rest)
+        end
+    end
+end
+
+--- Attach a many-to-many relationship
+--- @param relationName string
+--- @param id any
+--- @param pivotData table Optional pivot attributes
+--- @param callback function
+function BaseModel:attach(relationName, id, pivotData, callback)
+    -- getmetatable(self).__relationDefs, not self[relationName] -- an
+    -- instance property lookup for relationName would re-enter the lazy-
+    -- relation __index hook and recurse; the class registry is unaffected.
+    local class = getmetatable(self)
+    local relation = (class.__relationDefs[relationName] or class[relationName])(self)
+    
+    if relation.type ~= 'belongsToMany' then
+        error('attach() only works with belongsToMany relationships')
+    end
+    
+    local data = {
+        [relation.foreignPivotKey] = self.attributes[self.primaryKey],
+        [relation.relatedPivotKey] = id
+    }
+    
+    if pivotData then
+        for k, v in pairs(pivotData) do
+            data[k] = v
+        end
+    end
+    
+    QueryBuilder.new(relation.pivotTable):insertAsync(data, callback)
+end
+
+--- Detach a many-to-many relationship
+--- @param relationName string
+--- @param id any Optional, detaches all if nil
+--- @param callback function
+function BaseModel:detach(relationName, id, callback)
+    -- getmetatable(self).__relationDefs, not self[relationName] -- an
+    -- instance property lookup for relationName would re-enter the lazy-
+    -- relation __index hook and recurse; the class registry is unaffected.
+    local class = getmetatable(self)
+    local relation = (class.__relationDefs[relationName] or class[relationName])(self)
+    
+    if relation.type ~= 'belongsToMany' then
+        error('detach() only works with belongsToMany relationships')
+    end
+    
+    local query = QueryBuilder.new(relation.pivotTable)
+        :where(relation.foreignPivotKey, self.attributes[self.primaryKey])
+    
+    if id then
+        query:where(relation.relatedPivotKey, id)
+    end
+    
+    query:deleteAsync(callback)
+end
+end
+
+return HasRelationships

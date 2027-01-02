@@ -44,6 +44,7 @@ server_scripts {
     'core/server/ORM/Collection.lua',
     'core/server/ORM/QueryBuilder.lua',
     'core/server/ORM/Schema.lua',
+    'core/server/ORM/HasRelationships.lua',
     'core/server/ORM/BaseModel.lua',
     
     -- Core Services

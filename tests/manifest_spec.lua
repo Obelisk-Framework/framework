@@ -81,6 +81,11 @@ assert(moduleServer < serverBootstrap and pluginServer < serverBootstrap,
 assert(entityGroupService < coreServices,
     'group entity service must load before the top-level service glob consumes its registry')
 
+local hasRelationships = assert(manifest:find("'core/server/ORM/HasRelationships.lua'", 1, true))
+local baseModel = assert(manifest:find("'core/server/ORM/BaseModel.lua'", 1, true))
+assert(hasRelationships < baseModel,
+    'HasRelationships must load before BaseModel installs its relationship methods')
+
 local moduleClient = assert(manifest:find("'modules/*?/client/**/*.lua'", 1, true))
 local pluginClient = assert(manifest:find("'plugins/*?/client/**/*.lua'", 1, true))
 local clientTranslations = assert(manifest:find("'core/client/TranslationsService.lua'", 1, true))
