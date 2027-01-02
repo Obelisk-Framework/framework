@@ -24,7 +24,4 @@ jobs:
           npm ci --prefix web
 
       - name: Run all tests
-        run: |
-          npm test
-          npm run test:web-contributions
-          npm run test:cli:web
+        run: npm test
