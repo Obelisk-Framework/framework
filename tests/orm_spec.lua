@@ -1089,10 +1089,89 @@ test('BaseModel load: belongsTo with a non-primary-key ownerKey matches on that 
     if not ok then error(action, 2) end
 
     truthy(actionSql, 'belongsTo: related row query issued')
-    truthy(actionSql:find('WHERE `name` = ?', 1, true), 'belongsTo: queried by configured ownerKey')
+    truthy(actionSql:find('WHERE `name` IN (?)', 1, true), 'belongsTo: queried by configured ownerKey')
     eqList(actionParams, {'give_item'}, 'belongsTo: bound the foreign key value')
     truthy(action, 'belongsTo: related row found via ownerKey match')
     eq(action.label, 'Give Item', 'belongsTo: correct row returned despite id (99) != foreignValue (give_item)')
+end)
+
+test('BaseModel load: belongsTo queries its ownerKey', function()
+    local Action = BaseModel:extend('actions')
+    Action.timestamps = false
+    local Job = BaseModel:extend('scheduled_jobs')
+    Job.timestamps = false
+    function Job.relations:action() return self:belongsTo(Action, 'action_name', 'name') end
+
+    local original, capturedQuery = Database.query
+    Database.query = function(sql, params)
+        capturedQuery = { sql = sql, params = params }
+        return {{ id = 99, name = 'give_item' }}
+    end
+
+    local action = Job.new({ id = 1, action_name = 'give_item' }):load('action')
+    Database.query = original
+
+    truthy(action, 'relation was found')
+    truthy(capturedQuery.sql:find('WHERE `name` IN (', 1, true), 'query matches the related ownerKey')
+    eqList(capturedQuery.params, {'give_item'})
+end)
+
+test('BaseModel eagerLoad: missing single relations are nil and missing lists are empty tables', function()
+    local Owner, Related = BaseModel:extend('owners'), BaseModel:extend('related')
+    function Owner.relations:single() return self:hasOne(Related, 'owner_id') end
+    function Owner.relations:many() return self:hasMany(Related, 'owner_id') end
+
+    local original, queries = Database.query, 0
+    Database.query = function() queries = queries + 1; return {} end
+
+    local owner = Owner.new({ id = 1 })
+    Owner:eagerLoad({ owner }, 'single')
+    Owner:eagerLoad({ owner }, 'many')
+    Database.query = original
+
+    eq(owner.relations.single, nil)
+    eq(owner.__loaded.single, true)
+    eq(type(owner.relations.many), 'table')
+    eq(#owner.relations.many, 0)
+    eq(owner.__loaded.many, true)
+    eq(queries, 2)
+end)
+
+test('BaseModel eagerLoad: nullable belongsTo keys are cached without an empty IN query', function()
+    local Owner, Related = BaseModel:extend('owners'), BaseModel:extend('related')
+    function Owner.relations:related() return self:belongsTo(Related, 'related_id') end
+
+    local original, queries = Database.query, 0
+    Database.query = function(sql)
+        queries = queries + 1
+        return {}
+    end
+
+    local owner = Owner.new({ id = 1, related_id = nil })
+    Owner:eagerLoad({ owner }, 'related')
+    local cached = owner.__loaded.related
+    Database.query = original
+
+    eq(queries, 0, 'nil foreign keys need no related-row query')
+    eq(owner.relations.related, nil)
+    eq(cached, true, 'missing relation is cached as loaded')
+end)
+
+test('BaseModel eagerLoad: morphTo with no owner is cached', function()
+    local Interaction = BaseModel:extend('interactions')
+    function Interaction.relations:owner() return self:morphTo('owner_type', 'owner_id') end
+
+    local original, queries = Database.query, 0
+    Database.query = function() queries = queries + 1; return {} end
+
+    local interaction = Interaction.new({ id = 1, owner_type = nil, owner_id = nil })
+    Interaction:eagerLoad({ interaction }, 'owner')
+    local cached = interaction.__loaded.owner
+    Database.query = original
+
+    eq(queries, 0, 'missing morph owner needs no query')
+    eq(interaction.relations.owner, nil)
+    eq(cached, true, 'missing morph owner is marked loaded')
 end)
 
 test('BaseModel hasMany/hasOne: foreignKey defaults to singularize(self.table) .. "_id"', function()
@@ -1434,6 +1513,26 @@ test('BaseModel.with: single-level eager load batches into one query per relatio
     eq(orders[2].customer.name, 'Bob', 'with: relation attached and .field-readable')
 end)
 
+test('BaseModel.with: canonical string keys match numeric IDs but preserve leading zeros', function()
+    local Customer, Order = BaseModel:extend('customers'), BaseModel:extend('orders')
+    function Order:customer() return self:belongsTo(Customer, 'customer_id') end
+
+    local original = Database.query
+    Database.query = function(sql)
+        if sql:find('FROM `orders`') then
+            return {{id = 1, customer_id = '4'}, {id = 2, customer_id = '004'}}
+        elseif sql:find('FROM `customers`') then
+            return {{id = 4, name = 'Four'}}
+        end
+        return {}
+    end
+
+    local orders = Order:with('customer'):get()
+    Database.query = original
+    eq(orders[1]:load('customer').name, 'Four', 'canonical string FK matches integer owner key')
+    eq(orders[2]:load('customer'), nil, 'leading-zero string FK remains distinct from integer owner key')
+end)
+
 test('BaseModel.with: nested dot-path batches one query per segment', function()
     local Address = BaseModel:extend('addresses')
     local Customer = BaseModel:extend('customers')
@@ -1460,6 +1559,74 @@ test('BaseModel.with: nested dot-path batches one query per segment', function()
 
     eq(queryCount, 3, 'with nested: exactly 3 queries (base + 2 segments)')
     eq(orders[1].customer.address.city, 'Metropolis', 'with nested: deep .field access resolves')
+end)
+
+test('BaseModel eagerLoad: mixed cached/fresh nested loads preserve both model instances', function()
+    local Address, Customer, Order = BaseModel:extend('addresses'), BaseModel:extend('customers'), BaseModel:extend('orders')
+    function Order:customer() return self:belongsTo(Customer, 'customer_id') end
+    function Customer:address() return self:hasOne(Address, 'customer_id') end
+    local original, queries = Database.query, 0
+    Database.query = function(sql)
+        queries = queries + 1
+        if sql:find('FROM `customers`') then return {{id = 10, name = 'Alice'}} end
+        if sql:find('FROM `addresses`') then return {{id = 100, customer_id = 10, city = 'Metropolis'}} end
+        return {}
+    end
+
+    local first, second = Order.new({id = 1, customer_id = 10}), Order.new({id = 2, customer_id = 10})
+    local cached = first:load('customer')
+    cached:set('local_change', 'kept')
+    Order:eagerLoad({first, second}, 'customer.address')
+    Database.query = original
+
+    local fresh = second.relations.customer
+    truthy(cached ~= fresh, 'cached and fresh customers keep distinct identities')
+    eq(cached.attributes.local_change, 'kept', 'cached customer keeps its local changes')
+    eq(fresh.attributes.local_change, nil, 'local changes do not copy to the fresh customer')
+    eq(cached.relations.address.city, 'Metropolis', 'cached customer gets its nested address')
+    eq(fresh.relations.address.city, 'Metropolis', 'fresh customer gets its nested address')
+    eq(queries, 3, 'two relation stages use one query each after the initial lazy load')
+end)
+
+test('BaseModel eagerLoad: duplicate morphMany and pivot owners each receive their rows', function()
+    local Comment, Post, Tag = BaseModel:extend('comments'), BaseModel:extend('posts'), BaseModel:extend('tags')
+    function Post:comments() return self:morphMany(Comment, 'owner_id', 'owner_type', 'Post') end
+    function Post:tags() return self:belongsToMany(Tag, 'post_tags', 'post_id', 'tag_id') end
+    local original = Database.query
+    Database.query = function(sql)
+        if sql:find('FROM `comments`') then return {{id = 10, owner_id = 1, owner_type = 'Post'}} end
+        if sql:find('FROM `tags`') then return {{id = 20, __obelisk_pivot_owner_key = 1}} end
+        return {}
+    end
+
+    local first, second = Post.new({id = 1}), Post.new({id = 1})
+    Post:eagerLoad({first, second}, 'comments')
+    eq(#first.relations.comments, 1, 'first duplicate morphMany owner gets its row')
+    eq(#second.relations.comments, 1, 'second duplicate morphMany owner gets its row')
+    Post:eagerLoad({first, second}, 'tags')
+    eq(#first.relations.tags, 1, 'first duplicate pivot owner gets its row')
+    eq(#second.relations.tags, 1, 'second duplicate pivot owner gets its row')
+    Database.query = original
+end)
+
+test('BaseModel eagerLoad: Database.NULL keys do not enter relation ID collections', function()
+    local Owner, Related = BaseModel:extend('owners'), BaseModel:extend('related')
+    function Owner:children() return self:hasMany(Related, 'owner_id') end
+    function Owner:parent() return self:belongsTo(Related, 'related_id') end
+    function Owner:tags() return self:belongsToMany(Related, 'owner_related', 'owner_id', 'related_id') end
+    function Owner:comments() return self:morphMany(Related, 'owner_id', 'owner_type', 'Owner') end
+    function Owner:owner() return self:morphTo('owner_type', 'morph_owner_id') end
+    _G.NullSentinelRelated = Related
+    local original, queries = Database.query, 0
+    Database.query = function() queries = queries + 1; return {} end
+    local owner = Owner.new({id = Database.NULL, related_id = Database.NULL,
+        owner_id = Database.NULL, owner_type = 'NullSentinelRelated', morph_owner_id = Database.NULL})
+    for _, relation in ipairs({'children', 'parent', 'tags', 'comments', 'owner'}) do
+        Owner:eagerLoad({owner}, relation)
+        truthy(owner.__loaded[relation], relation .. ' caches a NULL sentinel relation')
+    end
+    Database.query, _G.NullSentinelRelated = original, nil
+    eq(queries, 0, 'Database.NULL never enters a WHERE IN query')
 end)
 
 test('BaseModel.with: hasMany batches into an array per instance via .field access', function()
@@ -1507,8 +1674,8 @@ test('BaseModel.with: belongsToMany assigns each instance only its own related r
         elseif sql:find('FROM `tags`') then
             -- Post 1 -> tag A only, Post 2 -> tag B only, Post 3 -> no tags.
             return {
-                {id = 100, name = 'A', post_id = 1},
-                {id = 200, name = 'B', post_id = 2},
+                {id = 100, name = 'A', __obelisk_pivot_owner_key = 1},
+                {id = 200, name = 'B', __obelisk_pivot_owner_key = 2},
             }
         end
         return {}
@@ -1531,15 +1698,11 @@ test('BaseModel.load: belongsToMany keeps related id distinct from pivot id', fu
     function Player:roles() return self:belongsToMany(Role, 'player_roles', 'player_id', 'role_id') end
 
     local original = Database.query
-    local expectedSelectPrefix = 'SELECT `roles`.* FROM `roles`'
-    local selectPrefix
+    local selectSql
     Database.query = function(sql)
-        selectPrefix = sql:match('^(SELECT .- FROM `roles`)')
+        selectSql = sql
         -- The pivot has id 80; only roles.id (8) belongs in the loaded model.
-        if selectPrefix == expectedSelectPrefix then
-            return {{id = 8, name = 'admin'}}
-        end
-        return {{id = 80, player_id = 3, role_id = 8, name = 'admin'}}
+        return {{id = 8, name = 'admin', __obelisk_pivot_owner_key = 3}}
     end
 
     local player = Player:newFromQuery({id = 3})
@@ -1548,7 +1711,45 @@ test('BaseModel.load: belongsToMany keeps related id distinct from pivot id', fu
 
     eq(roles[1].id, 8, 'loaded relation keeps the related model primary key')
     eq(roles[1].name, 'admin')
-    eq(selectPrefix, expectedSelectPrefix, 'explicit load selects only related table columns')
+    truthy(selectSql:find('SELECT `roles`.*', 1, true), 'query selects related table columns')
+    truthy(selectSql:find('`player_roles`.`player_id` AS `__obelisk_pivot_owner_key`', 1, true),
+        'pivot owner key is selected under a private alias')
+end)
+
+test('BaseModel.load: belongsToMany removes pivot keys from related attributes and writes', function()
+    local Tag, Post = BaseModel:extend('tags'), BaseModel:extend('posts')
+    function Post:tags() return self:belongsToMany(Tag, 'post_tags', 'post_id', 'tag_id') end
+    local originalQuery, originalExecute = Database.query, Database.executeQuery
+    local selectedSql, selectedParams, writes = nil, nil, {}
+    Database.executeQuery = function(sql, params)
+        if sql:find('SELECT ', 1, true) == 1 then
+            selectedSql, selectedParams = sql, params
+            return {
+                {id = 101, name = 'A', __obelisk_pivot_owner_key = 1},
+                {id = 102, name = 'B', post_id = 'tag-owned', __obelisk_pivot_owner_key = 1},
+            }
+        end
+        writes[#writes + 1] = {sql = sql, params = params}
+        return {affectedRows = 1}
+    end
+    Database.query = function(sql, params) return Database.executeQuery(sql, params) end
+
+    local tags = Post.new({id = '1'}):load('tags')
+    tags[1]:update({name = 'A2'})
+    tags[2]:update({name = 'B2'})
+    Database.query, Database.executeQuery = originalQuery, originalExecute
+
+    eqList(selectedParams, {'1'}, 'string owner ID is bound')
+    truthy(selectedSql:find('`post_tags`.`post_id` AS `__obelisk_pivot_owner_key`', 1, true),
+        'pivot owner key is selected under a private alias')
+    eq(#tags, 2, 'numeric pivot key matches a string owner ID')
+    eq(tags[1].attributes.post_id, nil, 'pivot key is not exposed as a related attribute')
+    eq(tags[1].attributes.__obelisk_pivot_owner_key, nil, 'alias is removed after hydration')
+    eq(tags[1].original.__obelisk_pivot_owner_key, nil, 'alias is absent from the original snapshot')
+    eq(tags[2].attributes.post_id, 'tag-owned', 'same-named real related column is preserved')
+    eq(#writes, 2, 'both related models can be updated')
+    falsy(writes[1].sql:find('`post_id` =', 1, true), 'pivot key does not leak into related writes')
+    truthy(writes[2].sql:find('`post_id` =', 1, true), 'real related column remains writable')
 end)
 
 test('BaseModel.with: belongsToMany interns one shared instance per related row so nested paths populate for every owner', function()
@@ -1568,8 +1769,8 @@ test('BaseModel.with: belongsToMany interns one shared instance per related row 
             -- Both posts share the SAME tag (id = 100) via two distinct
             -- pivot rows.
             return {
-                {id = 100, name = 'A', post_id = 1},
-                {id = 100, name = 'A', post_id = 2},
+                {id = 100, name = 'A', __obelisk_pivot_owner_key = 1},
+                {id = 100, name = 'A', __obelisk_pivot_owner_key = 2},
             }
         elseif sql:find('FROM `creators`') then
             creatorQueryCount = creatorQueryCount + 1
