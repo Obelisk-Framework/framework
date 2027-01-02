@@ -90,6 +90,10 @@ Existing instances found with `Item:find(id)` can call `:update(data, options)` 
 To select a custom MySQL resource, set `db_connector` to its resource name. It must export `executeSync(query, params)` and a native atomic `transactionSync(batch)` accepting `{ query, values }` entries for direct `Database.commitTransaction()` calls. `mysql-async` has no native batch adapter. PostgreSQL remains supported only through `oblsk_connector`.
 
 
+## Relationship writes
+
+Many-to-many descriptors support scoped `attach`, `detach`, and `sync`; `detach()` removes only this owner's pivot rows. `Relation:create()` supports `hasOne`, `hasMany`, `morphOne`, and `morphMany`. `Relation:delete()` deletes matching related-model rows. For `belongsToMany`, its pivot filter is scoped to this owner, but a related model shared by other owners is still deleted for everyone; use `detach()` to remove only this owner's association. See the [ORM guide](https://obelisk-framework.github.io/docs/concepts/orm.html) for query and write details.
+
 ## Client/server event migration
 
 Secure wrappers now use stable event names instead of rotating HMAC names. Restart the bundled resource on the server and clients together; old rotating-name clients cannot communicate with the stable-name server. Plugins using wrapper signatures need no code changes, while plugins using derived names or the old handshake must migrate.

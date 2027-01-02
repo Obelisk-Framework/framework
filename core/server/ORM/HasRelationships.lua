@@ -172,6 +172,76 @@ function Relation:countAsync(callback) return Database.runAsync(function() retur
 function Relation:exists() return self:first() ~= nil end
 function Relation:existsAsync(callback) return Database.runAsync(function() return self:exists() end, callback) end
 
+--- Delete related rows matching this relation scope and any added WHEREs.
+--- QueryBuilder DELETE ignores ordering and pagination, so reject them rather
+--- than silently widening the requested delete.
+--- @return number|nil affectedRows; nil when the write is queued in batch mode
+--- @return string|nil 'deferred' for queued batch writes
+function Relation:delete()
+    local query = relationQuery(self)
+    if not query then return 0 end
+    if query.orderByList and #query.orderByList > 0 then
+        error('Relation:delete does not support orderBy because SQL DELETE ignores ordering.', 2)
+    end
+    if query.limitValue ~= nil then
+        error('Relation:delete does not support limit because SQL DELETE ignores it.', 2)
+    end
+    if query.offsetValue ~= nil then
+        error('Relation:delete does not support offset because SQL DELETE ignores it.', 2)
+    end
+
+    local inTransaction = Database.inTransaction()
+    local affectedRows, status = query:delete()
+    if inTransaction then
+        Database.afterCommit(function() self:invalidate() end)
+    elseif affectedRows ~= nil then
+        self:invalidate()
+    end
+    return affectedRows, status
+end
+
+--- Create one model through this relation, with server-owned owner fields.
+--- The related model's normal create path handles casts, timestamps, and hooks.
+--- @param attributes table
+--- @return BaseModel
+function Relation:create(attributes)
+    if type(attributes) ~= 'table' then
+        error('Relation:create requires an attributes table.', 2)
+    end
+    if rawget(self, '__queryModified') then
+        error('Relation:create cannot follow query filters or modifiers.', 2)
+    end
+
+    local relationType = self.type
+    local isMorph = relationType == 'morphOne' or relationType == 'morphMany'
+    if relationType ~= 'hasOne' and relationType ~= 'hasMany' and not isMorph then
+        if relationType == 'belongsToMany' then
+            error('Relation:create does not support belongsToMany because related and pivot inserts cannot commit atomically.', 2)
+        end
+        error(('Relation:create does not support relation type %q.'):format(tostring(relationType)), 2)
+    end
+
+    local parent = self.parent
+    local parentAttributes = type(parent) == 'table' and rawget(parent, 'attributes')
+    if type(parentAttributes) ~= 'table' then
+        error('Relation:create requires a model instance as its owner.', 2)
+    end
+    local ownerValue = parentAttributes[self.localKey]
+    if relationIsEmpty(ownerValue) then
+        error(('Relation:create requires a non-null owner key %q.'):format(self.localKey), 2)
+    end
+
+    local ownerIdKey = isMorph and self.ownerIdKey or self.foreignKey
+    local data = {}
+    for key, value in pairs(attributes) do data[key] = value end
+    data[ownerIdKey] = ownerValue
+    if isMorph then data[self.ownerTypeKey] = self.ownerTypeValue end
+
+    local created = self.relatedModel:create(data)
+    if created then self:invalidate() end
+    return created
+end
+
 function Relation:invalidate()
     local parent = self.parent
     if type(parent) ~= 'table' or type(rawget(parent, 'attributes')) ~= 'table'
