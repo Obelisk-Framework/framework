@@ -213,7 +213,7 @@ if character then
 end
 ```
 
-`delete()` removes matching rows from the related model table. Relation deletes reject `orderBy`, `limit`, and `offset` because those query options are not applied by SQL DELETE. In a transaction, the delete is deferred and the cached relation is cleared only after commit.
+`delete()` removes matching rows from the related model table and returns the affected-row count immediately outside a transaction. Relation deletes reject `orderBy`, `limit`, and `offset` because those query options are not applied by SQL DELETE. While `Database.inTransaction()` is true, cache invalidation waits until commit even when the write returns an affected-row count immediately; deferred batch writes keep the `nil, 'deferred'` result. A rollback leaves the cached relation available.
 
 `create(attrs)` is available on `hasOne`, `hasMany`, `morphOne`, and `morphMany` relationships. The relationship's owner keys override matching input keys. Creation uses the related model's normal save path, including timestamps, JSON casts, and after-save hooks, and clears cached relation data after a successful insert. `belongsToMany:create()` is unsupported because creating the related row and its pivot row cannot be made atomic with the current insert API.
 

@@ -190,8 +190,9 @@ function Relation:delete()
         error('Relation:delete does not support offset because SQL DELETE ignores it.', 2)
     end
 
+    local inTransaction = Database.inTransaction()
     local affectedRows, status = query:delete()
-    if status == 'deferred' then
+    if inTransaction then
         Database.afterCommit(function() self:invalidate() end)
     elseif affectedRows ~= nil then
         self:invalidate()

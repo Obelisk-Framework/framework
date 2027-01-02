@@ -1522,18 +1522,20 @@ test('direct relation delete keeps its owner and filter scope', function()
         return self:belongsToMany(Shell, 'shell_owners', 'character_id', 'shell_id')
     end
 
+    local character, cached = Character.new({ id = 7 }), { Shell.new({ id = 9 }) }
+    character.relations.shells, character.__loaded.shells = cached, true
     local captured, original = nil, Database.update
     Database.update = function(sql, params)
         captured = { sql = sql, params = params }
         return 1
     end
-    local ok, affected = pcall(function()
-        return Character.new({ id = 7 }):shells():where('enabled', true):delete()
-    end)
+    local affected, status = character:shells():where('enabled', true):delete()
     Database.update = original
 
-    truthy(ok, tostring(affected))
-    eq(affected, 1)
+    eq(affected, 1, 'outside a transaction delete returns affected rows immediately')
+    eq(status, nil)
+    eq(character.relations.shells, nil, 'an immediate delete invalidates the cached relation')
+    eq(character.__loaded.shells, nil)
     truthy(captured.sql:find('DELETE FROM `shells`', 1, true))
     truthy(captured.sql:find('EXISTS (SELECT 1 FROM `shell_owners`', 1, true))
     truthy(captured.sql:find('`shell_owners`.`shell_id` = `shells`.`id`', 1, true),
@@ -1543,6 +1545,16 @@ test('direct relation delete keeps its owner and filter scope', function()
     falsy(captured.sql:find('DELETE FROM `shell_owners`', 1, true),
         'belongsToMany delete targets related rows through the pivot')
     eqList(captured.params, {7, true})
+
+    local uncertain = { Shell.new({ id = 10 }) }
+    character.relations.shells, character.__loaded.shells = uncertain, true
+    Database.update = function() return nil end
+    local noAffectedRows, noStatus = character:shells():delete()
+    Database.update = original
+    eq(noAffectedRows, nil)
+    eq(noStatus, nil)
+    eq(character.relations.shells, uncertain, 'a missing affected-row result does not invalidate cache state')
+    eq(character.__loaded.shells, true)
 end)
 
 test('direct relation delete rejects ordering and pagination that SQL ignores', function()
@@ -1578,22 +1590,43 @@ test('direct relation delete invalidates its cache only after transaction commit
 
     local originalCommit = Database.commitTransaction
     Database.commitTransaction = function() return true, 'committed' end
-    local ok, outcome = Database.transaction(function()
-        local affected, status = owner:items():delete()
-        eq(affected, nil)
-        eq(status, 'deferred')
-        eq(owner.relations.items, cached, 'deferred delete keeps the cached value')
+    local ok, outcome = withBatchConnector(function()
+        return Database.transaction(function()
+            local affected, status = owner:items():delete()
+            eq(affected, nil)
+            eq(status, 'deferred')
+            eq(owner.relations.items, cached, 'deferred delete keeps the cached value')
+        end)
     end)
     eq(ok, true)
     eq(outcome, 'committed')
     eq(owner.relations.items, nil)
     eq(owner.__loaded.items, nil)
 
+    local originalUpdate = Database.update
+    Database.update = function() return 2 end
+    cached = { Item.new({ id = 5 }) }
+    owner.relations.items, owner.__loaded.items = cached, true
+    local pinnedModeCommit = withSessionConnector(function()
+        return Database.transaction(function()
+            local affected, status = owner:items():delete()
+            eq(affected, 2, 'synchronous writes may return affected rows during a transaction')
+            eq(status, nil)
+            eq(owner.relations.items, cached, 'transaction state prevents premature cache invalidation')
+        end)
+    end)
+    Database.update = originalUpdate
+    eq(pinnedModeCommit, true)
+    eq(owner.relations.items, nil, 'commit invalidates even when the write returned a count')
+    eq(owner.__loaded.items, nil)
+
     cached = { Item.new({ id = 4 }) }
     owner.relations.items, owner.__loaded.items = cached, true
-    local rolledBack = Database.transaction(function()
-        owner:items():delete()
-        return false
+    local rolledBack = withBatchConnector(function()
+        return Database.transaction(function()
+            owner:items():delete()
+            return false
+        end)
     end)
     Database.commitTransaction = originalCommit
     eq(rolledBack, false)
