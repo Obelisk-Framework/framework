@@ -9,13 +9,14 @@ local globals = {
     'Obelisk', 'IsDuplicityVersion', 'AddEventHandler', 'Wait', 'Citizen',
     'Storage', 'ItemService', 'Database', 'LoadResourceFile', 'Schema',
     'MigrationService', 'ActionService', 'EntityStreamerService',
-    'SchedulerService', 'WeatherService', 'SetNuiFocus', 'PluginService', 'LifecycleService', 'print',
+    'SchedulerService', 'WeatherService', 'InteractionService', 'SetNuiFocus', 'PluginService', 'LifecycleService', 'print',
 }
 local saved = {}
 for _, name in ipairs(globals) do saved[name] = _G[name] end
 
 local function boot(databaseAvailable, withItems)
     local handlers, threads = {}, {}
+    local startupEvents = {}
     local files = {
         ['modules/registry.json'] = '{"modules":[]}',
         ['plugins/registry.json'] = '{"plugins":[]}',
@@ -27,6 +28,14 @@ local function boot(databaseAvailable, withItems)
     dofile(ROOT .. '/core/shared/Obelisk.lua')
     dofile(ROOT .. '/core/server/Services/PluginService.lua')
     dofile(ROOT .. '/core/server/Services/LifecycleService.lua')
+    local runLifecycle = LifecycleService.run
+    LifecycleService.run = function(phase, ...)
+        local succeeded, err = runLifecycle(phase, ...)
+        if phase == 'boot' and succeeded then
+            startupEvents[#startupEvents + 1] = 'lifecycle_boot'
+        end
+        return succeeded, err
+    end
     AddEventHandler = function(name, callback) handlers[name] = callback end
     Wait = function() end
     Citizen = {CreateThread = function(callback) threads[#threads + 1] = callback end}
@@ -42,7 +51,8 @@ local function boot(databaseAvailable, withItems)
     MigrationService = {runPackages = function() return true end}
     ActionService = {flushPendingRegistrations = function() end, register = function() end}
     EntityStreamerService = {init = function() end}
-    SchedulerService = {startTickLoop = function() end}
+    InteractionService = {load = function() startupEvents[#startupEvents + 1] = 'interaction_load' end}
+    SchedulerService = {startTickLoop = function() startupEvents[#startupEvents + 1] = 'scheduler_start' end}
     WeatherService = {
         boot = function() end,
         startTick = function() end,
@@ -50,7 +60,7 @@ local function boot(databaseAvailable, withItems)
     }
 
     dofile(ROOT .. '/core/server/bootstrap.lua')
-    return Obelisk, handlers.playerConnecting, threads[1]
+    return Obelisk, handlers.playerConnecting, threads[1], startupEvents
 end
 
 local function connection(handler)
@@ -63,11 +73,14 @@ local function connection(handler)
     return result
 end
 
-local ready, connect, runBoot = boot(true)
+local ready, connect, runBoot, startupEvents = boot(true)
 local pending = connection(connect)
 assert(pending.deferred and not pending.done, 'connection must wait while boot is pending')
 runBoot()
 assert(ready.isReady(), 'successful boot should mark the framework ready')
+local startupOrder = table.concat(startupEvents, ',')
+assert(startupOrder == 'lifecycle_boot,interaction_load,scheduler_start',
+    'startup must complete lifecycle boot, restore interactions once, then start scheduler; got ' .. startupOrder)
 assert(pending.done and pending.reason == nil, 'successful boot should accept the connection')
 local lateSuccess = connection(connect)
 assert(lateSuccess.done and lateSuccess.reason == nil, 'late connection should be accepted without a reason')

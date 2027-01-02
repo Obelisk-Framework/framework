@@ -78,6 +78,58 @@ test('registerFromDb: tracks the mapping and tags the registry entry', function(
     end)
 end)
 
+test('load: restores enabled rows with loaded handlers and stored data only', function()
+    withFreshState(function()
+        local rows = {
+            { id = 11, x = 1, y = 2, z = 3, range = 4, label = 'Stored label', action_id = 'test:open', options = { mode = 'stored' }, enabled = 1 },
+            { id = 12, x = 1, y = 2, z = 3, action_id = 'test:open', enabled = 0 },
+            { id = 13, x = 1, y = 2, z = 3, action_id = 'plugin:not_loaded', enabled = 1 },
+            { id = 14, x = 1, y = 2, z = 3, enabled = 1 },
+        }
+        local previousInteraction, previousActionService = Interaction, ActionService
+        Interaction = { all = function() return rows end }
+        ActionService = { exists = function(actionId) return actionId == 'test:open' end }
+
+        eq(InteractionService.load(), 1)
+        local liveId = InteractionService.byDbId[11][1]
+        local restored = InteractionService.registry[liveId]
+        eq(restored.x, 1)
+        eq(restored.range, 4)
+        eq(restored.label, 'Stored label')
+        eq(restored.action, 'test:open')
+        eq(restored.options.mode, 'stored')
+        eq(InteractionService.byDbId[12], nil)
+        eq(InteractionService.byDbId[13], nil)
+        eq(InteractionService.byDbId[14], nil)
+        eq(rows[2].id, 12, 'disabled row stays in storage')
+        eq(rows[2].enabled, 0, 'disabled row remains disabled')
+        eq(rows[3].id, 13, 'row with an unloaded action stays in storage')
+        eq(rows[3].action_id, 'plugin:not_loaded', 'unloaded action remains unchanged')
+        eq(rows[4].id, 14, 'row without an action stays in storage')
+        eq(rows[4].action_id, nil, 'row without an action remains without one')
+
+        eq(InteractionService.load(), 0, 'repeated restoration must not duplicate live rows')
+        eq(#InteractionService.byDbId[11], 1)
+        Interaction, ActionService = previousInteraction, previousActionService
+    end)
+end)
+
+test('load: skips rows already registered by a plugin', function()
+    withFreshState(function()
+        local previousInteraction, previousActionService = Interaction, ActionService
+        Interaction = { all = function() return {
+            { id = 15, x = 1, y = 2, z = 3, action_id = 'test:open', enabled = 1 },
+        } end }
+        ActionService = { exists = function() return true end }
+        local existingId = InteractionService.registerFromDb(15, { x = 1, y = 2, z = 3, action = 'test:plugin' })
+
+        eq(InteractionService.load(), 0)
+        eq(#InteractionService.byDbId[15], 1)
+        eq(InteractionService.registry[existingId].action, 'test:plugin')
+        Interaction, ActionService = previousInteraction, previousActionService
+    end)
+end)
+
 test('registerFromDb: one dbId can back multiple live registrations (oblsk_shop case)', function()
     withFreshState(function()
         local liveId1 = InteractionService.registerFromDb(7, { x = 1, y = 1, z = 1, action = 'shop:open' })
@@ -510,6 +562,27 @@ test('use: interaction without an action still runs interaction:use', function()
 
         InteractionService.use(player, interactionId)
         eq(hookCalls, 1)
+    end)
+end)
+
+test('use: persisted policies use database ids and code-only policies use live ids', function()
+    withFreshState(function()
+        local player = playerAt(12, 0, 0, 0)
+        local checkedId
+        PolicyService.check = function(_, resourceType, resourceId, callback)
+            eq(resourceType, 'interaction')
+            checkedId = resourceId
+            callback(true)
+        end
+        ActionService.execute = function() return true, 'ok' end
+        local persistedId = InteractionService.registerFromDb(42, {x = 0, y = 0, z = 0, action = 'test:open'})
+
+        InteractionService.use(player, persistedId)
+        eq(checkedId, 42)
+
+        local codeOnlyId = InteractionService.register({x = 0, y = 0, z = 0, action = 'test:open'})
+        InteractionService.use(player, codeOnlyId)
+        eq(checkedId, codeOnlyId)
     end)
 end)
 

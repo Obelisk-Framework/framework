@@ -70,6 +70,32 @@ function InteractionService.registerFromDb(dbId, data)
     return liveId
 end
 
+--- Restore persisted interactions whose action handlers are loaded by this
+--- resource. Rows owned by plugins without an action_id keep their existing
+--- plugin-specific boot path.
+--- @return number number of interactions restored
+function InteractionService.load()
+    local restored = 0
+    for _, interaction in ipairs(Interaction:all()) do
+        local actionId = interaction.action_id
+        local enabled = interaction.enabled == true or interaction.enabled == 1 or interaction.enabled == '1'
+        if enabled and type(actionId) == 'string' and actionId ~= ''
+            and ActionService.exists(actionId) and not InteractionService.byDbId[interaction.id] then
+            InteractionService.registerFromDb(interaction.id, {
+                x = interaction.x,
+                y = interaction.y,
+                z = interaction.z,
+                range = interaction.range,
+                label = interaction.label,
+                action = actionId,
+                options = interaction.options,
+            })
+            restored = restored + 1
+        end
+    end
+    return restored
+end
+
 --- Unregister an interaction
 --- @param interactionId number
 function InteractionService.unregister(interactionId)
@@ -413,8 +439,8 @@ function InteractionService.use(player, selector)
         Hooks.runHook('interaction:use', function() end, player, interaction)
     end
 
-    if dbInteractionId and PolicyService then
-        PolicyService.check(player, 'interaction', dbInteractionId, finishUse)
+    if PolicyService then
+        PolicyService.check(player, 'interaction', dbInteractionId or interaction.id, finishUse)
     else
         finishUse(true)
     end
