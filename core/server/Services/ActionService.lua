@@ -78,6 +78,25 @@ function ActionService.resolveDbId(dbId)
     return ActionService.idToActionId[dbId]
 end
 
+local function copyActionData(value, copies)
+    if type(value) ~= 'table' then return value end
+
+    copies = copies or {}
+    if copies[value] then return copies[value] end
+
+    local copy = {}
+    copies[value] = copy
+    for key, nested in pairs(value) do
+        copy[copyActionData(key, copies)] = copyActionData(nested, copies)
+    end
+
+    local metatable = getmetatable(value)
+    if type(metatable) == 'table' then
+        setmetatable(copy, metatable)
+    end
+    return copy
+end
+
 --- Execute an action and return its final outcome, awaiting asynchronous work.
 --- @param player Player|nil
 --- @param actionId string
@@ -102,34 +121,39 @@ function ActionService.execute(player, actionId, data)
     end
 
     local function runAction()
-        Hooks.runHook('action:before:' .. actionId, function(results)
-            for _, result in ipairs(results) do
-                if result == false then
-                    print('[ActionService] Action cancelled by hook: ' .. actionId)
-                    finish(false, 'veto')
-                    return
-                end
-            end
-
-            local success, result, reason = pcall(action.handler, player, data)
-            if not success then
-                print('[ActionService] Error executing action ' .. actionId .. ': ' .. tostring(result))
-                finish(false, 'error')
+        -- Hooks can inspect and mutate their copy without changing the
+        -- parameters that the handler receives after the chain completes.
+        local handlerData = copyActionData(data)
+        local beforeResults = Hooks.runHookAwaitable(
+            'action:before:' .. actionId,
+            player,
+            copyActionData(data)
+        )
+        for _, hookResult in ipairs(beforeResults) do
+            if hookResult == false then
+                print('[ActionService] Action cancelled by hook: ' .. actionId)
+                finish(false, 'veto')
                 return
             end
+        end
 
-            if result == false then
-                print('[ActionService] Action handler reported failure: ' .. actionId .. ': ' .. tostring(reason))
-                finish(false, 'error')
-                return
-            end
+        local success, result, reason = pcall(action.handler, player, handlerData)
+        if not success then
+            print('[ActionService] Error executing action ' .. actionId .. ': ' .. tostring(result))
+            finish(false, 'error')
+            return
+        end
 
-            -- After-hook errors/timeouts do not undo a handler that already
-            -- ran successfully. Hooks logs those failures independently.
-            Hooks.runHook('action:after:' .. actionId, function()
-                finish(true, 'ok')
-            end, player, data)
-        end, player, data)
+        if result == false then
+            print('[ActionService] Action handler reported failure: ' .. actionId .. ': ' .. tostring(reason))
+            finish(false, 'error')
+            return
+        end
+
+        -- After-hook errors/timeouts do not undo a handler that already ran
+        -- successfully. Hooks logs those failures independently.
+        Hooks.runHookAwaitable('action:after:' .. actionId, player, copyActionData(handlerData))
+        finish(true, 'ok')
     end
 
     -- Preserve the policy callback contract; it can complete synchronously
