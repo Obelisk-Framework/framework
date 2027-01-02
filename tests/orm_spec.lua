@@ -11,6 +11,22 @@ local ormTest = dofile(scriptDir .. 'support/orm_test.lua')
 ormTest.loadOrm(scriptDir)
 
 local harness = ormTest.newHarness()
+local withConnector = ormTest.withConnector
+local function withBatchConnector(callback)
+    return withConnector('oblsk_connector', {
+        transactionSync = function() return true, 'committed' end,
+    }, callback)
+end
+local function withSessionConnector(callback)
+    return withConnector('oblsk_connector', {
+        beginTransactionSync = function() return 'orm-test-session' end,
+        executeSync = function() return { affectedRows = 2 } end,
+        finishTransactionSync = function(_, _, commit)
+            if commit then return true, 'committed' end
+            return false, 'rolled_back'
+        end,
+    }, callback)
+end
 local test, eq, eqList = harness.test, harness.eq, harness.eqList
 local truthy, falsy, throws = harness.truthy, harness.falsy, harness.throws
 
@@ -780,6 +796,50 @@ test('count (sync): coerces a string count (pg bigint) to a number', function()
     eq(result, 3)
 end)
 
+test('relation count ignores query ordering, pagination and eager loads without mutating the relation', function()
+    local Owner, Item = BaseModel:extend('owners'), BaseModel:extend('items')
+    function Owner:items() return self:hasMany(Item, 'owner_id') end
+    function Item:owner() return self:belongsTo(Owner, 'owner_id') end
+    local eagerLoads = 0
+    Item.eagerLoad = function() eagerLoads = eagerLoads + 1 end
+
+    local owner = Owner.new({ id = 42 })
+    local relation = owner:items()
+        :where('active', true)
+        :orderBy('name')
+        :limit(5)
+        :offset(2)
+        :with('owner')
+    local captured, original = {}, Database.query
+    Database.query = function(sql, params)
+        captured[#captured + 1] = { sql = sql, params = params }
+        if sql:find('COUNT(*)', 1, true) then return {{ count = '3' }} end
+        return {{ id = 8, owner_id = 42, active = true }}
+    end
+
+    local count = relation:count()
+    eq(count, 3)
+    eq(#captured, 1, 'count runs one aggregate query')
+    truthy(captured[1].sql:find('SELECT COUNT(*) as count', 1, true))
+    truthy(captured[1].sql:find('WHERE `owner_id` = ? AND `active` = ?', 1, true))
+    falsy(captured[1].sql:find('ORDER BY', 1, true))
+    truthy(captured[1].sql:find('LIMIT 1', 1, true), 'first fetches the single aggregate row')
+    falsy(captured[1].sql:find('LIMIT 5', 1, true), 'the relation limit does not constrain the count')
+    falsy(captured[1].sql:find('OFFSET', 1, true))
+    eqList(captured[1].params, { 42, true })
+    eq(eagerLoads, 0, 'count omits eager loading')
+
+    local rows = relation:get()
+    Database.query = original
+    eq(#rows, 1)
+    eq(#captured, 2)
+    truthy(captured[2].sql:find('ORDER BY `name` ASC', 1, true),
+        'count leaves ordering on the original relation')
+    truthy(captured[2].sql:find('LIMIT 5 OFFSET 2', 1, true),
+        'count leaves pagination on the original relation')
+    eq(eagerLoads, 1, 'the original eager-load path remains intact')
+end)
+
 test('count (async): coerces a string count (pg bigint) to a number', function()
     local qb = QueryBuilder.new('users')
     qb.first = function() return {count = '7'} end
@@ -1195,27 +1255,6 @@ test('BaseModel load: belongsTo with a non-primary-key ownerKey matches on that 
     eq(action.label, 'Give Item', 'belongsTo: correct row returned despite id (99) != foreignValue (give_item)')
 end)
 
-test('BaseModel load: belongsTo queries its ownerKey', function()
-    local Action = BaseModel:extend('actions')
-    Action.timestamps = false
-    local Job = BaseModel:extend('scheduled_jobs')
-    Job.timestamps = false
-    function Job.relations:action() return self:belongsTo(Action, 'action_name', 'name') end
-
-    local original, capturedQuery = Database.query
-    Database.query = function(sql, params)
-        capturedQuery = { sql = sql, params = params }
-        return {{ id = 99, name = 'give_item' }}
-    end
-
-    local action = Job.new({ id = 1, action_name = 'give_item' }):load('action')
-    Database.query = original
-
-    truthy(action, 'relation was found')
-    truthy(capturedQuery.sql:find('WHERE `name` IN (', 1, true), 'query matches the related ownerKey')
-    eqList(capturedQuery.params, {'give_item'})
-end)
-
 test('BaseModel eagerLoad: missing single relations are nil and missing lists are empty tables', function()
     local Owner, Related = BaseModel:extend('owners'), BaseModel:extend('related')
     function Owner.relations:single() return self:hasOne(Related, 'owner_id') end
@@ -1274,6 +1313,209 @@ test('BaseModel eagerLoad: morphTo with no owner is cached', function()
     eq(cached, true, 'missing morph owner is marked loaded')
 end)
 
+test('direct hasMany relation methods expose a scoped, chainable read query', function()
+    local Character = BaseModel:extend('characters')
+    local Shell = BaseModel:extend('shells')
+    Character.timestamps, Shell.timestamps = false, false
+    function Character:shells() return self:hasMany(Shell, 'character_id') end
+
+    local character = Character.new({ id = 7 })
+    local captured
+    local original = Database.query
+    Database.query = function(sql, params)
+        captured = { sql = sql, params = params }
+        return {{ id = 11, character_id = 7, enabled = true }}
+    end
+
+    local relation = character:shells()
+    local shells = relation:where('enabled', true):whereIn('id', {11, 12})
+        :orderBy('id', 'DESC'):limit(1):get()
+    Database.query = original
+
+    eq(relation.parent, character, 'descriptor carries its owning instance')
+    eq(relation.type, 'hasMany', 'descriptor type is preserved')
+    eq(#shells, 1, 'query returns model instances')
+    eq(shells[1].id, 11, 'model hydration is preserved')
+    truthy(captured.sql:find('WHERE `character_id` = ? AND `enabled` = ? AND `id` IN (?, ?)', 1, true),
+        'relation scope precedes caller filters')
+    truthy(captured.sql:find('ORDER BY `id` DESC LIMIT 1', 1, true), 'order and limit are applied')
+    eqList(captured.params, {7, true, 11, 12}, 'relation and caller values are bound')
+    falsy(relation.builder, 'the relation does not expose its raw builder')
+    falsy(relation.query, 'the relation does not expose a raw query accessor')
+    falsy(relation.orWhere, 'relations do not expose orWhere')
+    falsy(relation.whereRaw, 'relations do not expose whereRaw')
+end)
+
+test('relation reads use the declared key for belongsTo and correlated exists for belongsToMany', function()
+    local Character = BaseModel:extend('characters')
+    local Action = BaseModel:extend('actions')
+    local Shell = BaseModel:extend('shells')
+    Character.timestamps, Action.timestamps, Shell.timestamps = false, false, false
+    function Character:action() return self:belongsTo(Action, 'action_name', 'name') end
+    function Character:shells()
+        return self:belongsToMany(Shell, 'shell_owners', 'character_id', 'shell_id')
+    end
+
+    local captured, original = {}, Database.query
+    Database.query = function(sql, params)
+        table.insert(captured, { sql = sql, params = params })
+        return {{ id = 6, name = 'move' }}
+    end
+    Character.new({ id = 7, action_name = 'move' }):action():first()
+    Character.new({ id = 7 }):shells():where('enabled', true):get()
+    Database.query = original
+
+    truthy(captured[1].sql:find('WHERE `name` = ?', 1, true), 'belongsTo filters by ownerKey')
+    eqList(captured[1].params, {'move'}, 'belongsTo binds the local foreign value')
+    truthy(captured[2].sql:find('EXISTS (SELECT 1 FROM `shell_owners`', 1, true),
+        'belongsToMany scopes through a correlated pivot subquery')
+    truthy(captured[2].sql:find('`shell_owners`%.`shell_id` = `shells`%.`id`'),
+        'pivot subquery correlates the related primary key')
+    truthy(captured[2].sql:find('`character_id` = ?', 1, true),
+        'pivot subquery filters the owner key')
+    falsy(captured[2].sql:find('JOIN', 1, true), 'pivot reads do not depend on a join')
+    eqList(captured[2].params, {7, true}, 'pivot and caller values are bound')
+end)
+
+test('relation reads cover morphOne, morphMany and safe morphTo scopes', function()
+    local Character = BaseModel:extend('characters')
+    local Note = BaseModel:extend('notes')
+    local Interaction = BaseModel:extend('interactions')
+    Character.timestamps, Note.timestamps, Interaction.timestamps = false, false, false
+    _G.__RelationReadOwner = Character
+    function Character:note() return self:morphOne(Note, 'owner_id', 'owner_type', 'Character') end
+    function Character:notes() return self:morphMany(Note, 'owner_id', 'owner_type', 'Character') end
+    function Interaction:owner() return self:morphTo('owner_type', 'owner_id') end
+
+    local captured, original = {}, Database.query
+    Database.query = function(sql, params)
+        table.insert(captured, { sql = sql, params = params })
+        return {{ id = 2, owner_id = 8, owner_type = 'Character' }}
+    end
+    Character.new({ id = 8 }):note():first()
+    Character.new({ id = 8 }):notes():get()
+    Interaction.new({ id = 1, owner_type = '__RelationReadOwner', owner_id = 8 }):owner():first()
+    local empty = Interaction.new({ id = 2, owner_type = 'string', owner_id = 8 }):owner():get()
+    Database.query = original
+    _G.__RelationReadOwner = nil
+
+    eq(captured[1].sql:find('WHERE `owner_type` = ? AND `owner_id` = ?', 1, true) ~= nil, true,
+        'morphOne scopes on both owner columns')
+    eqList(captured[1].params, {'Character', 8})
+    truthy(captured[2].sql:find('WHERE `owner_type` = ? AND `owner_id` = ?', 1, true),
+        'morphMany scopes on both owner columns')
+    eqList(captured[2].params, {'Character', 8})
+    truthy(captured[3].sql:find('FROM `characters` WHERE `id` = ?', 1, true),
+        'morphTo resolves a registered model table and primary key')
+    eqList(captured[3].params, {8})
+    eq(#empty, 0, 'a global that is not a model resolves to an empty relation')
+    eq(#captured, 3, 'invalid morph targets do not issue a query')
+end)
+
+test('relation reads with a null owner return empty results without querying', function()
+    local Character = BaseModel:extend('characters')
+    local Shell = BaseModel:extend('shells')
+    function Character:shells() return self:hasMany(Shell, 'character_id') end
+    local original, queries = Database.query, 0
+    Database.query = function() queries = queries + 1; return {} end
+
+    local relation = Character.new({ id = nil }):shells()
+    local empty = relation:get()
+    local first = relation:first()
+    local count = relation:count()
+    local exists = relation:exists()
+    Database.query = original
+
+    eq(#empty, 0)
+    eq(first, nil)
+    eq(count, 0)
+    eq(exists, false)
+    eq(queries, 0, 'null owners do not issue an invalid equality query')
+end)
+
+test('relation filters stay empty if chained before the owner key exists', function()
+    local Owner, Detail = BaseModel:extend('owners'), BaseModel:extend('details')
+    function Owner:details() return self:hasMany(Detail, 'owner_id') end
+    local original, queries = Database.query, 0
+    Database.query = function() queries = queries + 1; return {{id = 1, owner_id = 7}} end
+
+    local owner = Owner.new()
+    local relation = owner:details():where('id', 2)
+    owner.attributes.id = 7
+    local details = relation:get()
+    Database.query = original
+
+    eq(#details, 0, 'missing owner scope remains empty after the key changes')
+    eq(queries, 0, 'the discarded owner scope never becomes an unfiltered query')
+end)
+
+test('direct hasOne relation reads honor a non-primary local key', function()
+    local Owner, Detail = BaseModel:extend('owners'), BaseModel:extend('details')
+    function Owner:detail() return self:hasOne(Detail, 'owner_slug', 'slug') end
+    local captured, original = nil, Database.query
+    Database.query = function(sql, params)
+        captured = { sql = sql, params = params }
+        return {{ id = 3, owner_slug = 'west' }}
+    end
+
+    local detail = Owner.new({ id = 99, slug = 'west' }):detail():first()
+    Database.query = original
+
+    eq(detail.id, 3)
+    truthy(captured.sql:find('WHERE `owner_slug` = ?', 1, true), 'hasOne uses its foreign key')
+    eqList(captured.params, {'west'}, 'hasOne uses its declared local key')
+end)
+
+test('direct relation methods remain callable after eager load and support whereHas', function()
+    local Character = BaseModel:extend('characters')
+    local Shell = BaseModel:extend('shells')
+    function Character:shells() return self:hasMany(Shell, 'character_id') end
+
+    local sql = Character:whereHas('shells'):toSql()
+    truthy(sql:find('EXISTS %(SELECT 1 FROM `shells`'), 'whereHas resolves a direct relation method')
+
+    local original = Database.query
+    Database.query = function(query)
+        if query:find('FROM `shells`') then return {{ id = 3, character_id = 7 }} end
+        return {}
+    end
+    local character = Character.new({ id = 7 })
+    Character:eagerLoad({ character }, 'shells')
+    local descriptor = character:shells()
+    local cached = character:load('shells')
+    Database.query = original
+
+    eq(descriptor.type, 'hasMany', 'direct method still returns a descriptor after eager loading')
+    eq(cached, character.relations.shells, ':load returns the cached eager result')
+    eq(#cached, 1)
+end)
+
+test('relation invalidation clears a named cached relation without affecting reads', function()
+    local Character = BaseModel:extend('characters')
+    local Shell = BaseModel:extend('shells')
+    function Character:shells() return self:hasMany(Shell, 'character_id') end
+
+    local character = Character.new({ id = 7 })
+    local cachedShells, cachedNotes = {}, {}
+    character.relations.shells = cachedShells
+    character.relations.notes = cachedNotes
+    character.__loaded.shells, character.__loaded.notes = true, true
+
+    local original = Database.query
+    Database.query = function() return {{ count = 1 }} end
+    local relation = character:relation('shells')
+    eq(relation.name, 'shells', 'named relation access records its cache key')
+    relation:where('id', 11):count()
+    Database.query = original
+    eq(character.relations.shells, cachedShells, 'read queries leave loaded values intact')
+    relation:invalidate()
+
+    eq(character.relations.shells, nil, 'the named relation value is cleared')
+    eq(character.__loaded.shells, nil, 'the named loaded marker is cleared')
+    eq(character.relations.notes, cachedNotes, 'other cached relations are preserved')
+    eq(character.__loaded.notes, true, 'other loaded markers are preserved')
+end)
+
 test('BaseModel hasMany/hasOne: foreignKey defaults to singularize(self.table) .. "_id"', function()
     local Character = BaseModel:extend('characters')
     local ShellOwner = BaseModel:extend('shell_owners')
@@ -1325,12 +1567,128 @@ test('BaseModel.relations: bare property access lazily resolves and caches', fun
     eq(queryCount, queryCountAfterFirst, 'second access should not requery')
 end)
 
+test('BaseModel direct relation methods: property access lazily loads and method calls stay lazy', function()
+    local Customer = BaseModel:extend('customers')
+    local Address = BaseModel:extend('addresses')
+    local Region = BaseModel:extend('regions')
+    local Order = BaseModel:extend('orders')
+    local customerDefinitionCalls = 0
+    function Order:customer()
+        customerDefinitionCalls = customerDefinitionCalls + 1
+        return self:belongsTo(Customer, 'customer_id')
+    end
+    function Customer:address() return self:belongsTo(Address, 'address_id') end
+    function Address:region() return self:belongsTo(Region, 'region_id') end
+
+    local originalQuery = Database.query
+    local queryCount = 0
+    Database.query = function(sql)
+        queryCount = queryCount + 1
+        if sql:find('FROM `customers`', 1, true) then
+            return {{ id = 1, name = 'Ada', key = 'customer-key', address_id = 2 }}
+        end
+        if sql:find('FROM `addresses`', 1, true) then
+            return {{ id = 2, city = 'Metropolis', region_id = 3 }}
+        end
+        if sql:find('FROM `regions`', 1, true) then
+            return {{ id = 3, name = 'North' }}
+        end
+        if sql:find('FROM `orders`', 1, true) then
+            return {{ id = 10, customer_id = 1 }}
+        end
+        return {}
+    end
+
+    local order = Order.new({ id = 10, customer_id = 1 })
+    local descriptor = order:customer()
+    eq(descriptor.type, 'belongsTo', 'a direct method call returns its descriptor')
+    eq(customerDefinitionCalls, 1, 'the direct method runs when called')
+    eq(queryCount, 0, 'calling the method does not load the relation')
+    local customerProxy = order.customer
+    eq(customerDefinitionCalls, 1, 'looking up the property does not probe the method')
+    eq(customerProxy.name, 'Ada', 'property access loads the relation')
+    eq(customerDefinitionCalls, 2, 'loading invokes the definition once')
+    eq(order.customer.key, 'customer-key', 'property names used by proxy internals pass through')
+    eq(order.customer.address.city, 'Metropolis', 'nested property access loads nested direct methods')
+    eq(queryCount, 2, 'repeated and nested cached property access does not add queries')
+
+    local loadedCustomer = order:load('customer')
+    eq(loadedCustomer, order.relations.customer, ':load returns the exact cached model instance')
+    eq(getmetatable(loadedCustomer), Customer, ':load returns a Customer model, not the property proxy')
+
+    local nestedOrder = Order.new({ id = 11, customer_id = 1 })
+    local nestedDescriptor = nestedOrder.customer:address()
+    eq(nestedDescriptor.type, 'belongsTo', 'nested direct method calls use the loaded model as self')
+    eq(queryCount, 3, 'calling a nested relation method loads its owner but not the relation')
+    local nestedAddress = nestedOrder.customer:load('address')
+    eq(nestedAddress.city, 'Metropolis', 'nested proxy :load() resolves an uncached relation')
+    eq(nestedAddress, nestedOrder:load('customer'):load('address'), 'nested :load() returns the exact model')
+    eq(queryCount, 4, 'nested :load() queries once and reuses the cached value')
+    local regionDescriptor = nestedOrder.customer.address:region()
+    eq(regionDescriptor.type, 'belongsTo', 'deeper direct method calls receive the loaded address as self')
+    eq(queryCount, 4, 'a deeper method call does not load its relation')
+    local region = nestedOrder.customer.address:load('region')
+    eq(region.name, 'North', 'deeper proxy :load() resolves an uncached relation')
+    eq(region, nestedOrder:load('customer'):load('address'):load('region'), 'deeper :load() returns the exact model')
+    eq(queryCount, 5, 'deeper :load() queries once and reuses the cached value')
+
+    local eagerOrders = Order:with('customer.address'):get()
+    eq(queryCount, 8, 'eager loading fetches the order and both relationship levels')
+    eq(eagerOrders[1].customer.address.city, 'Metropolis', 'eager values are visible through the proxy')
+    eq(queryCount, 8, 'reading eager values does not query again')
+    eq(eagerOrders[1]:customer().type, 'belongsTo', 'method calls remain callable after eager loading')
+    eq(queryCount, 8, 'calling the relation method after eager loading does not query')
+    Database.query = originalQuery
+end)
+
+test('BaseModel direct relation methods: missing values cache nil and list properties support indexing and length', function()
+    local Child = BaseModel:extend('children')
+    local Customer = BaseModel:extend('customers')
+    local Order = BaseModel:extend('orders')
+    function Order:customer() return self:belongsTo(Customer, 'customer_id') end
+    function Customer:children() return self:hasMany(Child, 'customer_id') end
+
+    local originalQuery = Database.query
+    local queryCount = 0
+    Database.query = function(sql)
+        queryCount = queryCount + 1
+        if sql:find('FROM `customers`', 1, true) then return {} end
+        if sql:find('FROM `children`', 1, true) then
+            return {
+                { id = 20, customer_id = 2, name = 'First' },
+                { id = 21, customer_id = 2, name = 'Second' },
+            }
+        end
+        return {}
+    end
+
+    local missing = Order.new({ id = 10, customer_id = 999 })
+    eq(missing:load('customer'), nil, 'a missing belongsTo returns nil')
+    eq(missing:load('customer'), nil, 'a missing value remains nil on repeated loads')
+    eq(missing.customer.name, nil, 'property traversal through a missing relation returns nil')
+    eq(queryCount, 1, 'a missing value is queried once and then cached')
+
+    local customer = Customer.new({ id = 2 })
+    eq(#customer.children, 2, 'length reads the lazily loaded list')
+    eq(customer.children[1].name, 'First', 'numeric indexing reads a list item')
+    eq(customer.children[2].name, 'Second', 'numeric indexing reaches later list items')
+    eq(queryCount, 2, 'length and indexing share the cached list')
+    Database.query = originalQuery
+end)
+
 test('BaseModel.relations: does not collide with regular methods', function()
     local Widget = BaseModel:extend('widgets')
     function Widget:describe() return 'a widget' end
+    function Widget:format(value, suffix) return tostring(self.id) .. value .. suffix end
 
     local widget = Widget.new({id = 1})
     eq(widget:describe(), 'a widget', 'a plain method (not registered via .relations) is untouched')
+    eq(widget:format('a', 'b'), '1ab', 'custom methods remain callable with colon syntax')
+    eq(widget.format(widget, 'c', 'd'), '1cd', 'custom methods preserve dot-call arguments')
+    local extractedFormat = widget.format
+    eq(extractedFormat(widget, 'e', 'f'), '1ef', 'extracted methods receive their explicit receiver')
+    eq(widget.load, BaseModel.load, 'framework methods remain unwrapped')
+    eq(widget.new, Widget.new, 'the per-model framework factory remains unwrapped')
 end)
 
 test('BaseModel:relation() returns the descriptor, both from a class and an instance', function()
@@ -1348,11 +1706,80 @@ test('BaseModel:relation() returns the descriptor, both from a class and an inst
     eq(fromInstance.relatedModel, Order)
 end)
 
+test('relation definitions stay bare while runtime relation queries remain chainable', function()
+    local Owner, Child = BaseModel:extend('owners'), BaseModel:extend('children')
+    function Owner.relations:children() return self:hasMany(Child, 'owner_id') end
+    function Owner.relations:filteredChildren()
+        return self:hasMany(Child, 'owner_id'):where('active', true)
+    end
+    function Owner.relations:withChildren()
+        return self:hasMany(Child, 'owner_id'):with('children')
+    end
+
+    local owner = Owner.new({ id = 7 })
+    local original, captured = Database.query, nil
+    Database.query = function(sql, params)
+        captured = { sql = sql, params = params }
+        return {}
+    end
+
+    local function rejectsDefinition(fn)
+        local ok, err = pcall(fn)
+        falsy(ok, 'constrained relation definitions must be rejected')
+        truthy(tostring(err):find('bare descriptor', 1, true))
+    end
+    rejectsDefinition(function() owner:relation('filteredChildren') end)
+    rejectsDefinition(function() Owner:eagerLoad({ owner }, 'filteredChildren') end)
+    rejectsDefinition(function() owner:relation('withChildren') end)
+    rejectsDefinition(function() Owner:eagerLoad({ owner }, 'withChildren') end)
+
+    local children = owner:relation('children'):where('active', true):get()
+    Database.query = original
+    eq(#children, 0)
+    truthy(captured.sql:find('WHERE `owner_id` = ? AND `active` = ?', 1, true))
+    eqList(captured.params, {7, true})
+end)
+
+test('Relation:first/count leave cached query state intact after a read error', function()
+    local Owner, Child = BaseModel:extend('owners'), BaseModel:extend('children')
+    function Owner.relations:children() return self:hasMany(Child, 'owner_id') end
+
+    local original = Database.query
+    local function assertRetry(methodName)
+        local sqls = {}
+        Database.query = function(sql)
+            sqls[#sqls + 1] = sql
+            if #sqls == 1 then error('injected one-time relation read failure') end
+            return {{id = 9, owner_id = 7}}
+        end
+
+        local relation = Owner.new({id = 7}):relation('children')
+        local methodOk = pcall(function() return relation[methodName](relation) end)
+        local getOk, rows = pcall(function() return relation:get() end)
+        Database.query = original
+
+        falsy(methodOk, methodName .. ' should surface the original read error')
+        truthy(getOk, 'get should succeed after the one-time connector failure')
+        eq(#rows, 1)
+        eq(#sqls, 2, 'retry issues one normal read')
+        truthy(sqls[1]:find('LIMIT 1', 1, true), methodName .. ' first query should limit to one row')
+        if methodName == 'count' then
+            truthy(sqls[1]:find('COUNT(*)', 1, true), 'count should select the aggregate')
+        end
+        falsy(sqls[2]:find('COUNT(*)', 1, true), 'retry should select related rows, not the count')
+        falsy(sqls[2]:find('LIMIT 1', 1, true), 'retry should not inherit first/count limit state')
+    end
+
+    assertRetry('first')
+    assertRetry('count')
+    Database.query = original
+end)
+
 test('BaseModel.relations: old-style (function directly on the model) relations still work via :with()', function()
     -- Backward compatibility: `function Model:xRelation() return
     -- self:hasOne(...) end` (not registered via `Model.relations`) must
-    -- keep working for :with()/eagerLoad -- it just doesn't get the new
-    -- bare-property lazy-load behavior.
+    -- keep working for :with()/eagerLoad and can be traversed through its
+    -- direct-method property proxy without explicit registration.
     local Customer = BaseModel:extend('customers')
     local Order = BaseModel:extend('orders')
     function Customer:ordersRelation() return self:hasMany(Order, 'customer_id') end
@@ -1364,7 +1791,8 @@ test('BaseModel.relations: old-style (function directly on the model) relations 
     end
 
     local customers = Customer:with('ordersRelation'):get()
-    eq(#customers[1].ordersRelation, 1, 'old-style definer still eager-loads via :with()')
+    eq(#customers[1]:load('ordersRelation'), 1, 'old-style definer still eager-loads via :with()')
+    eq(customers[1].ordersRelation[1].total, 5, 'old-style definer works through property access')
 end)
 
 test('BaseModel instance: .field reads attributes directly', function()
@@ -1609,8 +2037,30 @@ test('BaseModel.with: single-level eager load batches into one query per relatio
     Database.query = original
 
     eq(#orders, 2, 'with: base rows returned')
-    eq(orders[1].customer.name, 'Alice', 'with: relation attached and .field-readable')
-    eq(orders[2].customer.name, 'Bob', 'with: relation attached and .field-readable')
+    eq(orders[1]:load('customer').name, 'Alice', 'with: relation is cached for :load()')
+    eq(orders[2]:load('customer').name, 'Bob', 'with: relation is cached for :load()')
+end)
+
+test('BaseModel.with: belongsTo matches string IDs to integer owner keys without folding leading zeros', function()
+    local Customer = BaseModel:extend('customers')
+    local Order = BaseModel:extend('orders')
+    function Order:customer() return self:belongsTo(Customer, 'customer_id') end
+
+    local original = Database.query
+    Database.query = function(sql)
+        if sql:find('FROM `orders`') then
+            return {{id = 1, customer_id = '4'}, {id = 2, customer_id = '004'}}
+        elseif sql:find('FROM `customers`') then
+            return {{id = 4, name = 'Four'}}
+        end
+        return {}
+    end
+
+    local orders = Order:with('customer'):get()
+    Database.query = original
+
+    eq(orders[1]:load('customer').name, 'Four', 'canonical string FK matches integer owner key')
+    eq(orders[2]:load('customer'), nil, 'leading-zero string FK remains distinct from integer owner key')
 end)
 
 test('BaseModel.with: canonical string keys match numeric IDs but preserve leading zeros', function()
@@ -1658,7 +2108,7 @@ test('BaseModel.with: nested dot-path batches one query per segment', function()
     Database.query = original
 
     eq(queryCount, 3, 'with nested: exactly 3 queries (base + 2 segments)')
-    eq(orders[1].customer.address.city, 'Metropolis', 'with nested: deep .field access resolves')
+    eq(orders[1]:load('customer'):load('address').city, 'Metropolis', 'with nested: deep :load() resolves')
 end)
 
 test('BaseModel eagerLoad: mixed cached/fresh nested loads preserve both model instances', function()
@@ -1755,11 +2205,11 @@ test('BaseModel.with: hasMany batches into an array per instance via .field acce
     Database.query = original
 
     eq(queryCount, 2, 'with hasMany: exactly 2 queries (base + relation)')
-    eq(#customers[1].orders, 2, 'with hasMany: first customer gets both matching orders')
-    eq(#customers[2].orders, 1, 'with hasMany: second customer gets only its own order')
-    eq(customers[1].orders[1].total, 5, 'with hasMany: .field access on nested order')
-    eq(customers[1].orders[2].total, 7, 'with hasMany: .field access on nested order')
-    eq(customers[2].orders[1].total, 9, 'with hasMany: .field access on nested order')
+    eq(#customers[1]:load('orders'), 2, 'with hasMany: first customer gets both matching orders')
+    eq(#customers[2]:load('orders'), 1, 'with hasMany: second customer gets only its own order')
+    eq(customers[1]:load('orders')[1].total, 5, 'with hasMany: loaded order is accessible')
+    eq(customers[1]:load('orders')[2].total, 7, 'with hasMany: loaded order is accessible')
+    eq(customers[2]:load('orders')[1].total, 9, 'with hasMany: loaded order is accessible')
 end)
 
 test('BaseModel.with: belongsToMany assigns each instance only its own related rows', function()
@@ -1785,44 +2235,23 @@ test('BaseModel.with: belongsToMany assigns each instance only its own related r
     Database.query = original
 
     eq(#posts, 3, 'belongsToMany: base rows returned')
-    eq(#posts[1].tags, 1, 'belongsToMany: post 1 gets only its own tag')
-    eq(posts[1].tags[1].name, 'A', 'belongsToMany: post 1 tag is A')
-    eq(#posts[2].tags, 1, 'belongsToMany: post 2 gets only its own tag')
-    eq(posts[2].tags[1].name, 'B', 'belongsToMany: post 2 tag is B')
-    eq(#posts[3].tags, 0, 'belongsToMany: post 3 has no tags')
+    eq(#posts[1]:load('tags'), 1, 'belongsToMany: post 1 gets only its own tag')
+    eq(posts[1]:load('tags')[1].name, 'A', 'belongsToMany: post 1 tag is A')
+    eq(#posts[2]:load('tags'), 1, 'belongsToMany: post 2 gets only its own tag')
+    eq(posts[2]:load('tags')[1].name, 'B', 'belongsToMany: post 2 tag is B')
+    eq(#posts[3]:load('tags'), 0, 'belongsToMany: post 3 has no tags')
 end)
 
-test('BaseModel.load: belongsToMany keeps the related ID when the pivot also has an id', function()
+test('BaseModel.load: belongsToMany isolates the pivot key from same-named related columns and writes', function()
     local Tag, Post = BaseModel:extend('tags'), BaseModel:extend('posts')
     function Post:tags() return self:belongsToMany(Tag, 'post_tags', 'post_id', 'tag_id') end
 
-    local original, relatedQuery = Database.query
-    Database.query = function(sql)
-        relatedQuery = sql
-        return {{ id = 101, name = 'A', __obelisk_pivot_owner_key = 1 }}
-    end
-
-    local tags = Post.new({ id = 1 }):load('tags')
-    Database.query = original
-
-    truthy(relatedQuery:find('`post_tags`.`post_id` AS `__obelisk_pivot_owner_key`', 1, true),
-        'query aliases the pivot grouping key')
-    falsy(relatedQuery:find('SELECT *', 1, true), 'query avoids colliding related and pivot ids')
-    eq(#tags, 1)
-    eq(tags[1].attributes.id, 101, 'related primary key is retained')
-    eq(tags[1].attributes.post_id, nil, 'pivot foreign key does not become a related attribute')
-    eq(tags[1].attributes.__obelisk_pivot_owner_key, nil, 'internal alias is removed after hydration')
-    eq(tags[1].original.__obelisk_pivot_owner_key, nil, 'internal alias is absent from the original snapshot')
-end)
-
-test('BaseModel.load: belongsToMany removes pivot keys from related attributes and writes', function()
-    local Tag, Post = BaseModel:extend('tags'), BaseModel:extend('posts')
-    function Post:tags() return self:belongsToMany(Tag, 'post_tags', 'post_id', 'tag_id') end
-    local originalQuery, originalExecute = Database.query, Database.executeQuery
-    local selectedSql, selectedParams, writes = nil, nil, {}
+    local originalQuery, originalExecuteQuery = Database.query, Database.executeQuery
+    local relatedQuery, relatedParams, writes = nil, nil, {}
     Database.executeQuery = function(sql, params)
         if sql:find('SELECT ', 1, true) == 1 then
-            selectedSql, selectedParams = sql, params
+            relatedQuery = sql
+            relatedParams = params
             return {
                 {id = 101, name = 'A', __obelisk_pivot_owner_key = 1},
                 {id = 102, name = 'B', post_id = 'tag-owned', __obelisk_pivot_owner_key = 1},
@@ -1831,24 +2260,34 @@ test('BaseModel.load: belongsToMany removes pivot keys from related attributes a
         writes[#writes + 1] = {sql = sql, params = params}
         return {affectedRows = 1}
     end
-    Database.query = function(sql, params) return Database.executeQuery(sql, params) end
+    Database.query = function(sql, params)
+        return Database.executeQuery(sql, params)
+    end
 
-    local tags = Post.new({id = '1'}):load('tags')
+    local tags = Post.new({ id = '1' }):load('tags')
     tags[1]:update({name = 'A2'})
     tags[2]:update({name = 'B2'})
-    Database.query, Database.executeQuery = originalQuery, originalExecute
+    Database.query, Database.executeQuery = originalQuery, originalExecuteQuery
 
-    eqList(selectedParams, {'1'}, 'string owner ID is bound')
-    truthy(selectedSql:find('`post_tags`.`post_id` AS `__obelisk_pivot_owner_key`', 1, true),
-        'pivot owner key is selected under a private alias')
-    eq(#tags, 2, 'numeric pivot key matches a string owner ID')
-    eq(tags[1].attributes.post_id, nil, 'pivot key is not exposed as a related attribute')
-    eq(tags[1].attributes.__obelisk_pivot_owner_key, nil, 'alias is removed after hydration')
-    eq(tags[1].original.__obelisk_pivot_owner_key, nil, 'alias is absent from the original snapshot')
-    eq(tags[2].attributes.post_id, 'tag-owned', 'same-named real related column is preserved')
-    eq(#writes, 2, 'both related models can be updated')
-    falsy(writes[1].sql:find('`post_id` =', 1, true), 'pivot key does not leak into related writes')
-    truthy(writes[2].sql:find('`post_id` =', 1, true), 'real related column remains writable')
+    eqList(relatedParams, {'1'}, 'belongsToMany binds the string owner ID')
+    truthy(relatedQuery:find('SELECT `tags`.*, `post_tags`.`post_id` AS `__obelisk_pivot_owner_key`', 1, true),
+        'query aliases the pivot grouping key outside the related model columns')
+    falsy(relatedQuery:find('SELECT *', 1, true), 'query avoids colliding related and pivot IDs')
+    eq(#tags, 2, 'string owner ID matches the numeric pivot key')
+    eq(tags[1].attributes.id, 101, 'related primary key is retained')
+    eq(tags[1].attributes.post_id, nil, 'pivot foreign key is not exposed as a related attribute')
+    eq(tags[1].attributes.__obelisk_pivot_owner_key, nil, 'internal grouping alias is removed after hydration')
+    eq(tags[1].original.__obelisk_pivot_owner_key, nil, 'internal grouping alias is absent from the original snapshot')
+    eq(tags[2].attributes.post_id, 'tag-owned', 'a real related column with the same name is preserved')
+    eq(#writes, 2, 'both hydrated tags can be updated')
+    falsy(writes[1].sql:find('`post_id` =', 1, true), 'pivot key is not written to a related table')
+    truthy(writes[2].sql:find('`post_id` =', 1, true), 'real related post_id remains writable')
+    local hasRelatedPostId = false
+    for _, value in ipairs(writes[2].params) do
+        if value == 'tag-owned' then hasRelatedPostId = true end
+        falsy(value == 1, 'pivot owner key is absent from related write bindings')
+    end
+    truthy(hasRelatedPostId, 'related write keeps the same-named real column value')
 end)
 
 
@@ -1886,9 +2325,9 @@ test('BaseModel.with: belongsToMany interns one shared instance per related row 
     eq(#posts, 2, 'shared tag: both base posts returned')
     eq(creatorQueryCount, 1, 'shared tag: creator segment batched into exactly one query')
     eqList(creatorWhereInParams, {100}, 'shared tag: dedup collapses both pivot rows to the one shared tag id')
-    eq(posts[1].tags[1].creator.name, 'Ada', 'shared tag: post 1 tag creator populated')
-    eq(posts[2].tags[1].creator.name, 'Ada', 'shared tag: post 2 tag creator populated')
-    eq(posts[1].tags[1], posts[2].tags[1], 'shared tag: both posts reference the SAME interned tag instance')
+    eq(posts[1]:load('tags')[1]:load('creator').name, 'Ada', 'shared tag: post 1 tag creator populated')
+    eq(posts[2]:load('tags')[1]:load('creator').name, 'Ada', 'shared tag: post 2 tag creator populated')
+    eq(posts[1]:load('tags')[1], posts[2]:load('tags')[1], 'shared tag: both posts reference the SAME interned tag instance')
 end)
 
 test('BaseModel.with: nested dot-path dedups shared related instances before the next batch', function()
@@ -1922,8 +2361,8 @@ test('BaseModel.with: nested dot-path dedups shared related instances before the
 
     eq(#orders, 3, 'dedup: all 3 base orders returned')
     eqList(addressWhereInParams, {10}, 'dedup: address query received the shared customer id only once')
-    eq(orders[1].customer.address.city, 'Metropolis', 'dedup: deep .field access still resolves')
-    eq(orders[3].customer.address.city, 'Metropolis', 'dedup: deep .field access still resolves for all orders')
+    eq(orders[1]:load('customer'):load('address').city, 'Metropolis', 'dedup: deep :load() still resolves')
+    eq(orders[3]:load('customer'):load('address').city, 'Metropolis', 'dedup: deep :load() resolves for all orders')
 end)
 
 --------------------------------------------------------------------------------
@@ -2921,6 +3360,294 @@ test('whereHas: morphTo is not supported (no fixed related table to correlate ag
     throws(function()
         Interaction:whereHas('owner')
     end, 'whereHas on a morphTo relation should raise, not silently no-op')
+end)
+
+test('belongsToMany attach: array inserts are deduplicated, scoped, and atomic', function()
+    local Post, Tag = BaseModel:extend('posts'), BaseModel:extend('tags')
+    function Post:tags() return self:belongsToMany(Tag, 'post_tags', 'post_id', 'tag_id') end
+    local post = Post.new({ id = 7 })
+    post.relations.tags, post.__loaded.tags = { 'cached' }, true
+
+    local batch
+    local originalCommit = Database.commitTransaction
+    Database.commitTransaction = function(queries) batch = queries return true, 'committed' end
+    local ok, outcome = withBatchConnector(function()
+        return post:tags():attach({ 4, 4.0, '4', '004', 5 }, { post_id = 99, tag_id = 99, role = 'featured' })
+    end)
+    Database.commitTransaction = originalCommit
+
+    eq(ok, true)
+    eq(outcome, 'committed')
+    eq(#batch, 3, 'equivalent numeric IDs deduplicate while leading-zero strings stay distinct')
+    for index, expectedId in ipairs({ 4, '004', 5 }) do
+        local statement = batch[index]
+        local names, values = {}, {}
+        for column in statement.query:match('`post_tags` %((.-)%) VALUES'):gmatch('`([^`]+)`') do
+            names[#names + 1] = column
+        end
+        for i, column in ipairs(names) do values[column] = statement.params[i] end
+        eq(values.post_id, 7, 'pivot owner key cannot be overridden by metadata')
+        eq(values.tag_id, expectedId, 'related IDs are inserted once each')
+        eq(values.role, 'featured')
+    end
+    eq(post.relations.tags, nil, 'successful attach invalidates the cached relation')
+    eq(post.__loaded.tags, nil)
+
+    post.relations.tags, post.__loaded.tags = { 'keep on failure' }, true
+    Database.commitTransaction = function() return false, 'rolled_back' end
+    local failed, reason = withBatchConnector(function() return post:tags():attach({ 8, 9 }) end)
+    Database.commitTransaction = originalCommit
+    eq(failed, false, 'transaction failure is returned')
+    eq(reason, 'rolled_back')
+    eq(post.relations.tags[1], 'keep on failure', 'failed attach keeps cached data')
+end)
+
+test('belongsToMany attach: one-ID arrays transact while scalar inserts return the insert ID', function()
+    local Post, Tag = BaseModel:extend('posts'), BaseModel:extend('tags')
+    function Post:tags() return self:belongsToMany(Tag, 'post_tags', 'post_id', 'tag_id') end
+    local post = Post.new({id = 7})
+
+    local batches, commitCalls, insertCalls = {}, 0, 0
+    local originalCommit, originalInsert = Database.commitTransaction, Database.insert
+    Database.commitTransaction = function(statements)
+        commitCalls = commitCalls + 1
+        batches[#batches + 1] = statements
+        return true, 'committed'
+    end
+    Database.insert = function() insertCalls = insertCalls + 1; return 81 end
+
+    local arrayResult, arrayOutcome = withBatchConnector(function() return post:tags():attach({4, 4.0}) end)
+    local scalarResult, scalarOutcome = post:tags():attach(5)
+    local outerResult, outerStatus
+    local transactionOk = withBatchConnector(function()
+        return Database.transaction(function()
+            outerResult, outerStatus = post:tags():attach({6, 6.0})
+        end)
+    end)
+
+    Database.commitTransaction, Database.insert = originalCommit, originalInsert
+    eq(arrayResult, true, 'an array attach reports transaction success after deduplication')
+    eq(arrayOutcome, 'committed')
+    eq(#batches[1], 1, 'the one unique array ID is staged in a transaction')
+    eq(transactionOk, true, 'outer transaction commits normally')
+    eq(outerResult, nil, 'one-ID array attach defers inside the outer transaction')
+    eq(outerStatus, 'deferred')
+    eq(#batches[2], 1, 'outer transaction stages the one-ID array write without nesting')
+    eq(commitCalls, 2, 'outside and outer array attaches each commit once')
+    eq(insertCalls, 1, 'only the scalar attach uses the direct insert path')
+    eq(scalarResult, 81, 'scalar attach preserves the inserted ID return value')
+    eq(scalarOutcome, nil, 'scalar attach has no transaction outcome')
+end)
+
+test('legacy named pivot callbacks remain scoped and empty detach is a no-op', function()
+    local Post, Tag = BaseModel:extend('posts'), BaseModel:extend('tags')
+    function Post.relations:tags() return self:belongsToMany(Tag, 'post_tags', 'post_id', 'tag_id') end
+    local post = Post.new({ id = 7 })
+    local statements, callbacks = {}, {}
+    post.relations.tags, post.__loaded.tags = { 'stale' }, true
+    local original = Database.executeQuery
+    Database.executeQuery = function(sql, params)
+        statements[#statements + 1] = { query = sql, params = params }
+        return { insertId = #statements, affectedRows = 2 }
+    end
+    post:attach('tags', 4, { role = 'lead' }, function(id) callbacks[#callbacks + 1] = id end)
+    eq(post.relations.tags, nil, 'named attach invalidates its cached relation after success')
+    post:detach('tags', { 5, 5, 6 }, function(count) callbacks[#callbacks + 1] = count end)
+    eqList(statements[2].params, { 7, 5, 6 }, 'named detach is scoped to this parent and deduplicates IDs')
+    post:detach('tags', nil, function(count) callbacks[#callbacks + 1] = count end)
+    eqList(statements[3].params, { 7 }, 'detach all is still parent-scoped')
+    post.relations.tags, post.__loaded.tags = { 'cached' }, true
+    post:detach('tags', {}, function(count) callbacks[#callbacks + 1] = count end)
+    Database.executeQuery = original
+
+    eqList(callbacks, { 1, 2, 2, 0 }, 'legacy callbacks keep their result values')
+    eq(#statements, 3, 'empty detach issues no SQL')
+    eq(post.relations.tags[1], 'cached', 'empty detach keeps cached data')
+end)
+
+test('belongsToMany sync: keeps existing metadata, uses conditional inserts, and clears on empty', function()
+    local Post, Tag = BaseModel:extend('posts'), BaseModel:extend('tags')
+    function Post:tags() return self:belongsToMany(Tag, 'post_tags', 'post_id', 'tag_id') end
+    local post = Post.new({ id = 7 })
+    post.relations.tags, post.__loaded.tags = { 'cached' }, true
+
+    local batches, reads = {}, 0
+    local originalQuery, originalCommit = Database.query, Database.commitTransaction
+    Database.query = function() reads = reads + 1; return {} end
+    Database.commitTransaction = function(queries)
+        batches[#batches + 1] = queries
+        return true, 'committed'
+    end
+    local ok, outcome = withBatchConnector(function() return post:tags():sync({ 2, 3, 3 }) end)
+    eq(ok, true)
+    eq(outcome, 'committed')
+    eq(reads, 0, 'sync does not pre-read pivot rows')
+    eq(#batches[1], 3, 'sync stages one delete and one conditional insert per unique ID')
+    truthy(batches[1][1].query:find('`post_id` = %? AND `tag_id` NOT IN'), 'sync delete is scoped and retains requested IDs')
+    eqList(batches[1][1].params, { 7, 2, 3 })
+    truthy(batches[1][2].query:find('LEFT JOIN `post_tags` AS `existing`', 1, true), 'sync uses a MySQL-safe top-level conditional insert')
+    eqList(batches[1][2].params, { 7, 2, 7, 2 }, 'conditional insert compares owner and related keys')
+    eq(post.relations.tags, nil, 'committed sync invalidates cached data')
+
+    withBatchConnector(function() return post:tags():sync({ 42, '42' }) end)
+    eq(#batches[2], 2, 'numeric and string forms of the same ID are deduplicated')
+
+    local cleared, clearOutcome = withBatchConnector(function() return post:tags():sync({}) end)
+    eq(cleared, true)
+    eq(clearOutcome, 'committed')
+    eq(#batches[3], 1, 'empty sync stages only the scoped delete')
+    eqList(batches[3][1].params, { 7 })
+    falsy(batches[3][1].query:find('NOT IN', 1, true), 'empty sync deletes all pivot rows for this parent')
+
+    local failedCommit = Database.commitTransaction
+    post.relations.tags, post.__loaded.tags = { 'keep on failure' }, true
+    Database.commitTransaction = function() return false, 'rolled_back' end
+    local failed = withBatchConnector(function() return post:tags():sync({ 4 }) end)
+    Database.commitTransaction = failedCommit
+    eq(failed, false, 'sync failure propagates its transaction result')
+    eq(post.relations.tags[1], 'keep on failure', 'failed sync leaves cached relation intact')
+    Database.query, Database.commitTransaction = originalQuery, originalCommit
+end)
+
+test('belongsToMany writes: reject malformed and modified input before writing', function()
+    local Post, Tag = BaseModel:extend('posts'), BaseModel:extend('tags')
+    function Post:tags() return self:belongsToMany(Tag, 'post_tags', 'post_id', 'tag_id') end
+    local post, writes = Post.new({ id = 7 }), 0
+    local original = Database.executeQuery
+    local originalCommit = Database.commitTransaction
+    local transactions = 0
+    Database.executeQuery = function() writes = writes + 1; return { affectedRows = 1, insertId = 1 } end
+    Database.commitTransaction = function() transactions = transactions + 1; return true, 'committed' end
+
+    throws(function() post:tags():attach({}) end, 'attach rejects an empty ID list')
+    throws(function() post:tags():attach({ [1] = 2, [3] = 4 }) end, 'attach rejects sparse IDs')
+    throws(function() post:tags():detach(false) end, 'detach rejects false IDs')
+    throws(function() post:tags():sync({ [1] = 2, [3] = 4 }) end, 'sync rejects sparse IDs')
+    throws(function() post:tags():sync(Database.NULL) end, 'sync rejects the empty Database.NULL sentinel')
+    throws(function() post:tags():where('enabled', true):detach(2) end, 'filtered detach rejects its discarded filter')
+    throws(function() post:tags():limit(1):detach(2) end, 'limited detach rejects its discarded scope')
+    throws(function() post:tags():where('enabled', true):sync({}) end, 'filtered sync rejects its discarded filter')
+    throws(function() post:tags():where('enabled', true):attach(2) end, 'filtered attach rejects its discarded filter')
+    eq(writes, 0, 'invalid and modified writes issue no SQL')
+    eq(transactions, 0, 'invalid and modified writes do not start transactions')
+    throws(function() Post.new({}):tags():sync({}) end, 'pivot writes require a parent primary key')
+
+    Database.executeQuery = function() error('pivot insert failed') end
+    throws(function() post:tags():attach(9) end, 'direct insert errors are not swallowed')
+
+    Database.executeQuery, Database.commitTransaction = original, originalCommit
+end)
+
+test('belongsToMany detach returns affected rows and invalidates immediately', function()
+    local Post, Tag = BaseModel:extend('posts'), BaseModel:extend('tags')
+    function Post:tags() return self:belongsToMany(Tag, 'post_tags', 'post_id', 'tag_id') end
+    local post = Post.new({ id = 7 })
+    post.relations.tags, post.__loaded.tags = { 'cached' }, true
+
+    local original, captured = Database.executeQuery, nil
+    Database.executeQuery = function(sql, params)
+        captured = { sql = sql, params = params }
+        return { affectedRows = 2 }
+    end
+    local affected, status = post:tags():detach({ 4, 5 })
+    Database.executeQuery = original
+
+    eq(affected, 2, 'detach returns affected pivot rows synchronously')
+    eq(status, nil)
+    eqList(captured.params, { 7, 4, 5 }, 'detach stays scoped to the parent')
+    eq(post.relations.tags, nil, 'an immediate delete clears the cached relation')
+    eq(post.__loaded.tags, nil)
+end)
+
+test('belongsToMany invalidation waits for an outer transaction to commit', function()
+    local Post, Tag = BaseModel:extend('posts'), BaseModel:extend('tags')
+    function Post:tags() return self:belongsToMany(Tag, 'post_tags', 'post_id', 'tag_id') end
+    local post = Post.new({ id = 7 })
+    local originalCommit = Database.commitTransaction
+
+    local stale = { 'before rollback' }
+    post.relations.tags, post.__loaded.tags = stale, true
+    local rolledBack = withBatchConnector(function()
+        return Database.transaction(function()
+            local affected, status = post:tags():detach(4)
+            eq(affected, nil)
+            eq(status, 'deferred')
+            eq(post.relations.tags, stale, 'detach does not invalidate before commit')
+            return false
+        end)
+    end)
+    eq(rolledBack, false)
+    eq(post.relations.tags, stale, 'rollback keeps cached relation data')
+    eq(post.__loaded.tags, true)
+
+    local committedBatch
+    Database.commitTransaction = function(queries)
+        committedBatch = queries
+        return true, 'committed'
+    end
+    local fresh = { 'before commit' }
+    post.relations.tags, post.__loaded.tags = fresh, true
+    local committed = withBatchConnector(function()
+        return Database.transaction(function()
+            local detached, detachStatus = post:tags():detach(4)
+            eq(detached, nil)
+            eq(detachStatus, 'deferred')
+            eq(post.relations.tags, fresh, 'detach does not invalidate before commit')
+            local result, status = post:tags():attach(5)
+            eq(result, nil)
+            eq(status, 'deferred')
+            eq(post.relations.tags, fresh, 'attach does not invalidate before commit')
+            local syncResult, syncStatus = post:tags():sync({ 6 })
+            eq(syncResult, nil)
+            eq(syncStatus, 'deferred')
+            eq(post.relations.tags, fresh, 'sync does not invalidate before commit')
+        end)
+    end)
+    Database.commitTransaction = originalCommit
+
+    eq(committed, true)
+    eq(#committedBatch, 4, 'outer transaction includes detach, attach, sync delete, and sync insert')
+    eq(post.relations.tags, nil, 'successful commit runs each deferred invalidation')
+    eq(post.__loaded.tags, nil)
+end)
+
+test('belongsToMany detach defers invalidation when a transaction returns an immediate count', function()
+    local Post, Tag = BaseModel:extend('posts'), BaseModel:extend('tags')
+    function Post:tags() return self:belongsToMany(Tag, 'post_tags', 'post_id', 'tag_id') end
+    local post = Post.new({ id = 7 })
+    local originalUpdate, originalCommit = Database.update, Database.commitTransaction
+    Database.update = function() return 2 end
+    Database.commitTransaction = function() return true, 'committed' end
+
+    local rolledBackCache = { 'before rollback' }
+    post.relations.tags, post.__loaded.tags = rolledBackCache, true
+    local rolledBack = withSessionConnector(function()
+        return Database.transaction(function()
+            local affected, status = post:tags():detach(4)
+            eq(affected, 2, 'the pinned synchronous write returns its count')
+            eq(status, nil)
+            eq(post.relations.tags, rolledBackCache, 'the cache stays available during the transaction')
+            return false
+        end)
+    end)
+    eq(rolledBack, false)
+    eq(post.relations.tags, rolledBackCache, 'rollback keeps the cached relation')
+
+    local committedCache = { 'before commit' }
+    post.relations.tags, post.__loaded.tags = committedCache, true
+    local committed = withSessionConnector(function()
+        return Database.transaction(function()
+            local affected, status = post:tags():detach(4)
+            eq(affected, 2, 'the pinned synchronous write returns its count')
+            eq(status, nil)
+            eq(post.relations.tags, committedCache, 'the cache is unchanged until the callback returns')
+        end)
+    end)
+
+    Database.update, Database.commitTransaction = originalUpdate, originalCommit
+    eq(committed, true)
+    eq(post.relations.tags, nil, 'successful commit invalidates the cached relation')
+    eq(post.__loaded.tags, nil)
 end)
 
 --------------------------------------------------------------------------------
