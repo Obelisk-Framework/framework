@@ -341,6 +341,80 @@ test('execute: after-hook error keeps the successful outcome', function()
     end)
 end)
 
+test('Hooks: awaitable chains preserve order and callback-starter registrations', function()
+    withRestoredExecutionGlobals(function()
+        SetTimeout = function() end
+        local order = {}
+        local hookName = 'test:awaitable:ordered'
+        Hooks.registerHook(hookName, function(value)
+            order[#order + 1] = 'first:' .. value
+            return function(done)
+                order[#order + 1] = 'async'
+                done(true)
+            end
+        end)
+        Hooks.registerHook(hookName, function()
+            order[#order + 1] = 'last'
+            return 'complete'
+        end)
+
+        local results = Hooks.runHookAwaitable(hookName, 'payload')
+        eq(table.concat(order, ','), 'first:payload,async,last')
+        eq(results[1], true)
+        eq(results[2], 'complete')
+    end)
+end)
+
+test('Hooks: existing callback completion API remains supported', function()
+    withRestoredExecutionGlobals(function()
+        SetTimeout = function() end
+        local completed, results = false, nil
+        local hookName = 'test:callback:compatibility'
+        Hooks.registerHook(hookName, function()
+            return function(done) done('callback-result') end
+        end)
+
+        Hooks.runHook(hookName, function(hookResults)
+            completed = true
+            results = hookResults
+        end)
+
+        eq(completed, true)
+        eq(results[1], 'callback-result')
+    end)
+end)
+
+test('execute: nested before-hook mutations do not change handler data', function()
+    withRestoredExecutionGlobals(function()
+        PolicyService = nil
+        local originalData = {shop = {id = 12, options = {currency = 'cash'}}}
+        local receivedData
+        local actionId = 'test:execute-protected-data'
+
+        Hooks.registerHook('action:before:' .. actionId, function(_, data)
+            data.shop.id = 13
+            data.shop.options.currency = 'gold'
+            data.extra = true
+        end)
+        ActionService.registry[actionId] = {
+            handler = function(_, data)
+                receivedData = data
+                return true
+            end
+        }
+
+        local ok, reason = ActionService.execute(nil, actionId, originalData)
+        eq(ok, true)
+        eq(reason, 'ok')
+        eq(receivedData.shop.id, 12)
+        eq(receivedData.shop.options.currency, 'cash')
+        eq(receivedData.extra, nil)
+        eq(originalData.shop.id, 12)
+        eq(originalData.shop.options.currency, 'cash')
+        eq(originalData.extra, nil)
+    end)
+end)
+
 test('Hooks: asynchronous completion is single-shot even after duplicate calls and timeout', function()
     withRestoredExecutionGlobals(function()
         local completeHook

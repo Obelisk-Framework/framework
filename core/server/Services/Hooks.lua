@@ -81,3 +81,27 @@ function Hooks.runHook(hookName, finalCallback, ...)
 
     runNext()
 end
+
+--- Run hooks and return their ordered results once the chain completes.
+--- Keeps the callback-based runHook API available for existing callers and
+--- supports both synchronous hooks and callback-starter hooks registered with
+--- registerHook.
+--- @param hookName string Event name.
+--- @return table results
+function Hooks.runHookAwaitable(hookName, ...)
+    local pending = promise.new()
+    local completed = false
+    local results
+
+    Hooks.runHook(hookName, function(hookResults)
+        completed = true
+        results = hookResults
+        pending:resolve(hookResults)
+    end, ...)
+
+    if completed then
+        return results
+    end
+
+    return Citizen.Await(pending)
+end
