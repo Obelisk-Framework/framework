@@ -4,6 +4,8 @@
 ActionService = {}
 local definitions = InternalDefinitionRegistry
 local idToActionId = {}
+local legacyNameToIdentifier = {}
+local identifierToLegacyName = {}
 local pendingRegistrations = {}
 
 local function copy(value, seen)
@@ -64,37 +66,64 @@ function ActionService.register(actionId, handler, options)
     return true
 end
 
---- Persists every queued registration into the `actions` table. Safe to
---- call multiple times; already-persisted entries (entry.dbId already set)
---- are skipped. Called automatically by `register` once Database.isReady()
---- is true, and explicitly by bootstrap.lua right after migrations run, to
---- flush anything that was registered earlier (before the DB existed).
+--- Resolve a persisted legacy action name to its stable identifier.
+--- @param actionId string
+--- @return string|nil
+function ActionService.resolveIdentifier(actionId)
+    if type(actionId) ~= 'string' then return nil end
+    if definitions.get('action', actionId) then return actionId end
+    return legacyNameToIdentifier[actionId]
+end
+
+--- Return the persisted legacy name for a stable identifier when one exists.
+--- @param identifier string
+--- @return string
+function ActionService.resolveLegacyName(identifier)
+    return identifierToLegacyName[identifier] or identifier
+end
+
+local function rememberAction(action)
+    if not action then return end
+    local identifier = action.identifier or action.name
+    if type(identifier) ~= 'string' or identifier == '' then return end
+
+    if type(action.name) == 'string' and action.name ~= '' then
+        legacyNameToIdentifier[action.name] = identifier
+        identifierToLegacyName[identifier] = action.name
+    end
+    if action.id then idToActionId[action.id] = identifier end
+
+    local entry = definitions.get('action', identifier)
+    if entry then entry.dbId = action.id end
+end
+
+--- Persists new registrations without replacing existing database overrides.
+--- Called during initial sync and for late code registrations.
 function ActionService.flushPendingRegistrations()
     local stillPending = {}
     for _, actionId in ipairs(pendingRegistrations) do
         local entry = definitions.get('action', actionId)
         if entry and not entry.dbId then
-            local options = entry.options
-            local existing = Action:where('name', actionId):first()
+            local existing = Action:where('identifier', actionId):first()
+            if not existing then existing = Action:where('name', actionId):first() end
             local dbId
             if existing then
-                existing:set('label', options.label)
-                existing:set('description', options.description)
-                existing:set('options', options)
-                existing:save()
                 dbId = existing.id
+                rememberAction(existing)
             else
+                local options = entry.options
                 local action = Action:create({
                     name = actionId,
+                    identifier = actionId,
                     label = options.label,
                     description = options.description,
                     options = options,
                 })
                 dbId = action and action.id
+                rememberAction(action)
             end
             if dbId then
                 entry.dbId = dbId
-                idToActionId[dbId] = actionId
                 print('[ActionService] Registered action: ' .. actionId .. ' (db id ' .. tostring(dbId) .. ')')
             else
                 print('[ActionService] ERROR: failed to persist action "' .. actionId .. '" to the actions table')
@@ -120,6 +149,16 @@ function ActionService.sync()
     if not ok then return false, tostring(synced) end
     if not synced then return false, reason end
 
+    local indexed, indexError = pcall(function()
+        for _, action in ipairs(Action:all()) do rememberAction(action) end
+    end)
+    if not indexed then return false, tostring(indexError) end
+
+    if PolicyService and PolicyService.sync then
+        local policiesSynced, policySyncError = PolicyService.sync()
+        if not policiesSynced then return false, policySyncError end
+    end
+
     definitions.setSynchronized(true)
     return true
 end
@@ -127,7 +166,8 @@ end
 --- @param actionId string
 --- @return number|nil
 function ActionService.getDbId(actionId)
-    local entry = definitions.get('action', actionId)
+    local identifier = ActionService.resolveIdentifier(actionId) or actionId
+    local entry = definitions.get('action', identifier)
     return entry and entry.dbId or nil
 end
 
@@ -148,7 +188,8 @@ function ActionService.execute(player, actionId, data)
         return false, 'not_synced'
     end
 
-    local action = definitions.get('action', actionId)
+    local identifier = ActionService.resolveIdentifier(actionId) or actionId
+    local action = definitions.get('action', identifier)
 
     if not action then
         print('[ActionService] Error: Action not found: ' .. actionId)
@@ -169,13 +210,13 @@ function ActionService.execute(player, actionId, data)
         -- parameters that the handler receives after the chain completes.
         local handlerData = copy(data)
         local beforeResults = Hooks.runHookAwaitable(
-            'action:before:' .. actionId,
+            'action:before:' .. identifier,
             player,
             copy(data)
         )
         for _, hookResult in ipairs(beforeResults) do
             if hookResult == false then
-                print('[ActionService] Action cancelled by hook: ' .. actionId)
+                print('[ActionService] Action cancelled by hook: ' .. identifier)
                 finish(false, 'veto')
                 return
             end
@@ -183,30 +224,30 @@ function ActionService.execute(player, actionId, data)
 
         local success, result, reason = pcall(action.handler, player, handlerData)
         if not success then
-            print('[ActionService] Error executing action ' .. actionId .. ': ' .. tostring(result))
+            print('[ActionService] Error executing action ' .. identifier .. ': ' .. tostring(result))
             finish(false, 'error')
             return
         end
 
         if result == false then
-            print('[ActionService] Action handler reported failure: ' .. actionId .. ': ' .. tostring(reason))
+            print('[ActionService] Action handler reported failure: ' .. identifier .. ': ' .. tostring(reason))
             finish(false, 'error')
             return
         end
 
         -- After-hook errors/timeouts do not undo a handler that already ran
         -- successfully. Hooks logs those failures independently.
-        Hooks.runHookAwaitable('action:after:' .. actionId, player, copy(handlerData))
+        Hooks.runHookAwaitable('action:after:' .. identifier, player, copy(handlerData))
         finish(true, 'ok')
     end
 
     -- Preserve the policy callback contract; it can complete synchronously
     -- today and remain asynchronous for alternate policy backends.
     if PolicyService then
-        local checkOk, checkError = pcall(PolicyService.check, player, 'action', actionId, function(allowed, reason)
+        local checkOk, checkError = pcall(PolicyService.check, player, 'action', identifier, function(allowed, reason)
             if not allowed then
                 local source = player and player:getSource() or 'system'
-                print('[ActionService] Action denied by policy: ' .. actionId .. ' for player ' .. tostring(source))
+                print('[ActionService] Action denied by policy: ' .. identifier .. ' for player ' .. tostring(source))
                 if NotificationService and player then
                     NotificationService.notify(player, {
                         type = 'error',
@@ -220,7 +261,7 @@ function ActionService.execute(player, actionId, data)
             runAction()
         end)
         if not checkOk then
-            print('[ActionService] Policy check failed for ' .. actionId .. ': ' .. tostring(checkError))
+            print('[ActionService] Policy check failed for ' .. identifier .. ': ' .. tostring(checkError))
             finish(false, 'error')
         end
     else
@@ -238,7 +279,8 @@ end
 --- @param actionId string
 --- @return table|nil
 function ActionService.get(actionId)
-    return metadata(definitions.get('action', actionId))
+    local identifier = ActionService.resolveIdentifier(actionId) or actionId
+    return metadata(definitions.get('action', identifier))
 end
 
 --- Get all registered actions
@@ -255,7 +297,8 @@ end
 --- @param actionId string
 --- @return boolean
 function ActionService.exists(actionId)
-    return definitions.get('action', actionId) ~= nil
+    local identifier = ActionService.resolveIdentifier(actionId) or actionId
+    return definitions.get('action', identifier) ~= nil
 end
 
 --- Unregister an action

@@ -13,6 +13,7 @@ dofile(ROOT .. '/core/server/ORM/Collection.lua')
 dofile(ROOT .. '/core/server/ORM/QueryBuilder.lua')
 dofile(ROOT .. '/core/server/ORM/BaseModel.lua')
 dofile(ROOT .. '/core/server/Models/Action.lua')
+dofile(ROOT .. '/core/server/Models/Policy.lua')
 dofile(ROOT .. '/core/server/Services/Hooks.lua')
 dofile(ROOT .. '/core/server/Services/internal/DefinitionRegistry.lua')
 
@@ -62,16 +63,20 @@ end
 --- upsert logic (SELECT-then-INSERT-or-UPDATE) can be tested without a real
 --- database. Use a unique identifier for each fixture because definitions
 --- intentionally remain in the private registry for the process lifetime.
-local function withFakeActionsTable(fn)
-    local rows = {}
+local function withFakeActionsTable(fn, initialRows)
+    local rows = initialRows or {}
     local nextId = 1
     local inserts, updates = 0, 0
+    for _, row in ipairs(rows) do
+        if row.id and row.id >= nextId then nextId = row.id + 1 end
+    end
 
     local original = Database.executeQuery
     Database.executeQuery = function(query, params)
         if query:find('SELECT', 1, true) and query:find('FROM `actions`', 1, true) then
+            if not params or #params == 0 then return rows end
             for _, row in ipairs(rows) do
-                if row.name == params[1] then
+                if row.identifier == params[1] or row.name == params[1] then
                     return {row}
                 end
             end
@@ -124,6 +129,7 @@ test('register: a brand-new actionId inserts exactly one row', function()
         local state = get()
         eq(#state.rows, 1)
         eq(state.rows[1].name, 'test:foo')
+        eq(state.rows[1].identifier, 'test:foo')
     end)
 end)
 
@@ -143,6 +149,44 @@ test('register: registering the same actionId twice never inserts a second row',
         local _, ownerCount = messages[2]:gsub('tests/action_service_spec.lua:', '')
         eq(ownerCount, 2)
     end)
+end)
+
+test('sync: preserve existing IDs, links, and database overrides while resolving legacy names', function()
+    local handlerCalls = 0
+    local seededRows = {{
+        id = 42,
+        name = 'legacy-open',
+        identifier = 'test:stable-open',
+        label = 'Database label',
+        options = {default_key = 'J'},
+        enabled = 0,
+    }}
+    withFakeActionsTable(function(get)
+        ActionService.register('test:stable-open', function() handlerCalls = handlerCalls + 1; return true end, {
+            label = 'Code label', default_key = 'E',
+        })
+        local synced, reason = ActionService.sync()
+        eq(synced, true, reason)
+
+        local state = get()
+        eq(#state.rows, 1)
+        eq(state.inserts, 0)
+        eq(state.updates, 0)
+        eq(state.rows[1].id, 42)
+        eq(state.rows[1].name, 'legacy-open')
+        eq(state.rows[1].label, 'Database label')
+        eq(state.rows[1].options.default_key, 'J')
+        eq(state.rows[1].enabled, 0)
+        eq(ActionService.getDbId('test:stable-open'), 42)
+        eq(ActionService.resolveIdentifier('legacy-open'), 'test:stable-open')
+        eq(ActionService.resolveDbId(42), 'test:stable-open')
+
+        local ok, result = ActionService.execute(nil, 'legacy-open', {})
+        eq(ok, true)
+        eq(result, 'ok')
+        eq(handlerCalls, 1)
+        InternalDefinitionRegistry.setSynchronized(false)
+    end, seededRows)
 end)
 
 test('getDbId: returns the integer id for a registered actionId', function()
@@ -185,6 +229,20 @@ test('execute: registered actions are visible immediately and gated until sync',
     eq(ok, true)
     eq(reason, 'ok')
     eq(handlerCalls, 1)
+end)
+
+test('late registration: persists after initial sync without another startup pass', function()
+    withFakeActionsTable(function(get)
+        local synced, syncReason = ActionService.sync()
+        eq(synced, true, syncReason)
+
+        ActionService.register('test:late-after-sync', function() end, {label = 'Late'})
+
+        local state = get()
+        eq(#state.rows, 1)
+        eq(state.rows[1].identifier, 'test:late-after-sync')
+        truthy(ActionService.getDbId('test:late-after-sync'))
+    end)
 end)
 
 test('get: metadata is a detached copy without handler access', function()
