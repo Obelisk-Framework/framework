@@ -218,7 +218,8 @@ test('check: access-only skips cooldown while full checks still enforce it', fun
         local callbackCalls = 0
         allowed, reason = PolicyService.check(player, 'action', 'shop:open', function(ok, denialReason)
             callbackCalls = callbackCalls + 1
-            allowed, reason = ok, denialReason
+            eq(ok, false)
+            eq(denialReason, 'cooldown active')
         end)
         eq(allowed, false)
         eq(reason, 'cooldown active')

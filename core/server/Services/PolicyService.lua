@@ -125,6 +125,11 @@ function PolicyService.check(player, resourceType, resourceId, callback, options
     local policies = PolicyService.getPolicies(resourceType, resourceId)
     local accessOnly = type(options) == 'table' and options.accessOnly == true
 
+    local function deny(reason)
+        if callback then callback(false, reason) end
+        return false, reason
+    end
+
     for _, attachment in ipairs(policies) do
         if not accessOnly or attachment.policyId ~= 'cooldown' then
             local policy = PolicyService.registry[attachment.policyId]
@@ -138,8 +143,7 @@ function PolicyService.check(player, resourceType, resourceId, callback, options
                 if not success then
                     print('[PolicyService] Error in policy ' .. attachment.policyId .. ': ' .. tostring(allowed))
                     reason = player and player:_('core.policy_check_failed') or 'Policy check failed'
-                    if callback then callback(false, reason) end
-                    return false, reason
+                    return deny(reason)
                 end
 
                 if not allowed then
@@ -148,8 +152,7 @@ function PolicyService.check(player, resourceType, resourceId, callback, options
                         print('[PolicyService] Policy ' .. attachment.policyId .. ' denied access for player ' .. tostring(source))
                     end
                     reason = reason or (player and player:_('core.policy_denied')) or 'Access denied by policy'
-                    if callback then callback(false, reason) end
-                    return false, reason
+                    return deny(reason)
                 end
             elseif not accessOnly then
                 print('[PolicyService] Warning: Policy not found: ' .. attachment.policyId)
