@@ -897,6 +897,86 @@ test('BaseModel attributes: original snapshots stay isolated for dirty tracking'
     eq(nested.original.metadata.enabled, true, 'nested original value stays isolated')
 end)
 
+test('BaseModel constructors initialize fresh state and retain child configuration', function()
+    local base = BaseModel.new({ id = 1 })
+    eq(base.id, 1, 'dot BaseModel.new(attrs) retains attributes')
+    eq(base.exists, false, 'new base instances are unsaved')
+    eq(next(base.original), nil, 'new base instances start with an empty original')
+
+    local Parent = BaseModel:extend('parents')
+    local Child = Parent:extend('children')
+    Child.primaryKey = 'child_key'
+    Child.timestamps = false
+    Child.fillable = { 'name' }
+    Child.hidden = { 'secret' }
+    Child.casts = { metadata = 'json' }
+    local first = Child.new({ child_key = 'a' })
+    local second = Child.new({ child_key = 'b' })
+
+    eq(first.table, 'children')
+    eq(first.primaryKey, 'child_key')
+    eq(first.timestamps, false)
+    eq(first.fillable, Child.fillable)
+    eq(first.hidden, Child.hidden)
+    eq(first.casts, Child.casts)
+    eq(first.exists, false)
+    eq(next(first.original), nil)
+    falsy(rawequal(first.relations, second.relations), 'each instance gets its own relation cache')
+    falsy(rawequal(first.__loaded, second.__loaded), 'each instance gets its own loaded cache')
+
+    local hydrated = Child:newFromQuery({ child_key = 'db', metadata = '{"enabled":true}' })
+    eq(hydrated.table, 'children', 'hydration uses the receiver table')
+    eq(hydrated.primaryKey, 'child_key', 'hydration uses the receiver primary key')
+    eq(hydrated.timestamps, false, 'hydration uses the receiver timestamp setting')
+    eq(hydrated.fillable, Child.fillable, 'hydration uses the receiver fillable fields')
+    eq(hydrated.hidden, Child.hidden, 'hydration uses the receiver hidden fields')
+    eq(hydrated.casts, Child.casts, 'hydration uses the receiver casts')
+    eq(hydrated.exists, true, 'query results are persisted instances')
+    eq(hydrated.original.metadata.enabled, true, 'hydration stores a deep original snapshot')
+end)
+
+test('BaseModel hydration uses custom receiver factories before syncing originals', function()
+    local Widget = BaseModel:extend('widgets')
+    Widget.primaryKey = 'widget_key'
+    Widget.timestamps = false
+    Widget.fillable = { 'name' }
+    Widget.hidden = { 'secret' }
+    Widget.casts = { metadata = 'json' }
+
+    local factoryCalls, observed = 0, nil
+    Widget.new = function(attributes)
+        factoryCalls = factoryCalls + 1
+        local instance = BaseModel.new(attributes)
+        setmetatable(instance, Widget)
+        instance.syncOriginal = function(model)
+            observed = {
+                rawget(model, 'table'),
+                rawget(model, 'primaryKey'),
+                rawget(model, 'timestamps'),
+                rawget(model, 'fillable'),
+                rawget(model, 'hidden'),
+                rawget(model, 'casts'),
+            }
+            return BaseModel.syncOriginal(model)
+        end
+        return instance
+    end
+
+    local hydrated = Widget:newFromQuery({
+        widget_key = 'db',
+        metadata = '{"enabled":true}',
+    })
+
+    eq(factoryCalls, 1, 'hydration preserves the receiver factory')
+    eq(observed[1], 'widgets', 'table is configured before originals sync')
+    eq(observed[2], 'widget_key', 'primary key is configured before originals sync')
+    eq(observed[3], false, 'timestamps are configured before originals sync')
+    eq(observed[4], Widget.fillable, 'fillable is configured before originals sync')
+    eq(observed[5], Widget.hidden, 'hidden is configured before originals sync')
+    eq(observed[6], Widget.casts, 'casts are configured before originals sync')
+    eq(hydrated.original.metadata.enabled, true, 'factory hydration keeps its deep snapshot')
+end)
+
 test('BaseModel casts: json cast field is JSON-encoded for the write, stays a table in memory', function()
     withCapture(function(get)
         local Widget = setmetatable({}, {__index = BaseModel})

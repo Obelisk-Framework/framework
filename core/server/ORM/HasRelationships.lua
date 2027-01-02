@@ -177,15 +177,7 @@ function BaseModel:loadAsync(relationName, callback)
     Database.runAsync(function() return self:load(relationName) end, callback)
 end
 
---- Shared by the hasOne and hasMany strategies below -- identical batching,
---- differing only in whether each instance gets the first match or all of
---- them.
---- @param segment string
---- @param relation table
---- @param related BaseModel
---- @param instances table
---- @param single boolean
-local function collectRelationValues(instances, getValue)
+local function pluckAttributes(instances, getValue)
     local values = {}
     for _, inst in ipairs(instances) do
         local value = getValue(inst)
@@ -196,6 +188,14 @@ local function collectRelationValues(instances, getValue)
     return values
 end
 
+--- Shared by the hasOne and hasMany strategies below -- identical batching,
+--- differing only in whether each instance gets the first match or all of
+--- them.
+--- @param segment string
+--- @param relation table
+--- @param related BaseModel
+--- @param instances table
+--- @param single boolean
 --- Normalize numeric IDs returned by SQL drivers while keeping string keys
 --- with leading zeros distinct from their numeric forms.
 local function relationIdentityKey(value)
@@ -208,7 +208,7 @@ end
 local PIVOT_OWNER_KEY = '__obelisk_pivot_owner_key'
 
 local function eagerLoadHasOneOrMany(segment, relation, related, instances, single)
-    local localValues = collectRelationValues(instances, function(inst)
+    local localValues = pluckAttributes(instances, function(inst)
         return inst.attributes[relation.localKey]
     end)
     local rows = #localValues > 0
@@ -238,7 +238,7 @@ end
 --- @param instances table
 --- @param single boolean
 local function eagerLoadMorphOneOrMany(segment, relation, related, instances, single)
-    local localValues = collectRelationValues(instances, function(inst)
+    local localValues = pluckAttributes(instances, function(inst)
         return inst.attributes[relation.localKey]
     end)
     -- Embed owner_type as a SQL literal so only the IN-list IDs appear in params.
@@ -296,7 +296,7 @@ local EAGER_LOAD_STRATEGIES = {
     belongsTo = {
         isList = false,
         run = function(segment, relation, related, instances)
-            local foreignValues = collectRelationValues(instances, function(inst)
+            local foreignValues = pluckAttributes(instances, function(inst)
                 return inst.attributes[relation.foreignKey]
             end)
             local rows = #foreignValues > 0
@@ -315,7 +315,7 @@ local EAGER_LOAD_STRATEGIES = {
     belongsToMany = {
         isList = true,
         run = function(segment, relation, related, instances)
-            local localIds = collectRelationValues(instances, function(inst)
+            local localIds = pluckAttributes(instances, function(inst)
                 return inst.attributes[inst.primaryKey]
             end)
             -- Keep the pivot grouping key separate from related model attributes.
@@ -386,7 +386,7 @@ local EAGER_LOAD_STRATEGIES = {
                 local model = _G[ownerType]
                 local byId = {}
                 if model then
-                    local ids = collectRelationValues(group, function(inst)
+                    local ids = pluckAttributes(group, function(inst)
                         return inst.attributes[relation.ownerIdKey]
                     end)
                     if #ids > 0 then
