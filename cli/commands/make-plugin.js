@@ -2,6 +2,9 @@ const inquirer = require('inquirer');
 const fs = require('fs-extra');
 const path = require('path');
 const chalk = require('chalk');
+const { buildMigrationTimestamp, registerMigration } = require('../utils');
+const makeWebAsset = require('./make-web-asset');
+const generateClientLayout = require('./client-layout');
 
 async function makePlugin(name) {
   console.log(chalk.blue('\n🔌 Obelisk Plugin Generator\n'));
@@ -60,22 +63,27 @@ async function makePlugin(name) {
         { name: 'Keybinds', value: 'keybinds' },
         { name: 'Commands', value: 'commands' },
         { name: 'Vue UI Page', value: 'vue', checked: true },
+        { name: 'Client Actions', value: 'clientActions' },
+        { name: 'Client Commands', value: 'clientCommands' },
+        { name: 'Client Events', value: 'clientEvents' },
+        { name: 'Client NUI Callbacks', value: 'clientNui' },
+        { name: 'Client Services', value: 'clientServices' },
+        { name: 'Client Main', value: 'clientMain', checked: true },
         { name: 'API Endpoints', value: 'api' }
       ]
     }
   ]);
+
+  if (details.features.includes('vue')) {
+    makeWebAsset.assertTargetName(pluginName);
+  }
   
   console.log(chalk.cyan(`\n📦 Creating plugin: ${pluginName}...\n`));
   
   // Create plugin directory structure
   await fs.ensureDir(pluginDir);
   await fs.ensureDir(path.join(pluginDir, 'server'));
-  await fs.ensureDir(path.join(pluginDir, 'client'));
   await fs.ensureDir(path.join(pluginDir, 'shared'));
-  
-  if (details.features.includes('vue')) {
-    await fs.ensureDir(path.join(pluginDir, 'web'));
-  }
   
   // Create config file
   const configContent = `Config = {}
@@ -109,14 +117,23 @@ return Config
   }
   
   if (details.features.includes('vue')) {
-    await generatePluginVue(pluginDir, pluginName);
+    await generatePluginVue(pluginName);
   }
   
   // Create main server file
-  await generatePluginServer(pluginDir, pluginName, details.features);
+  await generatePluginServer(pluginDir, pluginName);
   
-  // Create main client file
-  await generatePluginClient(pluginDir, pluginName, details.features);
+  await generateClientLayout(pluginDir, pluginName, details.features, {
+    namespace: 'plugin',
+    clientMainContent: `--- ${pluginName} Plugin - Client Main
+print('[${pluginName}] Client loading...')
+
+-- Initialize client-side logic
+Citizen.CreateThread(function()
+    print('[${pluginName}] Client loaded successfully!')
+end)
+`,
+  });
   
   // Create README
   const readmeContent = `# ${pluginName} Plugin
@@ -133,6 +150,9 @@ ${details.features.map(f => `- ${f}`).join('\n')}
 ## Installation
 This plugin loads as part of the \`core\` resource. Place it in the \`plugins/\` directory and restart \`core\` (or the whole server) to pick it up.
 
+## Client and web files
+Selected client Lua files live under \`client/\`; the framework recursively loads them before client bootstrap. Vue pages use the shared framework web build and are registered by generated fragments under \`web/routes/\` or arrays in \`web/routes.js\`. Global overlays use generated fragments under \`web/globalElements/\` or arrays in \`web/globalElements.js\`. Add components, stores, and composables under \`web/components/\`, \`web/stores/\`, and \`web/composables/\`. No plugin-local web package is needed.
+
 ## Configuration
 Edit \`shared/config.lua\` to configure the plugin.
 
@@ -148,9 +168,6 @@ Add usage instructions here.
   console.log(chalk.green(`\n✓ Plugin ${pluginName} created successfully!`));
   console.log(chalk.gray(`\n  Location: ${pluginDir}`));
 
-  if (details.features.includes('vue')) {
-    console.log(chalk.yellow(`  Note: Run 'npm install' in the web/ directory to set up Vue`));
-  }
   console.log(chalk.yellow(`  Run \`obelisk registry:generate\` before starting the server so core picks it up.\n`));
 }
 
@@ -166,35 +183,6 @@ async function getFrameworkMajor() {
     return match ? Number(match[1]) : null;
   }
   return null;
-}
-
-function buildMigrationTimestamp() {
-  const now = new Date();
-  const year = now.getFullYear();
-  const month = String(now.getMonth() + 1).padStart(2, '0');
-  const day = String(now.getDate()).padStart(2, '0');
-  const hours = String(now.getHours()).padStart(2, '0');
-  const minutes = String(now.getMinutes()).padStart(2, '0');
-  const seconds = String(now.getSeconds()).padStart(2, '0');
-  return `${year}_${month}_${day}_${hours}${minutes}${seconds}`;
-}
-
-async function registerMigration(migrationsJsonPath, migrationName) {
-  let migrationsData = { migrations: [] };
-
-  if (await fs.pathExists(migrationsJsonPath)) {
-    migrationsData = await fs.readJson(migrationsJsonPath);
-  }
-
-  if (!migrationsData.migrations) {
-    migrationsData.migrations = [];
-  }
-
-  if (!migrationsData.migrations.includes(migrationName)) {
-    migrationsData.migrations.push(migrationName);
-  }
-
-  await fs.writeJson(migrationsJsonPath, migrationsData, { spaces: 2 });
 }
 
 async function generatePluginMigration(pluginDir, pluginName) {
@@ -231,12 +219,14 @@ async function generatePluginActions(pluginDir, pluginName) {
   await fs.ensureDir(path.join(pluginDir, 'server', 'actions'));
   
   const actionContent = `-- Example action for ${pluginName}
-return function(source, data)
-    print('[${pluginName}] Example action triggered by player ' .. source)
+ActionService.register('plugin_${pluginName.toLowerCase()}_example', function(player, data)
+    if not player or type(player.getSource) ~= 'function' then return false, 'Player not found' end
+    local source = player:getSource()
+    print('[${pluginName}] Example action triggered by player ' .. tostring(source))
     
     -- Add your action logic here
-    NotificationService.success(source, '${pluginName}', 'Action executed successfully!')
-end
+    return true
+end, { label = 'Example' })
 `;
   
   await fs.writeFile(path.join(pluginDir, 'server', 'actions', 'ExampleAction.lua'), actionContent);
@@ -247,9 +237,7 @@ async function generatePluginCommands(pluginDir, pluginName) {
   await fs.ensureDir(path.join(pluginDir, 'server', 'commands'));
   
   const commandContent = `-- Example command for ${pluginName}
-RegisterCommand('${pluginName.toLowerCase()}', function(source, args, rawCommand)
-    local player = source
-    
+Obelisk.registerCommand('${pluginName.toLowerCase()}', function(player, args, rawCommand)
     -- Add your command logic here
     NotificationService.info(player, '${pluginName}', 'Command executed!')
 end, false)
@@ -259,57 +247,17 @@ end, false)
   console.log(chalk.gray(`  ✓ Created example command`));
 }
 
-async function generatePluginVue(pluginDir, pluginName) {
-  const webDir = path.join(pluginDir, 'web');
-  
-  // Create basic Vue structure
-  await fs.ensureDir(path.join(webDir, 'src', 'components'));
-  await fs.ensureDir(path.join(webDir, 'public'));
-  
-  // package.json
-  const packageJson = {
-    name: pluginName.toLowerCase(),
-    version: '1.0.0',
-    private: true,
-    scripts: {
-      dev: 'vite',
-      build: 'vite build'
-    },
-    dependencies: {
-      vue: '^3.5.22'
-    },
-    devDependencies: {
-      '@vitejs/plugin-vue': '^6.0.1',
-      'vite': '^7.1.7',
-      'tailwindcss': '^3.4.18',
-      'autoprefixer': '^10.4.21',
-      'postcss': '^8.5.6'
-    }
-  };
-  
-  await fs.writeJSON(path.join(webDir, 'package.json'), packageJson, { spaces: 2 });
-  
-  // Vue component
-  const componentContent = `<template>
-  <div class="p-4">
-    <h1 class="text-2xl font-bold text-white">${pluginName}</h1>
-    <p class="text-gray-400 mt-2">Welcome to ${pluginName} plugin</p>
-  </div>
-</template>
-
-<script setup>
-import { ref } from 'vue'
-
-// Add your component logic here
-</script>
-`;
-  
-  await fs.writeFile(path.join(webDir, 'src', 'components', `${pluginName}.vue`), componentContent);
-  
-  console.log(chalk.gray(`  ✓ Created Vue UI structure`));
+async function generatePluginVue(pluginName) {
+  await makeWebAsset.createWebAsset({
+    kind: 'page',
+    name: pluginName,
+    targetType: 'plugin',
+    targetName: pluginName,
+    root: process.cwd(),
+  });
 }
 
-async function generatePluginServer(pluginDir, pluginName, features) {
+async function generatePluginServer(pluginDir, pluginName) {
   await fs.ensureDir(path.join(pluginDir, 'server'));
   
   const serverContent = `--- ${pluginName} Plugin - Server Main
@@ -320,30 +268,10 @@ Citizen.CreateThread(function()
     print('[${pluginName}] Loaded successfully!')
 end)
 
--- Register actions
-${features.includes('actions') ? `ActionService.register('${pluginName.toLowerCase()}_example', function(source, data)
-    print('[${pluginName}] Action triggered')
-end)` : ''}
 `;
   
   await fs.writeFile(path.join(pluginDir, 'server', 'main.lua'), serverContent);
   console.log(chalk.gray(`  ✓ Created server main file`));
-}
-
-async function generatePluginClient(pluginDir, pluginName, features) {
-  await fs.ensureDir(path.join(pluginDir, 'client'));
-  
-  const clientContent = `--- ${pluginName} Plugin - Client Main
-print('[${pluginName}] Client loading...')
-
--- Initialize client-side logic
-Citizen.CreateThread(function()
-    print('[${pluginName}] Client loaded successfully!')
-end)
-`;
-  
-  await fs.writeFile(path.join(pluginDir, 'client', 'main.lua'), clientContent);
-  console.log(chalk.gray(`  ✓ Created client main file`));
 }
 
 module.exports = makePlugin;

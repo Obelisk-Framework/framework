@@ -161,7 +161,12 @@ function Relation:firstAsync(callback) return Database.runAsync(function() retur
 function Relation:count()
     local query = relationQuery(self)
     if not query then return 0 end
-    return copyQueryBuilder(query):count()
+    local countQuery = copyQueryBuilder(query)
+    countQuery.orderByList = {}
+    countQuery.limitValue = nil
+    countQuery.offsetValue = nil
+    countQuery.withPaths = {}
+    return countQuery:count()
 end
 function Relation:countAsync(callback) return Database.runAsync(function() return self:count() end, callback) end
 function Relation:exists() return self:first() ~= nil end
@@ -355,17 +360,15 @@ local function pluckAttributes(instances, getValue)
     local values = {}
     for _, inst in ipairs(instances) do
         local value = getValue(inst)
-        if value ~= nil then
+        if value ~= nil and value ~= Database.NULL then
             table.insert(values, value)
         end
     end
     return values
 end
 
---- Normalize relationship IDs returned by different SQL drivers. Some drivers
---- return integer columns as numbers while bound values may remain strings;
---- canonical decimal integers should still identify the same row. Leading-zero
---- strings stay distinct because databases may treat them as string keys.
+--- Normalize numeric IDs returned by SQL drivers while keeping string keys
+--- with leading zeros distinct from their numeric forms.
 local function relationIdentityKey(value)
     if type(value) == 'number' then
         return tostring(math.tointeger(value) or value)
@@ -435,19 +438,14 @@ local function eagerLoadMorphOneOrMany(segment, relation, related, instances, si
         end
     else
         local byOwnerId = {}
-        for _, inst in ipairs(instances) do
-            inst.relations[segment] = {}
-            inst.__loaded[segment] = true
-            local localValue = relationIdentityKey(inst.attributes[relation.localKey])
-            if localValue ~= nil then
-                byOwnerId[localValue] = inst
-            end
-        end
         for _, row in ipairs(rows) do
-            local owner = byOwnerId[relationIdentityKey(row.attributes[relation.ownerIdKey])]
-            if owner then
-                table.insert(owner.relations[segment], row)
-            end
+            local ownerKey = relationIdentityKey(row.attributes[relation.ownerIdKey])
+            byOwnerId[ownerKey] = byOwnerId[ownerKey] or {}
+            table.insert(byOwnerId[ownerKey], row)
+        end
+        for _, inst in ipairs(instances) do
+            inst.relations[segment] = byOwnerId[relationIdentityKey(inst.attributes[relation.localKey])] or {}
+            inst.__loaded[segment] = true
         end
     end
 end
@@ -497,13 +495,11 @@ local EAGER_LOAD_STRATEGIES = {
                 return inst.attributes[inst.primaryKey]
             end)
             -- Keep the pivot grouping key separate from related model attributes.
-            -- Selecting it under its column name can overwrite a real related
-            -- column with the same name and makes later model writes include it.
             local pivotFkColumn = relation.pivotTable .. '.' .. relation.foreignPivotKey
             local rows = #localIds > 0 and related:newQuery()
-                :selectRaw(QueryBuilder.quoteIdentifier(related.table .. '.*') .. ', ' ..
-                    QueryBuilder.quoteIdentifier(pivotFkColumn) .. ' AS ' ..
-                    QueryBuilder.quoteIdentifier(PIVOT_OWNER_KEY))
+                :selectRaw(QueryBuilder.quoteIdentifier(related.table .. '.*') .. ', '
+                    .. QueryBuilder.quoteIdentifier(pivotFkColumn) .. ' AS '
+                    .. QueryBuilder.quoteIdentifier(PIVOT_OWNER_KEY))
                 :join(relation.pivotTable,
                       related.table .. '.' .. related.primaryKey,
                       '=',
@@ -511,29 +507,13 @@ local EAGER_LOAD_STRATEGIES = {
                 :whereIn(pivotFkColumn, localIds)
                 :get() or {}
             local byOwner = {}
-            for _, inst in ipairs(instances) do
-                inst.relations[segment] = {}
-                inst.__loaded[segment] = true
-                local localId = inst.attributes[inst.primaryKey]
-                if localId ~= nil then
-                    byOwner[relationIdentityKey(localId)] = inst
-                end
-            end
-            -- Intern one shared model instance per unique related primary key.
-            -- Each joined pivot row otherwise produces its OWN distinct instance
-            -- even when it's the same related row shared by multiple owners
-            -- (e.g. one tag on two posts), which breaks the seenIds dedup in
-            -- eagerLoad's dot-path recursion below since it keys on primary
-            -- key expecting one shared object per row, like hasOne/hasMany/
-            -- belongsTo already provide via their byForeign/byOwner tables.
+            -- Reuse a hydrated related model when multiple pivot rows target it.
             local byRelatedId = {}
             for _, row in ipairs(rows) do
                 local ownerKey = relationIdentityKey(row.attributes[PIVOT_OWNER_KEY])
                 row.attributes[PIVOT_OWNER_KEY] = nil
                 row.original[PIVOT_OWNER_KEY] = nil
-
-                local owner = ownerKey and byOwner[ownerKey]
-                if owner then
+                if ownerKey ~= nil then
                     local relatedId = row.attributes[row.primaryKey]
                     local relatedKey = relationIdentityKey(relatedId)
                     local shared = byRelatedId[relatedKey]
@@ -541,8 +521,13 @@ local EAGER_LOAD_STRATEGIES = {
                         shared = row
                         byRelatedId[relatedKey] = shared
                     end
-                    table.insert(owner.relations[segment], shared)
+                    byOwner[ownerKey] = byOwner[ownerKey] or {}
+                    table.insert(byOwner[ownerKey], shared)
                 end
+            end
+            for _, inst in ipairs(instances) do
+                inst.relations[segment] = byOwner[relationIdentityKey(inst.attributes[inst.primaryKey])] or {}
+                inst.__loaded[segment] = true
             end
         end,
     },
@@ -589,7 +574,7 @@ local EAGER_LOAD_STRATEGIES = {
                 end
                 for _, inst in ipairs(group) do
                     local ownerId = inst.attributes[relation.ownerIdKey]
-                    inst.relations[segment] = model and ownerId ~= nil
+                    inst.relations[segment] = model and ownerId ~= nil and ownerId ~= Database.NULL
                         and byId[relationIdentityKey(ownerId)] or nil
                     inst.__loaded[segment] = true
                 end
@@ -608,12 +593,9 @@ function BaseModel:eagerLoad(instances, path)
         return
     end
 
-    -- self.__relationDefs, not instances[1][segment] -- reading it off an
-    -- instance would re-enter the lazy-relation __index hook for `segment`
-    -- and recurse; the class's registry is unaffected by instance state.
-    local relation = (self.__relationDefs[segment] or self[segment])(instances[1])
-    assertUnconstrainedRelation(relation, segment)
-    relation.name = segment
+    -- Resolve through the validated descriptor accessor so :load() and :with()
+    -- reject relation definitions that already contain query constraints.
+    local relation = self:relation(segment)
     local related = relation.relatedModel
 
     local strategy = EAGER_LOAD_STRATEGIES[relation.type]
@@ -630,18 +612,14 @@ function BaseModel:eagerLoad(instances, path)
 
     if rest ~= '' then
         local nextLevelInstances = {}
-        local seenIds = {}
+        local seenInstances = {}
         for _, inst in ipairs(instances) do
             local rel = inst.relations[segment]
             local relList = strategy.isList and rel or {rel}
             for _, relInst in ipairs(relList) do
-                if relInst then
-                    local id = relInst.attributes[relInst.primaryKey]
-                    local identity = relationIdentityKey(id)
-                    if not seenIds[identity] then
-                        seenIds[identity] = true
-                        table.insert(nextLevelInstances, relInst)
-                    end
+                if relInst and not seenInstances[relInst] then
+                    seenInstances[relInst] = true
+                    table.insert(nextLevelInstances, relInst)
                 end
             end
         end
@@ -652,6 +630,61 @@ function BaseModel:eagerLoad(instances, path)
             related:eagerLoad(nextLevelInstances, rest)
         end
     end
+end
+
+--- Attach a many-to-many relationship
+--- @param relationName string
+--- @param id any
+--- @param pivotData table Optional pivot attributes
+--- @param callback function
+function BaseModel:attach(relationName, id, pivotData, callback)
+    -- getmetatable(self).__relationDefs, not self[relationName] -- an
+    -- instance property lookup for relationName would re-enter the lazy-
+    -- relation __index hook and recurse; the class registry is unaffected.
+    local class = getmetatable(self)
+    local relation = (class.__relationDefs[relationName] or class[relationName])(self)
+
+    if relation.type ~= 'belongsToMany' then
+        error('attach() only works with belongsToMany relationships')
+    end
+
+    local data = {
+        [relation.foreignPivotKey] = self.attributes[self.primaryKey],
+        [relation.relatedPivotKey] = id
+    }
+
+    if pivotData then
+        for k, v in pairs(pivotData) do
+            data[k] = v
+        end
+    end
+
+    QueryBuilder.new(relation.pivotTable):insertAsync(data, callback)
+end
+
+--- Detach a many-to-many relationship
+--- @param relationName string
+--- @param id any Optional, detaches all if nil
+--- @param callback function
+function BaseModel:detach(relationName, id, callback)
+    -- getmetatable(self).__relationDefs, not self[relationName] -- an
+    -- instance property lookup for relationName would re-enter the lazy-
+    -- relation __index hook and recurse; the class registry is unaffected.
+    local class = getmetatable(self)
+    local relation = (class.__relationDefs[relationName] or class[relationName])(self)
+
+    if relation.type ~= 'belongsToMany' then
+        error('detach() only works with belongsToMany relationships')
+    end
+
+    local query = QueryBuilder.new(relation.pivotTable)
+        :where(relation.foreignPivotKey, self.attributes[self.primaryKey])
+
+    if id then
+        query:where(relation.relatedPivotKey, id)
+    end
+
+    query:deleteAsync(callback)
 end
 
 local function validRelationshipId(id)
@@ -803,10 +836,11 @@ local function performDetach(prepared)
             query:whereIn(relation.relatedPivotKey, ids)
         end
     end
+    local inTransaction = Database.inTransaction()
     local affectedRows, status = query:delete()
-    if status == 'deferred' then
+    if inTransaction then
         Database.afterCommit(function() relation:invalidate() end)
-    else
+    elseif affectedRows ~= nil then
         relation:invalidate()
     end
     return affectedRows, status

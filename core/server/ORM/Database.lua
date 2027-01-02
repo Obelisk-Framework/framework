@@ -32,10 +32,32 @@ local function currentTransaction()
     return activeTransactions[coroutine.running()]
 end
 
---- Whether this coroutine is currently building a Database.transaction batch.
---- Writes made inside the callback are deferred until its callback returns.
+--- Whether this coroutine is currently running a Database.transaction.
 function Database.inTransaction()
     return currentTransaction() ~= nil
+end
+
+local function safeString(value)
+    local ok, result = pcall(tostring, value)
+    if ok then return result end
+    return '<unprintable error>'
+end
+
+local function failCurrentTransaction(context, reason)
+    if context then
+        context.abortReason = context.abortReason or safeString(reason)
+    end
+end
+
+--- Mark the current transaction for rollback when a guarded operation fails.
+--- Used by ORM instance methods that reject unsafe state changes.
+function Database.abortCurrentTransaction(reason)
+    failCurrentTransaction(currentTransaction(), reason)
+end
+
+local function transactionError(message, level)
+    failCurrentTransaction(currentTransaction(), message)
+    error(message, level or 2)
 end
 
 --- Run a callback only after the current transaction commits successfully.
@@ -46,7 +68,7 @@ function Database.afterCommit(callback)
         error('[Database] afterCommit requires an active Database.transaction.', 2)
     end
     if type(callback) ~= 'function' then
-        error('[Database] afterCommit requires a function.', 2)
+        transactionError('[Database] afterCommit requires a function.', 2)
     end
     table.insert(context.afterCommit, callback)
 end
@@ -55,7 +77,7 @@ local function runAfterCommit(context)
     for _, callback in ipairs(context.afterCommit) do
         local ok, err = pcall(callback)
         if not ok then
-            print('[Database] After-commit callback failed: ' .. tostring(err))
+            print('[Database] After-commit callback failed: ' .. safeString(err))
         end
     end
 end
@@ -69,20 +91,34 @@ Database.dialect = Dialects.resolve('mysql')
 --- MySQL connector resources, in order of preference.
 local CONNECTORS = { 'oblsk_connector', 'oxmysql', 'ghmattimysql', 'mysql-async' }
 
---- Parse MySQL connection string
+local function percentDecode(value)
+    return (value:gsub('%%(%x%x)', function(hex)
+        return string.char(tonumber(hex, 16))
+    end))
+end
+
+--- Parse a MySQL/Postgres connection string
 --- Format: mysql://user:password@host:port/database
 --- @param connectionString string
 --- @return table config
 function Database.parseConnectionString(connectionString)
     local config = {}
 
-    local scheme, userPass, hostPath = connectionString:match('^(%a+)://([^@]+)@(.+)$')
-    if scheme then
+    local scheme, remainder = connectionString:match('^([%a][%w+%.%-]*)://(.+)$')
+    local userPass, hostPath
+    if remainder then
+        userPass, hostPath = remainder:match('^([^@]+)@(.+)$')
+    end
+    if scheme and userPass and hostPath then
         config.driver = (scheme == 'postgres' or scheme == 'postgresql') and 'postgres' or 'mysql'
     end
 
     if userPass then
-        config.user, config.password = userPass:match('([^:]+):(.+)')
+        local user, password = userPass:match('^([^:]+):(.*)$')
+        if user then
+            config.user = percentDecode(user)
+            config.password = percentDecode(password)
+        end
     end
 
     if hostPath then
@@ -144,7 +180,7 @@ function Database.init()
             -- (e.g. core generates Postgres SQL while the connector's sidecar
             -- stays on a MySQL pool). So db_driver is the ONLY source of truth
             -- for Database.config.driver, matching the connector exactly.
-            if k ~= 'driver' and v and v ~= '' then
+            if k ~= 'driver' and (k == 'password' or (v and v ~= '')) then
                 Database.config[k] = v
             end
         end
@@ -240,7 +276,7 @@ end
 --- @param callback function|nil Receives the operation's result
 function Database.runAsync(operation, callback)
     if currentTransaction() then
-        error('[Database] Asynchronous operations are not supported inside Database.transaction.', 2)
+        transactionError('[Database] Asynchronous operations are not supported inside Database.transaction.', 2)
     end
     Citizen.CreateThread(function()
         local result = operation()
@@ -263,9 +299,6 @@ end
 --- @param params table Parameters
 --- @return number insertId
 function Database.insert(query, params)
-    if currentTransaction() then
-        error('[Database] INSERT is not supported inside Database.transaction; stage a raw statement with tx:add if no insert id is needed.', 2)
-    end
     params = params or {}
     local result = Database.executeQuery(query, params)
     return result and result.insertId or 0
@@ -283,25 +316,30 @@ end
 --- @param query string SQL query
 --- @param params table Parameters
 --- @param options table|nil Transaction options, including expectedAffectedRows
---- @return number|nil affectedRows; nil, 'deferred' inside Database.transaction
---- @return string|nil 'deferred' when the write is staged
+--- @return number|nil affectedRows, nil while a batch transaction is deferred
+--- @return string|nil 'deferred' when the write is queued for native batch commit
 function Database.update(query, params, options)
     params = params or {}
 
     local context = currentTransaction()
-    if context then
-        local capturedParams = {}
-        for i = 1, #params do capturedParams[i] = params[i] end
-        context.tx:add(query, capturedParams, options)
+    if context and context.mode == 'batch' then
+        if context.abortReason then
+            error('[Database] Transaction is marked for rollback: ' .. context.abortReason, 2)
+        end
+        context.batch:add(query, params, options)
         return nil, 'deferred'
     end
-
-    if options and options.expectedAffectedRows ~= nil then
+    if not context and options and options.expectedAffectedRows ~= nil then
         error('[Database] expectedAffectedRows requires an active Database.transaction.', 2)
     end
 
     local result = Database.executeQuery(query, params)
-    return result and result.affectedRows or 0
+    local affectedRows = result and result.affectedRows or 0
+    if context and options and options.expectedAffectedRows ~= nil and affectedRows ~= options.expectedAffectedRows then
+        transactionError(('[Database] expected %s affected rows but got %s.'):format(
+            tostring(options.expectedAffectedRows), tostring(affectedRows)), 2)
+    end
+    return affectedRows
 end
 
 --- Update query async
@@ -316,8 +354,7 @@ end
 --- @param query string SQL query
 --- @param params table Parameters
 --- @param options table|nil Transaction options, including expectedAffectedRows
---- @return number|nil affectedRows; nil, 'deferred' inside Database.transaction
---- @return string|nil 'deferred' when the write is staged
+--- @return number affectedRows
 function Database.delete(query, params, options)
     return Database.update(query, params, options)
 end
@@ -383,6 +420,25 @@ function Database.executeQuery(query, params)
         print('[Database] SQL: ' .. query)
     end
 
+    local context = currentTransaction()
+    if context and context.abortReason then
+        error('[Database] Transaction is marked for rollback: ' .. context.abortReason, 2)
+    end
+
+    if context then
+        if context.mode == 'batch' then
+            transactionError('[Database] Reads and immediate inserts require connector session exports; use tx:add or query-builder update/delete.', 2)
+        end
+        local ok, result = pcall(function()
+            return context.connector:executeSync(query, params, context.id)
+        end)
+        if not ok then
+            failCurrentTransaction(context, result)
+            error(result, 2)
+        end
+        return result
+    end
+
     local connector = Database.connector
     if not connector then
         error('[Database] No MySQL connector available (Database.init must succeed first)', 2)
@@ -390,23 +446,16 @@ function Database.executeQuery(query, params)
 
     if connector == 'mysql-async' then
         return exports['mysql-async']:mysql_fetch_all_sync(Database.prepareQuery(query, params))
-    else
-        -- Built-in and configured custom connectors share the query contract.
-        local customConnector = exports[connector]
-        if not customConnector or not customConnector.executeSync then
-            error('[Database] Connector "' .. tostring(connector) .. '" does not export executeSync(query, params)', 2)
-        end
-        return customConnector:executeSync(query, params)
     end
+    return exports[connector]:executeSync(query, params)
 end
 
---- Create a transaction accumulator. Statements queued on it are executed
---- together by Database.transaction.
+--- Create a batch transaction accumulator for Database.commitTransaction().
 --- @return table tx
 function Database.newTransaction()
     local tx = { queries = {} }
 
-    --- Queue a raw statement.
+    --- Queue a raw statement for the batch transaction API.
     --- @param query string
     --- @param params table|nil
     --- @param options table|nil Optional transaction invariants
@@ -423,24 +472,31 @@ function Database.newTransaction()
     return tx
 end
 
---- Run a set of write statements atomically.
----
---- FiveM MySQL connectors pool connections, so issuing START TRANSACTION and
---- COMMIT as separate executeSync() calls can land on different connections and
---- would NOT be atomic. Statements are submitted together through the selected
---- connector's native transactionSync API. oxmysql, ghmattimysql, and a custom
---- db_connector support unguarded batches. Guarded statements are supported
---- only by oblsk_connector; other adapters reject them before dispatch. The
---- callback cannot branch on statement results.
+local function newSessionTransaction(context)
+    local tx = {}
+    function tx:add(query, params, options)
+        if currentTransaction() ~= context then
+            error('[Database] tx:add requires the active Database.transaction callback.', 2)
+        end
+        Database.update(query, params or {}, options)
+        return self
+    end
+    return tx
+end
+
+--- Run a synchronous callback on a native connector transaction. Connectors
+--- with session exports support interactive reads and writes; batch-only
+--- connectors support tx:add and queued query-builder updates/deletes.
 ---
 --- Usage:
----   Database.transaction(function(tx)
----     tx:add('UPDATE accounts SET balance = balance - ? WHERE id = ?', {100, 1})
----     tx:add('UPDATE accounts SET balance = balance + ? WHERE id = ?', {100, 2})
+---   Database.transaction(function()
+---     local account = Account:find(id)
+---     if account.balance < cost then return false end
+---     account:update({ balance = account.balance - cost })
 ---   end)
 ---
---- @param callback function Receives the transaction accumulator (tx)
---- @return boolean success True on commit (or when nothing was queued)
+--- @param callback function Receives the transaction handle (tx)
+--- @return boolean success
 --- @return 'committed'|'rolled_back'|'not_started'|'unsupported' outcome (unknown outcomes throw)
 function Database.transaction(callback)
     if type(callback) ~= 'function' then
@@ -454,41 +510,116 @@ function Database.transaction(callback)
         return false, 'not_started'
     end
 
-    local tx = Database.newTransaction()
-    local context = { tx = tx, afterCommit = {} }
+    local resName = Database.connector
+    if not resName then
+        return false, 'unsupported'
+    end
+
+    local connectorLookupOk, connector = pcall(function()
+        return exports[resName]
+    end)
+    if not connectorLookupOk or not connector then
+        return false, 'unsupported'
+    end
+
+    local beginTransactionSync, finishTransactionSync, executeSync
+    if resName == 'oblsk_connector' then
+        local sessionLookupOk
+        sessionLookupOk, beginTransactionSync, finishTransactionSync, executeSync = pcall(function()
+            return connector.beginTransactionSync, connector.finishTransactionSync, connector.executeSync
+        end)
+        if not sessionLookupOk then
+            beginTransactionSync, finishTransactionSync, executeSync = nil, nil, nil
+        end
+    end
+
+    local context
+    local hasSession = type(beginTransactionSync) == 'function'
+        and type(finishTransactionSync) == 'function' and type(executeSync) == 'function'
+    if hasSession then
+        local beginOk, id, beginOutcome = pcall(function()
+            return beginTransactionSync(connector)
+        end)
+        if not beginOk then
+            error('[Database] Transaction start outcome unknown; callback was not run: ' .. safeString(id), 2)
+        end
+        if id == nil and beginOutcome == 'not_started' then
+            return false, 'not_started'
+        end
+        if type(id) ~= 'string' or id == '' then
+            error('[Database] Transaction start outcome unknown; connector returned no usable session id.', 2)
+        end
+
+        context = {
+            mode = 'session',
+            connector = connector,
+            id = id,
+            afterCommit = {},
+        }
+    else
+        local batchLookupOk, transactionSync = pcall(function()
+            return connector.transactionSync
+        end)
+        if not batchLookupOk or type(transactionSync) ~= 'function' then
+            return false, 'unsupported'
+        end
+
+        context = { mode = 'batch', afterCommit = {}, batch = Database.newTransaction() }
+        context.queries = context.batch.queries
+    end
+
+    context.tx = newSessionTransaction(context)
     activeTransactions[key] = context
-
-    -- If the callback errors, nothing is committed (rollback-before-commit).
-    local ok, callbackResult = pcall(callback, tx)
+    local callbackOk, callbackResult = pcall(callback, context.tx)
     activeTransactions[key] = nil
-    if not ok then
-        print('[Database] Transaction aborted before commit: ' .. tostring(callbackResult))
-        return false, 'not_started'
-    end
-    if context.abortReason then
-        print('[Database] Transaction aborted before commit: ' .. context.abortReason)
-        return false, 'not_started'
-    end
-    if callbackResult == false then
-        return false, 'not_started'
+
+    local shouldCommit = callbackOk and not context.abortReason and callbackResult ~= false
+    if not callbackOk then
+        failCurrentTransaction(context, callbackResult)
+        print('[Database] Transaction aborted: ' .. safeString(callbackResult))
+    elseif context.abortReason then
+        print('[Database] Transaction aborted: ' .. context.abortReason)
     end
 
-    if #tx.queries == 0 then
+    if context.mode == 'session' then
+        local finishOk, finished, outcome = pcall(function()
+            return finishTransactionSync(connector, context.id, shouldCommit)
+        end)
+        if not finishOk then
+            error('[Database] Transaction outcome unknown; do not retry automatically: ' .. safeString(finished), 2)
+        end
+
+        if shouldCommit and finished == true and outcome == 'committed' then
+            runAfterCommit(context)
+            return true, 'committed'
+        end
+        if finished == false and outcome == 'rolled_back' then
+            return false, 'rolled_back'
+        end
+        error('[Database] Transaction outcome unknown; do not retry automatically.', 2)
+    end
+
+    if not shouldCommit then
+        return false, 'not_started'
+    end
+    if #context.queries == 0 then
         runAfterCommit(context)
         return true, 'committed'
     end
 
-    local committed, outcome = Database.commitTransaction(tx.queries)
-    if committed then
+    local committed, outcome = Database.commitTransaction(context.queries)
+    if committed and outcome == 'committed' then
         runAfterCommit(context)
+        return true, 'committed'
     end
-    return committed, outcome
+    return false, outcome
 end
 
 --- Commit a list of { query, params } statements atomically.
 --- A native connector transaction is mandatory. Once invoked, statements are
 --- never replayed: a transport or commit-phase error has an unknown outcome.
---- @param queries table Array of { query = string, params = table }
+--- Each statement may include expectedAffectedRows; only oblsk_connector enforces it.
+--- @param queries table Array of { query = string, params = table, expectedAffectedRows = integer|nil }
 --- @return boolean success
 --- @return 'committed'|'rolled_back'|'not_started'|'unsupported' outcome (unknown outcomes throw)
 function Database.commitTransaction(queries)
@@ -518,12 +649,8 @@ function Database.commitTransaction(queries)
         local resolved = exports[resName]
         return resolved, resolved and resolved.transactionSync or nil
     end)
-    if not lookupOk then
-        print('[Database] Transaction could not start: ' .. tostring(connector))
-        return false, 'not_started'
-    end
-    if not transactionSync then
-        print('[Database] Transaction rejected: connector "' .. tostring(resName) .. '" has no native atomic transaction API.')
+    if not lookupOk or type(transactionSync) ~= 'function' then
+        print('[Database] Transaction rejected: connector "' .. tostring(resName) .. '" has no usable transactionSync export.')
         return false, 'unsupported'
     end
 
@@ -545,7 +672,7 @@ function Database.commitTransaction(queries)
         return transactionSync(connector, batch)
     end)
     if not invoked then
-        error('[Database] Native transaction outcome unknown; do not retry automatically: ' .. tostring(result), 2)
+        error('[Database] Native transaction outcome unknown; do not retry automatically: ' .. safeString(result), 2)
     end
     if result == true then
         if outcome == nil or outcome == 'committed' then
