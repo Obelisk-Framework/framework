@@ -1,21 +1,28 @@
 import { createRouter, createWebHistory } from 'vue-router';
 import coreRoutes from './coreRoutes';
 
-const pluginRouteModules = import.meta.glob(
-  ['../../../modules/*/web/routes.js', '../../../plugins/*/web/routes.js'],
+// Contributors may keep a hand-authored routes.js array and add generated
+// pages as independent fragments without rewriting that registry.
+const contributedRouteModules = import.meta.glob(
+  [
+    '../../../modules/*/web/routes.js',
+    '../../../modules/*/web/routes/**/*.js',
+    '../../../plugins/*/web/routes.js',
+    '../../../plugins/*/web/routes/**/*.js',
+  ],
   { eager: true }
 );
 
-let pluginRoutes = [];
-for (const mod of Object.values(pluginRouteModules)) {
+const contributedRoutes = [];
+for (const mod of Object.values(contributedRouteModules)) {
   if (Array.isArray(mod.default)) {
-    pluginRoutes.push(...mod.default);
+    contributedRoutes.push(...mod.default);
   }
 }
 
 const routes = [
   ...coreRoutes,
-  ...pluginRoutes
+  ...contributedRoutes
 ];
 
 const router = createRouter({

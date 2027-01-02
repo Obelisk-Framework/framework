@@ -9,11 +9,12 @@ dofile(ROOT .. '/core/server/ORM/Dialects/Init.lua')
 dofile(ROOT .. '/core/server/ORM/Dialects/MySQL.lua')
 dofile(ROOT .. '/core/server/ORM/Dialects/Postgres.lua')
 dofile(ROOT .. '/core/server/ORM/Database.lua')
+dofile(ROOT .. '/core/server/ORM/Collection.lua')
 dofile(ROOT .. '/core/server/ORM/QueryBuilder.lua')
 dofile(ROOT .. '/core/server/ORM/BaseModel.lua')
+dofile(ROOT .. '/core/server/Services/PolicyService.lua')
 dofile(ROOT .. '/core/server/Models/ActionPolicy.lua')
 dofile(ROOT .. '/core/server/Models/InteractionPolicy.lua')
-dofile(ROOT .. '/core/server/Services/PolicyService.lua')
 
 local makeFakeQueryBuilderModule = dofile(scriptDir .. 'support/fake_query_builder.lua')
 
@@ -159,12 +160,15 @@ end)
 
 test('check: allows by default when no policies are attached', function()
     withFakeDb(function()
-        local called, allowed = false, nil
-        PolicyService.check({ getSource = function() return 1 end }, 'action', 'refill_shops', function(ok)
-            called, allowed = true, ok
+        local callbackCalls, allowed = 0, nil
+        local returnedAllowed, returnedReason = PolicyService.check({ getSource = function() return 1 end }, 'action', 'refill_shops', function(ok)
+            callbackCalls = callbackCalls + 1
+            allowed = ok
         end)
-        truthy(called)
+        eq(callbackCalls, 1)
         eq(allowed, true)
+        eq(returnedAllowed, true)
+        eq(returnedReason, nil)
     end)
 end)
 
@@ -174,15 +178,17 @@ test('check: denies when an attached policy validator returns false', function()
         PolicyService.attach('action', 'refill_shops', 'always_deny', {})
 
         local allowed, reason
-        PolicyService.check({ getSource = function() return 1 end }, 'action', 'refill_shops', function(ok, r)
+        local returnedAllowed, returnedReason = PolicyService.check({ getSource = function() return 1 end }, 'action', 'refill_shops', function(ok, r)
             allowed, reason = ok, r
         end)
         eq(allowed, false)
         eq(reason, 'nope')
+        eq(returnedAllowed, allowed)
+        eq(returnedReason, reason)
     end)
 end)
 
-test('checkSync: recheck skips only cooldown and still runs access policies', function()
+test('check: access-only skips cooldown while full checks still enforce it', function()
     withFakeDb(function()
         local accessCalls, cooldownCalls = 0, 0
         PolicyService.register('access', function()
@@ -196,21 +202,33 @@ test('checkSync: recheck skips only cooldown and still runs access policies', fu
         PolicyService.attach('action', 'shop:open', 'access', {})
         PolicyService.attach('action', 'shop:open', 'cooldown', {})
 
-        local allowed, reason = PolicyService.checkSync({ getSource = function() return 1 end }, 'action', 'shop:open', true)
+        local player = { getSource = function() return 1 end }
+        local allowed, reason = PolicyService.check(player, 'action', 'shop:open', nil, { accessOnly = true })
         eq(allowed, true)
         eq(reason, nil)
         eq(accessCalls, 1)
         eq(cooldownCalls, 0)
 
-        allowed, reason = PolicyService.checkSync({ getSource = function() return 1 end }, 'action', 'shop:open')
+        allowed, reason = PolicyService.check(player, 'action', 'shop:open')
         eq(allowed, false)
         eq(reason, 'cooldown active')
         eq(accessCalls, 2)
         eq(cooldownCalls, 1)
+
+        local callbackCalls = 0
+        allowed, reason = PolicyService.check(player, 'action', 'shop:open', function(ok, denialReason)
+            callbackCalls = callbackCalls + 1
+            allowed, reason = ok, denialReason
+        end)
+        eq(allowed, false)
+        eq(reason, 'cooldown active')
+        eq(callbackCalls, 1)
+        eq(accessCalls, 3)
+        eq(cooldownCalls, 2)
     end)
 end)
 
-test('check and checkSync: translate policy defaults and preserve custom reasons', function()
+test('check: translates policy defaults and preserves custom reasons in both modes', function()
     local scenarios = {
         {
             name = 'policy denial',
@@ -229,25 +247,27 @@ test('check and checkSync: translate policy defaults and preserve custom reasons
         },
     }
 
-    for _, method in ipairs({ 'check', 'checkSync' }) do
+    for _, mode in ipairs({
+        { name = 'full', options = nil },
+        { name = 'access-only', options = { accessOnly = true } },
+    }) do
         for _, scenario in ipairs(scenarios) do
             local actualAllowed, actualReason
             withFakeDb(function()
                 PolicyService.register('test_denial', scenario.validator)
                 PolicyService.attach('action', 'test_denial', 'test_denial', {})
                 local player = translatedPlayer('de')
-
-                if method == 'check' then
-                    PolicyService.check(player, 'action', 'test_denial', function(allowed, reason)
-                        actualAllowed, actualReason = allowed, reason
-                    end)
-                else
-                    actualAllowed, actualReason = PolicyService.checkSync(player, 'action', 'test_denial')
-                end
+                local callbackCalls = 0
+                actualAllowed, actualReason = PolicyService.check(player, 'action', 'test_denial', function(allowed, reason)
+                    callbackCalls = callbackCalls + 1
+                    eq(allowed, false)
+                    eq(reason, scenario.expected)
+                end, mode.options)
+                eq(callbackCalls, 1, 'callback is called exactly once')
             end)
 
-            eq(actualAllowed, false, method .. ' ' .. scenario.name .. ' denied')
-            eq(actualReason, scenario.expected, method .. ' ' .. scenario.name .. ' reason')
+            eq(actualAllowed, false, mode.name .. ' ' .. scenario.name .. ' denied')
+            eq(actualReason, scenario.expected, mode.name .. ' ' .. scenario.name .. ' reason')
         end
     end
 end)

@@ -8,8 +8,8 @@ PolicyService.registry = {}
 --- type selects which model/column pair to query, so it must never be
 --- caller-controlled beyond this allowlist.
 local RESOURCE_MODELS = {
-    action = { model = ActionPolicy, idColumn = 'action_id' },
-    interaction = { model = InteractionPolicy, idColumn = 'interaction_id' },
+    action = { model = 'ActionPolicy', idColumn = 'action_id' },
+    interaction = { model = 'InteractionPolicy', idColumn = 'interaction_id' },
 }
 
 --- Resolve the pivot model and id column for a resource type, rejecting
@@ -22,7 +22,7 @@ local function resolveResourceModel(resourceType)
     if not entry then
         error('PolicyService: invalid resource type "' .. tostring(resourceType) .. '"', 2)
     end
-    return entry.model, entry.idColumn
+    return _G[entry.model], entry.idColumn
 end
 
 --- Register a policy validator
@@ -117,108 +117,48 @@ end
 --- @param player Player
 --- @param resourceType string
 --- @param resourceId any
---- @param callback function function(allowed, reason)
-function PolicyService.check(player, resourceType, resourceId, callback)
-    local policies = PolicyService.getPolicies(resourceType, resourceId)
-
-    -- No policies = allow by default
-    if #policies == 0 then
-        callback(true)
-        return
-    end
-
-    local index = 1
-
-    local function checkNext()
-        if index > #policies then
-            -- All policies passed
-            callback(true)
-            return
-        end
-
-        local attachment = policies[index]
-        index = index + 1
-
-        local policy = PolicyService.registry[attachment.policyId]
-
-        if not policy then
-            print('[PolicyService] Warning: Policy not found: ' .. attachment.policyId)
-            checkNext()
-            return
-        end
-
-        -- Execute policy validator
-        local success, allowed, reason = pcall(policy.validator, player, {
-            type = resourceType,
-            id = resourceId
-        }, attachment.config)
-
-        if not success then
-            print('[PolicyService] Error in policy ' .. attachment.policyId .. ': ' .. tostring(allowed))
-            callback(false, player and player:_('core.policy_check_failed') or 'Policy check failed')
-            return
-        end
-
-        if not allowed then
-            -- Policy failed - abort
-            local source = player and player:getSource() or 'system'
-            print('[PolicyService] Policy ' .. attachment.policyId .. ' denied access for player ' .. tostring(source))
-            callback(false, reason or (player and player:_('core.policy_denied')) or 'Access denied by policy')
-            return
-        end
-
-        -- Policy passed, check next
-        checkNext()
-    end
-
-    checkNext()
-end
-
---- Synchronous version of check (for use in sync contexts)
---- @param player Player
---- @param resourceType string
---- @param resourceId any
---- @param recheck boolean When true, skip only the cooldown policy. Use
----   this when revalidating access after the initial action has already
----   passed its cooldown check.
+--- @param callback function|nil function(allowed, reason)
+--- @param options table|nil set accessOnly=true to skip cooldown policies
 --- @return boolean allowed
---- @return string reason
-function PolicyService.checkSync(player, resourceType, resourceId, recheck)
+--- @return string|nil reason
+function PolicyService.check(player, resourceType, resourceId, callback, options)
     local policies = PolicyService.getPolicies(resourceType, resourceId)
-
-    if #policies == 0 then
-        return true
-    end
-
-    if recheck then
-        local checkedPolicies = {}
-        for _, attachment in ipairs(policies) do
-            if attachment.policyId ~= 'cooldown' then checkedPolicies[#checkedPolicies + 1] = attachment end
-        end
-        policies = checkedPolicies
-    end
+    local accessOnly = type(options) == 'table' and options.accessOnly == true
 
     for _, attachment in ipairs(policies) do
-        local policy = PolicyService.registry[attachment.policyId]
+        if not accessOnly or attachment.policyId ~= 'cooldown' then
+            local policy = PolicyService.registry[attachment.policyId]
 
-        if policy then
-            local success, allowed, reason = pcall(policy.validator, player, {
-                type = resourceType,
-                id = resourceId
-            }, attachment.config)
+            if policy then
+                local success, allowed, reason = pcall(policy.validator, player, {
+                    type = resourceType,
+                    id = resourceId
+                }, attachment.config)
 
-            if not success then
-                print('[PolicyService] Error in policy ' .. attachment.policyId .. ': ' .. tostring(allowed))
-                return false, player and player:_('core.policy_check_failed') or 'Policy check failed'
-            end
+                if not success then
+                    print('[PolicyService] Error in policy ' .. attachment.policyId .. ': ' .. tostring(allowed))
+                    reason = player and player:_('core.policy_check_failed') or 'Policy check failed'
+                    if callback then callback(false, reason) end
+                    return false, reason
+                end
 
-            if not allowed then
-                return false, reason or (player and player:_('core.policy_denied')) or 'Access denied by policy'
+                if not allowed then
+                    if not accessOnly then
+                        local source = player and player:getSource() or 'system'
+                        print('[PolicyService] Policy ' .. attachment.policyId .. ' denied access for player ' .. tostring(source))
+                    end
+                    reason = reason or (player and player:_('core.policy_denied')) or 'Access denied by policy'
+                    if callback then callback(false, reason) end
+                    return false, reason
+                end
+            elseif not accessOnly then
+                print('[PolicyService] Warning: Policy not found: ' .. attachment.policyId)
             end
         end
     end
 
-    return true
+    if callback then callback(true) end
+    return true, nil
 end
 
 return PolicyService

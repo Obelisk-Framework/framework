@@ -24,9 +24,11 @@ local function truthy(v, msg) if not v then error(msg or 'expected truthy', 2) e
 -- Builds a real multipart/form-data body: one "token" field, one "files[]" file field.
 local function buildMultipartBody(boundary, token, fileBytes)
     local parts = {}
-    parts[#parts+1] = '--' .. boundary .. '\r\n'
-    parts[#parts+1] = 'Content-Disposition: form-data; name="token"\r\n\r\n'
-    parts[#parts+1] = token .. '\r\n'
+    if token then
+        parts[#parts+1] = '--' .. boundary .. '\r\n'
+        parts[#parts+1] = 'Content-Disposition: form-data; name="token"\r\n\r\n'
+        parts[#parts+1] = token .. '\r\n'
+    end
     parts[#parts+1] = '--' .. boundary .. '\r\n'
     parts[#parts+1] = 'Content-Disposition: form-data; name="files[]"; filename="shot.jpg"\r\n'
     parts[#parts+1] = 'Content-Type: image/jpeg\r\n\r\n'
@@ -65,6 +67,20 @@ test('a valid token uploads the file and responds 200 with a url', function()
 
     eq(res.status, 200)
     truthy(res.body:find('/storage/phone%-photos/test1%.jpg'), 'response body should contain the stored url')
+end)
+
+test('a valid X-Storage-Token header uploads the file when no token form field is present', function()
+    local token = Storage.mintUploadToken('phone-photos/header-token.jpg', 'image/jpeg')
+    local boundary = 'HEADERBOUNDARY123'
+    local req = fakeRequest(buildMultipartBody(boundary, nil, 'fake-jpeg-bytes'), boundary)
+    req.headers['x-storage-token'] = token
+    local res = fakeResponse()
+
+    _registeredHttpHandler(req, res)
+
+    eq(res.status, 200)
+    truthy(res.body:find('/storage/phone%-photos/header%-token%.jpg'),
+        'response body should contain the stored url')
 end)
 
 test('an unknown token is rejected with 403', function()

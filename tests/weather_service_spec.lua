@@ -9,11 +9,12 @@ dofile(ROOT .. '/core/server/ORM/Dialects/Init.lua')
 dofile(ROOT .. '/core/server/ORM/Dialects/MySQL.lua')
 dofile(ROOT .. '/core/server/ORM/Dialects/Postgres.lua')
 dofile(ROOT .. '/core/server/ORM/Database.lua')
+dofile(ROOT .. '/core/server/ORM/Collection.lua')
 dofile(ROOT .. '/core/server/ORM/QueryBuilder.lua')
 dofile(ROOT .. '/core/server/ORM/BaseModel.lua')
 dofile(ROOT .. '/core/server/Models/WeatherForecast.lua')
 dofile(ROOT .. '/core/shared/Obelisk.lua')
-dofile(ROOT .. '/core/server/Config/WeatherConfig.lua')
+dofile(ROOT .. '/core/server/Config/WeatherConfig.lua.example')
 dofile(ROOT .. '/core/server/Services/WeatherService.lua')
 
 local makeFakeQueryBuilderModule = dofile(scriptDir .. 'support/fake_query_builder.lua')
@@ -26,6 +27,25 @@ local function eq(a, e, m)
     end
 end
 local function truthy(v, m) if not v then error(m or 'expected truthy', 2) end end
+
+test('WeatherConfigLoader: uses an override or the example fallback', function()
+    local loaderPath = ROOT .. '/core/server/Config/WeatherConfigLoader.lua'
+    local overridePath = 'core/server/Config/WeatherConfig.lua'
+    local examplePath = overridePath .. '.example'
+    local function loadConfig(availablePath, existing)
+        local env = {WeatherConfig = existing}
+        env.LoadConfigFile = function(path)
+            if path == availablePath or path == examplePath then env.WeatherConfig = {source = path}; return true end
+            return false
+        end
+        assert(loadfile(loaderPath, 't', env))()
+        return env.WeatherConfig
+    end
+    eq(loadConfig(overridePath).source, overridePath, 'local override should win')
+    eq(loadConfig(examplePath).source, examplePath, 'missing override should use the example')
+    local existing = {}
+    eq(loadConfig(nil, existing), existing, 'preloaded WeatherConfig should be preserved')
+end)
 
 test('getTemperature: summer month returns above base', function()
     local temp = WeatherService.getTemperature(7, 0)
