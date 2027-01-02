@@ -82,9 +82,10 @@ end
 --- @param player Player|nil
 --- @param actionId string
 --- @param data table|nil
+--- @param serverGuard function|nil Internal server-only guard run before action hooks and before dispatch.
 --- @return boolean ok
 --- @return string reason
-function ActionService.execute(player, actionId, data)
+function ActionService.execute(player, actionId, data, serverGuard)
     local action = ActionService.registry[actionId]
 
     if not action then
@@ -101,7 +102,25 @@ function ActionService.execute(player, actionId, data)
         pending:resolve(result)
     end
 
+    local function checkServerGuard()
+        if not serverGuard then return true end
+
+        local guardOk, allowed = pcall(serverGuard)
+        if not guardOk then
+            print('[ActionService] Server guard failed for ' .. actionId .. ': ' .. tostring(allowed))
+            finish(false, 'error')
+            return false
+        end
+        if not allowed then
+            finish(false, 'denied')
+            return false
+        end
+        return true
+    end
+
     local function runAction()
+        if not checkServerGuard() then return end
+
         Hooks.runHook('action:before:' .. actionId, function(results)
             for _, result in ipairs(results) do
                 if result == false then
@@ -110,6 +129,8 @@ function ActionService.execute(player, actionId, data)
                     return
                 end
             end
+
+            if not checkServerGuard() then return end
 
             local success, result, reason = pcall(action.handler, player, data)
             if not success then

@@ -3,6 +3,22 @@
 InteractionService = {}
 InteractionService.registry = {}
 InteractionService.nextId = 1
+local accessContextResolver
+
+--- Configure an optional opaque context value to revalidate after access checks.
+--- The resolver should return a stable value or nil when no context applies.
+--- @param resolver function|nil
+function InteractionService.setAccessContextResolver(resolver)
+    if resolver ~= nil and type(resolver) ~= 'function' then
+        error('setAccessContextResolver expects a function or nil', 2)
+    end
+    accessContextResolver = resolver
+end
+
+local function getAccessContext(player)
+    if not accessContextResolver then return nil end
+    return accessContextResolver(player)
+end
 
 --- dbInteractionId -> array of live registry ids. Lets a persisted
 --- `interactions` DB row be found and mutated/removed live, without a
@@ -149,14 +165,11 @@ end
 --- @return table Array of interactions
 function InteractionService.getNearby(x, y, z, range)
     local nearby = {}
+    local coords = { x = x, y = y, z = z }
     
     for id, interaction in pairs(InteractionService.registry) do
         if interaction.enabled then
-            local dist = math.sqrt(
-                (interaction.x - x)^2 + 
-                (interaction.y - y)^2 + 
-                (interaction.z - z)^2
-            )
+            local dist = Math.distance(coords, interaction)
             
             local checkRange = range or interaction.range
             if dist <= checkRange then
@@ -222,35 +235,182 @@ function InteractionService.setEnabledByDbId(dbId, enabled)
     end
 end
 
---- Handle interaction use (triggered from client)
+local function interactionInRange(coords, interaction)
+    if not coords or not interaction or not interaction.enabled then return false end
+    local range = interaction.range or 2.0
+    return Math.isWithinDistance(coords, interaction, range + 1.0)
+end
+
+local function validInteractionId(id)
+    return type(id) == 'number' and id >= 1 and id % 1 == 0
+end
+
+local function matchesOption(interaction, key, value)
+    local actual = type(interaction.options) == 'table' and interaction.options[key]
+    if type(actual) == 'number' and type(value) == 'string' then return actual == tonumber(value) end
+    if type(actual) == 'string' and type(value) == 'number' then return tonumber(actual) == value end
+    if type(actual) == 'string' and type(value) == 'string' then
+        local actualNumber, valueNumber = tonumber(actual), tonumber(value)
+        if actualNumber and valueNumber then return actualNumber == valueNumber end
+    end
+    return actual == value
+end
+
+local function normalizeSelector(selector)
+    if type(selector) == 'number' then
+        selector = { id = selector }
+    end
+
+    if type(selector) ~= 'table' then return nil, 'Invalid interaction selector' end
+    for key in pairs(selector) do
+        if key ~= 'id' and key ~= 'action' and key ~= 'options' then
+            return nil, 'Invalid interaction selector'
+        end
+    end
+    local hasId = selector.id ~= nil
+    local hasAction = selector.action ~= nil
+    if hasId == hasAction then return nil, 'Selector must specify either id or action' end
+
+    if hasId then
+        if not validInteractionId(selector.id) or selector.options ~= nil then
+            return nil, 'Invalid interaction id selector'
+        end
+        return { id = selector.id }
+    end
+
+    if type(selector.action) ~= 'string' or selector.action == '' then
+        return nil, 'Invalid interaction action selector'
+    end
+    local options = selector.options
+    if options == nil then options = {} end
+    if type(options) ~= 'table' then return nil, 'Invalid interaction options selector' end
+    local snapshot = {}
+    for key, value in pairs(options) do
+        local valueType = type(value)
+        if type(key) ~= 'string' or key == ''
+            or (valueType ~= 'string' and valueType ~= 'number') then
+            return nil, 'Invalid interaction options selector'
+        end
+        snapshot[key] = value
+    end
+    return { action = selector.action, options = snapshot }
+end
+
+local function matchesSelector(interaction, selector)
+    if selector.id ~= nil then return interaction.id == selector.id end
+    if interaction.action ~= selector.action then return false end
+    for key, value in pairs(selector.options) do
+        if not matchesOption(interaction, key, value) then return false end
+    end
+    return true
+end
+
+local function findNearbyInteraction(coords, selector)
+    if selector.id ~= nil then
+        local interaction = InteractionService.registry[selector.id]
+        if interaction and interaction.id == selector.id and interactionInRange(coords, interaction) then
+            return interaction
+        end
+        return nil
+    end
+
+    local best, bestDistance
+    for id, interaction in pairs(InteractionService.registry) do
+        if interaction and interaction.id == id and matchesSelector(interaction, selector)
+            and interactionInRange(coords, interaction) then
+            local distanceSquared = Math.distanceSquared(coords, interaction)
+            if not bestDistance or distanceSquared < bestDistance or (distanceSquared == bestDistance and id < best.id) then
+                best, bestDistance = interaction, distanceSquared
+            end
+        end
+    end
+    return best
+end
+
+local function resolveInteraction(player, selector)
+    local normalized, selectorError = normalizeSelector(selector)
+    if not normalized then return nil, selectorError end
+    if type(player) ~= 'table' or type(player.getPosition) ~= 'function' then
+        return nil, 'Player is unavailable'
+    end
+    local coords, ped = player:getPosition()
+    if not coords then return nil, 'Player is unavailable' end
+    local accessContext = getAccessContext(player)
+    local interaction = findNearbyInteraction(coords, normalized)
+    if not interaction then return nil, 'No matching interaction is nearby' end
+    local actionId, dbInteractionId = interaction.action, interaction.dbInteractionId
+
+    local function isFresh()
+        if InteractionService.registry[interaction.id] ~= interaction
+            or not matchesSelector(interaction, normalized)
+            or interaction.action ~= actionId or interaction.dbInteractionId ~= dbInteractionId then
+            return false
+        end
+        local currentCoords, currentPed = player:getPosition()
+        return currentCoords ~= nil and currentPed == ped
+            and getAccessContext(player) == accessContext
+            and interactionInRange(currentCoords, interaction)
+    end
+    return interaction, isFresh
+end
+
+--- Authorize a server-side operation against a live, nearby interaction.
+--- This revalidates access policies without charging action or interaction
+--- cooldowns; no client-supplied interaction record is accepted.
 --- @param player Player
---- @param interactionId number
-function InteractionService.use(player, interactionId)
-    local interaction = InteractionService.registry[interactionId]
+--- @param selector table|number|string Action/id selector, or legacy actionId
+--- @param optionKey string|nil Legacy option key
+--- @param optionValue number|string|nil Legacy option value
+--- @return boolean allowed
+--- @return table|string interaction or denial reason
+function InteractionService.authorize(player, selector, optionKey, optionValue)
+    if type(selector) == 'string' then
+        if optionKey ~= nil and (type(optionKey) ~= 'string' or optionKey == '' or optionValue == nil
+            or (type(optionValue) ~= 'number' and type(optionValue) ~= 'string')) then
+            return false, 'Invalid interaction target'
+        end
+        if optionKey == nil and optionValue ~= nil then return false, 'Invalid interaction target' end
+        selector = { action = selector, options = optionKey and { [optionKey] = optionValue } }
+    elseif optionKey ~= nil or optionValue ~= nil then
+        return false, 'Invalid interaction selector'
+    end
 
+    local interaction, isFresh = resolveInteraction(player, selector)
+    if not interaction then return false, isFresh end
+    local actionId, dbInteractionId = interaction.action, interaction.dbInteractionId
+
+    if not PolicyService or type(PolicyService.check) ~= 'function' then
+        return false, 'Access checks are unavailable'
+    end
+    if actionId then
+        local allowed, policyReason = PolicyService.check(player, 'action', actionId, nil, { accessOnly = true })
+        if not allowed then return false, policyReason or 'Action access denied' end
+    end
+    if dbInteractionId then
+        local allowed, policyReason = PolicyService.check(player, 'interaction', dbInteractionId, nil, { accessOnly = true })
+        if not allowed then return false, policyReason or 'Interaction access denied' end
+    end
+
+    if not isFresh() then
+        return false, 'Interaction access changed'
+    end
+    return true, interaction
+end
+
+--- Resolve and use an interaction. Network callers must send only a numeric id;
+--- action/options selectors are for trusted server-side callers.
+--- @param player Player
+--- @param selector number|table Live id or {id=...}/{action=..., options=...}
+function InteractionService.use(player, selector)
+    local interaction, isFresh = resolveInteraction(player, selector)
     if not interaction then
-        print('[InteractionService] Error: Interaction not found: ' .. interactionId)
+        print('[InteractionService] Invalid or unavailable selector: ' .. tostring(isFresh))
         return
     end
-
-    if not interaction.enabled then
-        print('[InteractionService] Error: Interaction disabled: ' .. interactionId)
-        return
-    end
-
-    -- Verify player is in range
-    local playerPed = GetPlayerPed(player:getSource())
-    local playerCoords = GetEntityCoords(playerPed)
-    local dist = #(vector3(playerCoords.x, playerCoords.y, playerCoords.z) -
-                   vector3(interaction.x, interaction.y, interaction.z))
-
-    if dist > interaction.range + 1.0 then -- +1.0 tolerance for latency
-        print('[InteractionService] Player too far from interaction: ' .. interactionId)
-        return
-    end
+    local actionId, dbInteractionId = interaction.action, interaction.dbInteractionId
 
     -- Check policies
-    PolicyService.check(player, 'interaction', interaction.dbInteractionId or interactionId, function(allowed, reason)
+    local function finishUse(allowed, reason)
         if not allowed then
             NotificationService.notify(player, {
                 type = 'error',
@@ -260,23 +420,35 @@ function InteractionService.use(player, interactionId)
             return
         end
 
+        if not isFresh() then
+            print('[InteractionService] Interaction changed before use: ' .. tostring(interaction.id))
+            return
+        end
+
         -- Execute the associated action and emit interaction:use only when
         -- its policy, before-hooks, and handler all report success.
-        if interaction.action then
-            local succeeded = ActionService.execute(player, interaction.action, {
-                interactionId = interactionId,
+        if actionId then
+            local succeeded = ActionService.execute(player, actionId, {
+                interactionId = interaction.id,
                 interaction = interaction
-            })
-            if not succeeded then return end
+            }, isFresh)
+            if not succeeded or not isFresh() then return end
         end
 
         -- Interactions without an action still reach this extension point.
         Hooks.runHook('interaction:use', function() end, player, interaction)
-    end)
+    end
+
+    if PolicyService then
+        PolicyService.check(player, 'interaction', dbInteractionId or interaction.id, finishUse)
+    else
+        finishUse(true)
+    end
 end
 
 --- Net event handlers
 Obelisk.onClient('core:client:interaction-use', function(player, interactionId)
+    if not validInteractionId(interactionId) then return end
     InteractionService.use(player, interactionId)
 end)
 
