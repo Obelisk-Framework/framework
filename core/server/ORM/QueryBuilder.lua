@@ -673,7 +673,8 @@ end
 --- Update data (sync)
 --- @param data table Key-value pairs
 --- @param options table|nil Transaction options, including expectedAffectedRows
---- @return number affectedRows
+--- @return number|nil affectedRows, nil while a batch transaction is deferred
+--- @return string|nil 'deferred' when the write is queued for native batch commit
 function QueryBuilder:update(data, options)
     local sql, values = self:buildUpdateSql(data)
     return Database.update(sql, values, options)
@@ -718,7 +719,8 @@ end
 
 --- Delete records (sync)
 --- @param options table|nil Transaction options, including expectedAffectedRows
---- @return number affectedRows
+--- @return number|nil affectedRows, nil while a batch transaction is deferred
+--- @return string|nil 'deferred' when the write is queued for native batch commit
 function QueryBuilder:delete(options)
     local sql = self:buildDeleteSql()
     return Database.update(sql, self.params, options)

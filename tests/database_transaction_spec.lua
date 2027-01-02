@@ -248,32 +248,95 @@ test('transaction: begins before callback and executes reads, updates, and tx:ad
     eq(calls[5].commit, true)
 end)
 
-test('transaction: batch-only adapters are unsupported before callback execution', function()
-    for _, name in ipairs({'oxmysql', 'ghmattimysql', 'mysql-async', 'project_mysql'}) do
-        local callbackRan = false
+test('transaction: batch-only adapters commit tx:add and query-builder writes atomically', function()
+    for _, name in ipairs({'oxmysql', 'ghmattimysql', 'project_mysql'}) do
+        local captured, callbackRan
         local ok, outcome = withConnector(name, {
-            transactionSync = function() error('batch adapter must not be called') end,
+            transactionSync = function(_, batch)
+                captured = batch
+                return true, 'committed'
+            end,
         }, function()
-            return Database.transaction(function() callbackRan = true end)
+            return Database.transaction(function(tx)
+                callbackRan = true
+                tx:add('UPDATE accounts SET balance = ? WHERE id = ?', {80, 1})
+                local affected, status = BaseModel:extend('accounts')
+                    :where('id', 2)
+                    :update({ balance = 70 })
+                eq(affected, nil)
+                eq(status, 'deferred')
+            end)
         end)
 
-        eq(ok, false)
-        eq(outcome, 'unsupported')
-        eq(callbackRan, false)
+        eq(ok, true)
+        eq(outcome, 'committed')
+        eq(callbackRan, true)
+        eq(#captured, 2)
+        eq(captured[1].query, 'UPDATE accounts SET balance = ? WHERE id = ?')
+        eqList(name == 'ghmattimysql' and captured[1].parameters or captured[1].values, {80, 1})
+        truthy(captured[2].query:find('UPDATE `accounts` SET `balance` = ?', 1, true))
+        eqList(name == 'ghmattimysql' and captured[2].parameters or captured[2].values, {70, 2})
     end
 end)
 
-test('transaction: missing session exports are unsupported before callback execution', function()
+test('transaction: missing session exports fall back to native batch via independent export lookup', function()
+    local captured, callbackRan
+    local connector = setmetatable({
+        transactionSync = function(_, batch)
+            captured = batch
+            return true, 'committed'
+        end,
+    }, {
+        __index = function(_, key) error('missing connector export: ' .. tostring(key)) end,
+    })
+    local ok, outcome = withConnector('oblsk_connector', connector, function()
+        return Database.transaction(function(tx)
+            callbackRan = true
+            tx:add('UPDATE accounts SET balance = ? WHERE id = ?', {50, 4})
+        end)
+    end)
+
+    eq(ok, true)
+    eq(outcome, 'committed')
+    eq(callbackRan, true)
+    eq(#captured, 1)
+    eq(captured[1].query, 'UPDATE accounts SET balance = ? WHERE id = ?')
+    eqList(captured[1].values, {50, 4})
+end)
+
+test('transaction: missing session and batch exports reject before callback execution', function()
     local callbackRan = false
-    local ok, outcome = withConnector('oblsk_connector', {
-        transactionSync = function() error('batch transaction must not be called') end,
-    }, function()
+    local connector = setmetatable({}, {
+        __index = function(_, key) error('missing connector export: ' .. tostring(key)) end,
+    })
+    local ok, outcome = withConnector('oblsk_connector', connector, function()
         return Database.transaction(function() callbackRan = true end)
     end)
 
     eq(ok, false)
     eq(outcome, 'unsupported')
     eq(callbackRan, false)
+end)
+
+test('transaction: batch-only connectors reject reads and immediate inserts even when caught', function()
+    for _, operation in ipairs({
+        function() Database.query('SELECT balance FROM accounts WHERE id = ?', {1}) end,
+        function() BaseModel:extend('items'):newQuery():insert({ name = 'widget' }) end,
+    }) do
+        local batchCalls = 0
+        local ok, outcome = withConnector('oxmysql', {
+            transactionSync = function() batchCalls = batchCalls + 1 return true, 'committed' end,
+        }, function()
+            return Database.transaction(function(tx)
+                local caught = pcall(operation)
+                falsy(caught)
+            end)
+        end)
+
+        eq(ok, false)
+        eq(outcome, 'not_started')
+        eq(batchCalls, 0, 'a caught unsupported operation must still poison the transaction')
+    end
 end)
 
 test('transaction: callback false, callback errors, and nested calls roll back', function()
@@ -313,11 +376,12 @@ test('transaction: callback false, callback errors, and nested calls roll back',
 end)
 
 test('transaction: begin not-started returns without invoking callback', function()
-    local callbackRan = false
+    local callbackRan, batchCalls = false, 0
     local ok, outcome = withConnector('oblsk_connector', {
         beginTransactionSync = function() return nil, 'not_started' end,
         executeSync = function() error('no session should execute') end,
         finishTransactionSync = function() error('no session should finish') end,
+        transactionSync = function() batchCalls = batchCalls + 1 error('must not fall back after session begin') end,
     }, function()
         return Database.transaction(function() callbackRan = true end)
     end)
@@ -325,6 +389,23 @@ test('transaction: begin not-started returns without invoking callback', functio
     eq(ok, false)
     eq(outcome, 'not_started')
     eq(callbackRan, false)
+    eq(batchCalls, 0)
+end)
+
+test('transaction: thrown session begin is unknown and never falls back to a batch', function()
+    local batchCalls = 0
+    local callOk, transactionError = withConnector('oblsk_connector', {
+        beginTransactionSync = function() error('begin transport failed') end,
+        executeSync = function() error('session should not execute') end,
+        finishTransactionSync = function() error('session should not finish') end,
+        transactionSync = function() batchCalls = batchCalls + 1 error('batch must not run') end,
+    }, function()
+        return pcall(Database.transaction, function() error('callback must not run') end)
+    end)
+
+    eq(callOk, false)
+    truthy(tostring(transactionError):find('outcome unknown', 1, true))
+    eq(batchCalls, 0)
 end)
 
 test('transaction: unknown finish outcomes throw without replay', function()
@@ -661,8 +742,39 @@ test('expectedAffectedRows still errors outside an active transaction', function
     throws(function()
         BaseModel:extend('accounts'):where('id', 7):update({ balance = 10 }, { expectedAffectedRows = 1 })
     end)
+    local Account = BaseModel:extend('accounts')
+    local account = Account:newFromQuery({ id = 7, balance = 10 })
+    throws(function() account:update({ balance = 20 }, { expectedAffectedRows = 1 }) end)
+    throws(function() account:delete({ expectedAffectedRows = 1 }) end)
     Database.executeQuery = originalExecuteQuery
+    eq(account.balance, 10)
+    eq(account.original.balance, 10)
+    truthy(account.exists)
     eq(calls, 0)
+end)
+
+test('transaction: after-commit logging handles non-stringifiable callback errors', function()
+    local laterCallbackRan = false
+    local unprintable = setmetatable({}, {
+        __tostring = function() error('tostring must not escape the logger') end,
+    })
+    local ok, outcome = withConnector('oblsk_connector', {
+        beginTransactionSync = function() return 'session-after-commit' end,
+        executeSync = function() return { affectedRows = 1 } end,
+        finishTransactionSync = function(_, _, commit)
+            truthy(commit)
+            return true, 'committed'
+        end,
+    }, function()
+        return Database.transaction(function()
+            Database.afterCommit(function() error(unprintable) end)
+            Database.afterCommit(function() laterCallbackRan = true end)
+        end)
+    end)
+
+    eq(ok, true)
+    eq(outcome, 'committed')
+    eq(laterCallbackRan, true)
 end)
 
 test('transaction context is coroutine-local across yields', function()

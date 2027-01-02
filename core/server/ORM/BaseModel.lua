@@ -529,6 +529,9 @@ end
 --- @return BaseModel|nil self outside a transaction, nil inside until commit
 --- @return string|nil 'deferred' inside Database.transaction
 function BaseModel:update(attributes, options)
+    if not Database.inTransaction() and options and options.expectedAffectedRows ~= nil then
+        error('[ORM] expectedAffectedRows requires an active Database.transaction.', 2)
+    end
     if Database.inTransaction() then
         return deferInstanceUpdate(self, attributes, options)
     end
@@ -544,6 +547,9 @@ end
 --- @return boolean|nil True outside a transaction, nil inside until commit
 --- @return string|nil 'deferred' inside Database.transaction
 function BaseModel:delete(options)
+    if not Database.inTransaction() and options and options.expectedAffectedRows ~= nil then
+        error('[ORM] expectedAffectedRows requires an active Database.transaction.', 2)
+    end
     if not self.exists then
         return false
     end
