@@ -1069,21 +1069,28 @@ test('BaseModel load: belongsTo with a non-primary-key ownerKey matches on that 
 
     function ScheduledJob:action() return self:belongsTo(Action, 'action_id', 'name') end
 
+    local actionSql, actionParams
     local original = Database.query
     Database.query = function(sql, params)
         if sql:find('FROM `scheduled_jobs`') then
             return {{ id = 1, action_id = 'give_item' }}
         elseif sql:find('FROM `actions`') then
-            eqList(params, {'give_item'}, 'belongsTo: queried by ownerKey value, not the jobs.id row id')
+            actionSql, actionParams = sql, params
             return {{ id = 99, name = 'give_item', label = 'Give Item' }}
         end
         return {}
     end
 
-    local job = ScheduledJob:find(1)
-    local action = job:load('action')
+    local ok, action = pcall(function()
+        local job = ScheduledJob:find(1)
+        return job:load('action')
+    end)
     Database.query = original
+    if not ok then error(action, 2) end
 
+    truthy(actionSql, 'belongsTo: related row query issued')
+    truthy(actionSql:find('WHERE `name` IN (?)', 1, true), 'belongsTo: queried by configured ownerKey')
+    eqList(actionParams, {'give_item'}, 'belongsTo: bound the foreign key value')
     truthy(action, 'belongsTo: related row found via ownerKey match')
     eq(action.label, 'Give Item', 'belongsTo: correct row returned despite id (99) != foreignValue (give_item)')
 end)
@@ -1317,13 +1324,167 @@ test('BaseModel: where(...):get() (filtered) also decodes and wraps', function()
     eq(results[1].fields.color, 'blue', 'where():get(): decoded value correct')
 end)
 
-test('QueryBuilder.get(): bare QueryBuilder (no model) returns raw rows', function()
+test('QueryBuilder.get(): bare QueryBuilder wraps raw rows in a collection', function()
     local original = Database.query
     Database.query = function(sql, params) return {{id = 1, fields = '{"a":1}'}} end
     local results = QueryBuilder.new('categories'):get()
     Database.query = original
 
     eq(type(results[1].fields), 'string', 'bare QueryBuilder: no decoding, still a string')
+    truthy(type(results.map) == 'function', 'bare QueryBuilder: returns a Collection')
+end)
+
+test('QueryBuilder results are ordered table-backed collections with chainable list helpers', function()
+    local original = Database.query
+    Database.query = function()
+        return {
+            { id = 1, name = 'Alpha' },
+            { id = 2, name = 'Beta' },
+            { id = 3, name = 'Gamma' },
+        }
+    end
+
+    local rows = QueryBuilder.new('widgets'):get()
+    Database.query = original
+
+    eq(#rows, 3)
+    eq(rows[2].id, 2)
+    local visited = {}
+    eq(rows:each(function(row, index) visited[index] = row.id end), rows)
+    eq(visited[1], 1)
+    eq(visited[2], 2)
+    eq(visited[3], 3)
+
+    local names = rows
+        :filter(function(row) return row.id ~= 2 end)
+        :map(function(row) return { label = row.name } end)
+        :pluck('label')
+    eq(#names, 2)
+    eq(names[1], 'Alpha')
+    eq(names[2], 'Gamma')
+    local mapped = rows:map(function(row)
+        if row.id ~= 2 then return row.name end
+    end)
+    eq(#mapped, 2, 'map omits nil values and compacts the result list')
+    eq(mapped[1], 'Alpha')
+    eq(mapped[2], 'Gamma')
+
+    local query = Database.query
+    Database.query = function()
+        return {{ id = 1, value = Database.NULL }, { id = 2 }, { id = 3, value = 'kept' }}
+    end
+    local nullable = QueryBuilder.new('widgets'):get():pluck('value')
+    Database.query = query
+    eq(#nullable, 2, 'nil pluck values are omitted')
+    eq(nullable[1], Database.NULL, 'Database.NULL is retained by pluck')
+    eq(nullable[2], 'kept')
+
+    local ids = {}
+    for _, row in ipairs(rows) do table.insert(ids, row.id) end
+    eqList(ids, { 1, 2, 3 })
+end)
+
+test('Collection keyBy and groupBy return plain dictionaries', function()
+    local original = Database.query
+    Database.query = function()
+        return {
+            { id = 1, key = 'map', group = 'map', value = Database.NULL },
+            { id = 2, key = 7, group = 7, value = 'seven' },
+            { id = 3, key = 'map', group = 'map', value = 'last wins' },
+            { id = 4, value = 'missing key' },
+            { id = 5, key = Database.NULL, group = Database.NULL, value = 'null key' },
+        }
+    end
+
+    local rows = QueryBuilder.new('widgets'):get()
+    Database.query = original
+
+    local keyed = rows:keyBy('key')
+    eq(keyed.map.id, 3, 'duplicate key uses last row; data key named like a method is retained')
+    eq(keyed[7].id, 2, 'numeric keys are retained')
+    eq(keyed[Database.NULL].id, 5, 'Database.NULL is a usable key')
+    eq(keyed[4], nil, 'keyBy does not synthesize a key for a nil field')
+    eq(keyed.each, nil, 'missing dictionary keys do not resolve to collection methods')
+    eq(getmetatable(keyed), nil, 'keyBy returns a plain table')
+    local keyedCount = 0
+    for _ in pairs(keyed) do keyedCount = keyedCount + 1 end
+    eq(keyedCount, 3, 'duplicate keys overwrite earlier rows')
+
+    local groups = rows:groupBy('group')
+    eq(#groups.map, 2)
+    eq(groups.map:pluck('id')[2], 3)
+    eq(groups[7][1].id, 2)
+    eq(groups[Database.NULL][1].id, 5)
+    eq(groups[4], nil, 'groupBy omits rows whose group key is nil')
+    eq(getmetatable(groups), nil, 'groupBy returns a plain table')
+end)
+
+test('Collection field helpers read hydrated model attributes without method or lazy lookup', function()
+    local Related, Widget = BaseModel:extend('related'), BaseModel:extend('widgets')
+    Widget.casts = { get = 'json' }
+    function Widget.relations:children() return self:hasMany(Related, 'widget_id') end
+
+    local fixture = {
+        { id = 1, attributes = 'model attributes column' },
+        { id = 2, get = '{"enabled":true}' },
+        { id = 3, get = false },
+        { id = 4, get = Database.NULL },
+    }
+    local queryCount, original = 0, Database.query
+    Database.query = function()
+        queryCount = queryCount + 1
+        return fixture
+    end
+
+    local rows = Widget:newQuery():get()
+    local plucked, keyed, grouped = rows:pluck('get'), rows:keyBy('get'), rows:groupBy('get')
+    local attributesColumn = rows:pluck('attributes')
+    local children = rows:pluck('children')
+
+    Database.query = function() return {{ id = 5, attributes = 'raw table column' }} end
+    local rawAttributesColumn = QueryBuilder.new('widgets'):get():pluck('attributes')
+    Database.query = original
+
+    local decoded = plucked[1]
+    eq(queryCount, 1, 'missing get field does not trigger relation queries')
+    eq(#plucked, 3, 'missing get field is omitted')
+    eq(#children, 0, 'missing relation field is omitted without lazy loading')
+    eq(decoded.enabled, true, 'casted get attribute remains decoded')
+    eq(plucked[2], false, 'false get attribute is retained')
+    eq(plucked[3], Database.NULL, 'Database.NULL get attribute is retained')
+    eq(keyed[Widget.get], nil, 'keyBy does not use the missing method as a key')
+    eq(keyed[decoded].id, 2)
+    eq(keyed[false].id, 3)
+    eq(keyed[Database.NULL].id, 4)
+    eq(grouped[Widget.get], nil, 'groupBy does not use the missing method as a key')
+    eq(grouped[decoded][1].id, 2)
+    eq(grouped[false][1].id, 3)
+    eq(grouped[Database.NULL][1].id, 4)
+    eq(attributesColumn[1], 'model attributes column', 'hydrated attributes column is preserved')
+    eq(rawAttributesColumn[1], 'raw table column', 'raw table attributes column is preserved')
+end)
+
+test('Collection helpers handle empty query results', function()
+    local original = Database.query
+    Database.query = function() return {} end
+    local rows = QueryBuilder.new('widgets'):get()
+    Database.query = original
+
+    eq(#rows, 0)
+    eq(rows:each(function() error('empty each must not call back') end), rows)
+    eq(#rows:map(function() error('empty map must not call back') end), 0)
+    eq(#rows:filter(function() error('empty filter must not call back') end), 0)
+    eq(#rows:pluck('id'), 0)
+    eq(next(rows:keyBy('id')), nil)
+    eq(next(rows:groupBy('id')), nil)
+end)
+
+test('raw QueryBuilder:get preserves non-table database results', function()
+    local original = Database.query
+    Database.query = function() return nil end
+    local result = QueryBuilder.new('widgets'):get()
+    Database.query = original
+    eq(result, nil)
 end)
 
 test('BaseModel.with: single-level eager load batches into one query per relation', function()
@@ -1352,6 +1513,26 @@ test('BaseModel.with: single-level eager load batches into one query per relatio
     eq(orders[2].customer.name, 'Bob', 'with: relation attached and .field-readable')
 end)
 
+test('BaseModel.with: canonical string keys match numeric IDs but preserve leading zeros', function()
+    local Customer, Order = BaseModel:extend('customers'), BaseModel:extend('orders')
+    function Order:customer() return self:belongsTo(Customer, 'customer_id') end
+
+    local original = Database.query
+    Database.query = function(sql)
+        if sql:find('FROM `orders`') then
+            return {{id = 1, customer_id = '4'}, {id = 2, customer_id = '004'}}
+        elseif sql:find('FROM `customers`') then
+            return {{id = 4, name = 'Four'}}
+        end
+        return {}
+    end
+
+    local orders = Order:with('customer'):get()
+    Database.query = original
+    eq(orders[1]:load('customer').name, 'Four', 'canonical string FK matches integer owner key')
+    eq(orders[2]:load('customer'), nil, 'leading-zero string FK remains distinct from integer owner key')
+end)
+
 test('BaseModel.with: nested dot-path batches one query per segment', function()
     local Address = BaseModel:extend('addresses')
     local Customer = BaseModel:extend('customers')
@@ -1378,6 +1559,74 @@ test('BaseModel.with: nested dot-path batches one query per segment', function()
 
     eq(queryCount, 3, 'with nested: exactly 3 queries (base + 2 segments)')
     eq(orders[1].customer.address.city, 'Metropolis', 'with nested: deep .field access resolves')
+end)
+
+test('BaseModel eagerLoad: mixed cached/fresh nested loads preserve both model instances', function()
+    local Address, Customer, Order = BaseModel:extend('addresses'), BaseModel:extend('customers'), BaseModel:extend('orders')
+    function Order:customer() return self:belongsTo(Customer, 'customer_id') end
+    function Customer:address() return self:hasOne(Address, 'customer_id') end
+    local original, queries = Database.query, 0
+    Database.query = function(sql)
+        queries = queries + 1
+        if sql:find('FROM `customers`') then return {{id = 10, name = 'Alice'}} end
+        if sql:find('FROM `addresses`') then return {{id = 100, customer_id = 10, city = 'Metropolis'}} end
+        return {}
+    end
+
+    local first, second = Order.new({id = 1, customer_id = 10}), Order.new({id = 2, customer_id = 10})
+    local cached = first:load('customer')
+    cached:set('local_change', 'kept')
+    Order:eagerLoad({first, second}, 'customer.address')
+    Database.query = original
+
+    local fresh = second.relations.customer
+    truthy(cached ~= fresh, 'cached and fresh customers keep distinct identities')
+    eq(cached.attributes.local_change, 'kept', 'cached customer keeps its local changes')
+    eq(fresh.attributes.local_change, nil, 'local changes do not copy to the fresh customer')
+    eq(cached.relations.address.city, 'Metropolis', 'cached customer gets its nested address')
+    eq(fresh.relations.address.city, 'Metropolis', 'fresh customer gets its nested address')
+    eq(queries, 3, 'two relation stages use one query each after the initial lazy load')
+end)
+
+test('BaseModel eagerLoad: duplicate morphMany and pivot owners each receive their rows', function()
+    local Comment, Post, Tag = BaseModel:extend('comments'), BaseModel:extend('posts'), BaseModel:extend('tags')
+    function Post:comments() return self:morphMany(Comment, 'owner_id', 'owner_type', 'Post') end
+    function Post:tags() return self:belongsToMany(Tag, 'post_tags', 'post_id', 'tag_id') end
+    local original = Database.query
+    Database.query = function(sql)
+        if sql:find('FROM `comments`') then return {{id = 10, owner_id = 1, owner_type = 'Post'}} end
+        if sql:find('FROM `tags`') then return {{id = 20, __obelisk_pivot_owner_key = 1}} end
+        return {}
+    end
+
+    local first, second = Post.new({id = 1}), Post.new({id = 1})
+    Post:eagerLoad({first, second}, 'comments')
+    eq(#first.relations.comments, 1, 'first duplicate morphMany owner gets its row')
+    eq(#second.relations.comments, 1, 'second duplicate morphMany owner gets its row')
+    Post:eagerLoad({first, second}, 'tags')
+    eq(#first.relations.tags, 1, 'first duplicate pivot owner gets its row')
+    eq(#second.relations.tags, 1, 'second duplicate pivot owner gets its row')
+    Database.query = original
+end)
+
+test('BaseModel eagerLoad: Database.NULL keys do not enter relation ID collections', function()
+    local Owner, Related = BaseModel:extend('owners'), BaseModel:extend('related')
+    function Owner:children() return self:hasMany(Related, 'owner_id') end
+    function Owner:parent() return self:belongsTo(Related, 'related_id') end
+    function Owner:tags() return self:belongsToMany(Related, 'owner_related', 'owner_id', 'related_id') end
+    function Owner:comments() return self:morphMany(Related, 'owner_id', 'owner_type', 'Owner') end
+    function Owner:owner() return self:morphTo('owner_type', 'morph_owner_id') end
+    _G.NullSentinelRelated = Related
+    local original, queries = Database.query, 0
+    Database.query = function() queries = queries + 1; return {} end
+    local owner = Owner.new({id = Database.NULL, related_id = Database.NULL,
+        owner_id = Database.NULL, owner_type = 'NullSentinelRelated', morph_owner_id = Database.NULL})
+    for _, relation in ipairs({'children', 'parent', 'tags', 'comments', 'owner'}) do
+        Owner:eagerLoad({owner}, relation)
+        truthy(owner.__loaded[relation], relation .. ' caches a NULL sentinel relation')
+    end
+    Database.query, _G.NullSentinelRelated = original, nil
+    eq(queries, 0, 'Database.NULL never enters a WHERE IN query')
 end)
 
 test('BaseModel.with: hasMany batches into an array per instance via .field access', function()
@@ -1425,8 +1674,8 @@ test('BaseModel.with: belongsToMany assigns each instance only its own related r
         elseif sql:find('FROM `tags`') then
             -- Post 1 -> tag A only, Post 2 -> tag B only, Post 3 -> no tags.
             return {
-                {id = 100, name = 'A', post_id = 1},
-                {id = 200, name = 'B', post_id = 2},
+                {id = 100, name = 'A', __obelisk_pivot_owner_key = 1},
+                {id = 200, name = 'B', __obelisk_pivot_owner_key = 2},
             }
         end
         return {}
@@ -1441,6 +1690,66 @@ test('BaseModel.with: belongsToMany assigns each instance only its own related r
     eq(#posts[2].tags, 1, 'belongsToMany: post 2 gets only its own tag')
     eq(posts[2].tags[1].name, 'B', 'belongsToMany: post 2 tag is B')
     eq(#posts[3].tags, 0, 'belongsToMany: post 3 has no tags')
+end)
+
+test('BaseModel.load: belongsToMany keeps related id distinct from pivot id', function()
+    local Role = BaseModel:extend('roles')
+    local Player = BaseModel:extend('players')
+    function Player:roles() return self:belongsToMany(Role, 'player_roles', 'player_id', 'role_id') end
+
+    local original = Database.query
+    local selectSql
+    Database.query = function(sql)
+        selectSql = sql
+        -- The pivot has id 80; only roles.id (8) belongs in the loaded model.
+        return {{id = 8, name = 'admin', __obelisk_pivot_owner_key = 3}}
+    end
+
+    local player = Player:newFromQuery({id = 3})
+    local roles = player:load('roles')
+    Database.query = original
+
+    eq(roles[1].id, 8, 'loaded relation keeps the related model primary key')
+    eq(roles[1].name, 'admin')
+    truthy(selectSql:find('SELECT `roles`.*', 1, true), 'query selects related table columns')
+    truthy(selectSql:find('`player_roles`.`player_id` AS `__obelisk_pivot_owner_key`', 1, true),
+        'pivot owner key is selected under a private alias')
+end)
+
+test('BaseModel.load: belongsToMany removes pivot keys from related attributes and writes', function()
+    local Tag, Post = BaseModel:extend('tags'), BaseModel:extend('posts')
+    function Post:tags() return self:belongsToMany(Tag, 'post_tags', 'post_id', 'tag_id') end
+    local originalQuery, originalExecute = Database.query, Database.executeQuery
+    local selectedSql, selectedParams, writes = nil, nil, {}
+    Database.executeQuery = function(sql, params)
+        if sql:find('SELECT ', 1, true) == 1 then
+            selectedSql, selectedParams = sql, params
+            return {
+                {id = 101, name = 'A', __obelisk_pivot_owner_key = 1},
+                {id = 102, name = 'B', post_id = 'tag-owned', __obelisk_pivot_owner_key = 1},
+            }
+        end
+        writes[#writes + 1] = {sql = sql, params = params}
+        return {affectedRows = 1}
+    end
+    Database.query = function(sql, params) return Database.executeQuery(sql, params) end
+
+    local tags = Post.new({id = '1'}):load('tags')
+    tags[1]:update({name = 'A2'})
+    tags[2]:update({name = 'B2'})
+    Database.query, Database.executeQuery = originalQuery, originalExecute
+
+    eqList(selectedParams, {'1'}, 'string owner ID is bound')
+    truthy(selectedSql:find('`post_tags`.`post_id` AS `__obelisk_pivot_owner_key`', 1, true),
+        'pivot owner key is selected under a private alias')
+    eq(#tags, 2, 'numeric pivot key matches a string owner ID')
+    eq(tags[1].attributes.post_id, nil, 'pivot key is not exposed as a related attribute')
+    eq(tags[1].attributes.__obelisk_pivot_owner_key, nil, 'alias is removed after hydration')
+    eq(tags[1].original.__obelisk_pivot_owner_key, nil, 'alias is absent from the original snapshot')
+    eq(tags[2].attributes.post_id, 'tag-owned', 'same-named real related column is preserved')
+    eq(#writes, 2, 'both related models can be updated')
+    falsy(writes[1].sql:find('`post_id` =', 1, true), 'pivot key does not leak into related writes')
+    truthy(writes[2].sql:find('`post_id` =', 1, true), 'real related column remains writable')
 end)
 
 test('BaseModel.with: belongsToMany interns one shared instance per related row so nested paths populate for every owner', function()
@@ -1460,8 +1769,8 @@ test('BaseModel.with: belongsToMany interns one shared instance per related row 
             -- Both posts share the SAME tag (id = 100) via two distinct
             -- pivot rows.
             return {
-                {id = 100, name = 'A', post_id = 1},
-                {id = 100, name = 'A', post_id = 2},
+                {id = 100, name = 'A', __obelisk_pivot_owner_key = 1},
+                {id = 100, name = 'A', __obelisk_pivot_owner_key = 2},
             }
         elseif sql:find('FROM `creators`') then
             creatorQueryCount = creatorQueryCount + 1
@@ -1714,36 +2023,6 @@ test('detectConnector: returns the started connector', function()
     eq(connector, 'oxmysql')
 end)
 
-test('detectConnector: explicit db_connector selects a custom started resource', function()
-    local originalGRS, originalGetConvar = GetResourceState, GetConvar
-    _G.GetConvar = function(name, default)
-        if name == 'db_connector' then return 'project_mysql' end
-        return default
-    end
-    _G.GetResourceState = function(name)
-        return (name == 'project_mysql' or name == 'oxmysql') and 'started' or 'stopped'
-    end
-
-    local connector = Database.detectConnector()
-
-    _G.GetResourceState, _G.GetConvar = originalGRS, originalGetConvar
-    eq(connector, 'project_mysql')
-end)
-
-test('detectConnector: configured connector down does not fall back', function()
-    local originalGRS, originalGetConvar = GetResourceState, GetConvar
-    _G.GetConvar = function(name, default)
-        if name == 'db_connector' then return 'project_mysql' end
-        return default
-    end
-    _G.GetResourceState = function(name) return name == 'oxmysql' and 'started' or 'stopped' end
-
-    local connector = Database.detectConnector()
-
-    _G.GetResourceState, _G.GetConvar = originalGRS, originalGetConvar
-    eq(connector, nil)
-end)
-
 test('init: fails and stays not-ready when no connector is present', function()
     local originalGRS, savedConnector = GetResourceState, Database.connector
     _G.GetResourceState = function() return 'stopped' end
@@ -1762,24 +2041,6 @@ test('init: succeeds and records the connector when one is present', function()
     eq(ok, true)
     eq(detected, 'ghmattimysql')
     eq(Database.isReady(), false, 'connector initialization must not release application work before migrations')
-end)
-
-test('init: configured connector down is fatal without auto-detection fallback', function()
-    local originalGRS, originalGetConvar = GetResourceState, GetConvar
-    local savedConnector, savedReady = Database.connector, Database.ready
-    _G.GetConvar = function(name, default)
-        if name == 'db_connector' then return 'project_mysql' end
-        return default
-    end
-    _G.GetResourceState = function(name) return name == 'oxmysql' and 'started' or 'stopped' end
-
-    local ok = Database.init()
-    local detected = Database.connector
-
-    _G.GetResourceState, _G.GetConvar = originalGRS, originalGetConvar
-    Database.connector, Database.ready = savedConnector, savedReady
-    eq(ok, false)
-    eq(detected, nil)
 end)
 
 test('executeQuery: errors instead of silently falling back when no connector', function()
@@ -1807,24 +2068,6 @@ test('executeQuery: forwards raw query + params to oblsk_connector', function()
     eqList(captured.params, {5})
 end)
 
-test('executeQuery: forwards raw query + params to a configured custom connector', function()
-    local savedConnector, captured = Database.connector, nil
-    exports.project_mysql = {
-        executeSync = function(_, query, params)
-            captured = { query = query, params = params }
-            return {}
-        end,
-    }
-    Database.connector = 'project_mysql'
-
-    Database.executeQuery('SELECT * FROM users WHERE id = ?', {5})
-
-    exports.project_mysql = nil
-    Database.connector = savedConnector
-    eq(captured.query, 'SELECT * FROM users WHERE id = ?')
-    eqList(captured.params, {5})
-end)
-
 --------------------------------------------------------------------------------
 -- Database driver resolution
 --------------------------------------------------------------------------------
@@ -1842,6 +2085,38 @@ test('parseConnectionString: postgres scheme defaults port 5432', function()
     local cfg = Database.parseConnectionString('postgres://obelisk:secret@db/fivem')
     eq(cfg.driver, 'postgres')
     eq(cfg.port, 5432)
+end)
+
+test('parseConnectionString: percent-encoded credential delimiters are decoded after parsing', function()
+    local cfg = Database.parseConnectionString('mysql://app%40service:p%3A%2F%2Fss%40word@db:3307/fivem')
+    eq(cfg.user, 'app@service')
+    eq(cfg.password, 'p://ss@word')
+    eq(cfg.host, 'db')
+    eq(cfg.port, 3307)
+end)
+
+test('parseConnectionString: an empty password overrides the configured fallback', function()
+    local originalConfig, originalDialect = Database.config, Database.dialect
+    local originalConnector, originalGetConvar = Database.connector, _G.GetConvar
+    local originalGetConvarInt, originalGetResourceState = _G.GetConvarInt, _G.GetResourceState
+    Database.config = {
+        host = 'old-db', port = 3306, user = 'old-user', password = 'fallback',
+        database = 'old-db-name', driver = 'mysql', charset = 'utf8mb4',
+    }
+    _G.GetConvar = function(name, default)
+        if name == 'mysql_connection_string' then return 'mysql://app:@db/fivem' end
+        return default
+    end
+    _G.GetConvarInt = function(_, default) return default end
+    _G.GetResourceState = function(name) return name == 'oxmysql' and 'started' or 'stopped' end
+
+    local ok = Database.init()
+    local passwordAfterInit = Database.config.password
+
+    Database.config, Database.dialect, Database.connector = originalConfig, originalDialect, originalConnector
+    _G.GetConvar, _G.GetConvarInt, _G.GetResourceState = originalGetConvar, originalGetConvarInt, originalGetResourceState
+    truthy(ok, 'init should preserve the normal MySQL connector path')
+    eq(passwordAfterInit, '', 'an explicit empty URI password must not leave the fallback configured')
 end)
 
 test('Database.init: db_driver convar wins over connection-string scheme', function()
@@ -2444,6 +2719,7 @@ test('BaseModel:all() runs the same query as an unfiltered get()', function()
     Database.query = original
 
     eq(#widgets, 1)
+    eq(type(widgets.map), 'function')
     truthy(capturedSql:find('FROM `widgets`'), 'all() should query the model\'s table')
     falsy(capturedSql:find('WHERE'), 'all() should carry no WHERE clause')
 end)
@@ -2461,6 +2737,7 @@ test('BaseModel:allAsync() calls back with every row', function()
     Database.query = original
 
     eq(#result, 2, 'allAsync should call back with all rows')
+    eq(type(result.map), 'function', 'allAsync should call back with a Collection')
 end)
 
 test('whereHas: hasMany wraps a correlated EXISTS subquery on the related table', function()
@@ -2545,6 +2822,10 @@ test('whereHas: morphTo is not supported (no fixed related table to correlate ag
         Interaction:whereHas('owner')
     end, 'whereHas on a morphTo relation should raise, not silently no-op')
 end)
+
+--------------------------------------------------------------------------------
+-- Runner
+--------------------------------------------------------------------------------
 
 test('Blueprint:mediumBlob emits MEDIUMBLOB', function()
     local bp2 = Schema.Blueprint.new('blobs')

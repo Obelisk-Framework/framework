@@ -1,5 +1,6 @@
 --- QueryBuilder - Fluent interface for building SQL queries
 --- Inspired by Laravel's Eloquent Query Builder
+
 QueryBuilder = {}
 QueryBuilder.__index = QueryBuilder
 
@@ -558,7 +559,7 @@ function QueryBuilder:get()
     local sql, params = self:toSql()
     local results = Database.query(sql, params)
     if not self.model then
-        return results
+        return type(results) == 'table' and Collection.new(results) or results
     end
     local models = {}
     for _, result in ipairs(results) do
@@ -569,7 +570,7 @@ function QueryBuilder:get()
             self.model:eagerLoad(models, path)
         end
     end
-    return models
+    return Collection.new(models)
 end
 
 --- Compatibility alias for plugins that still call the older explicit sync
@@ -672,7 +673,8 @@ end
 --- Update data (sync)
 --- @param data table Key-value pairs
 --- @param options table|nil Transaction options, including expectedAffectedRows
---- @return number affectedRows
+--- @return number|nil affectedRows, nil while a batch transaction is deferred
+--- @return string|nil 'deferred' when the write is queued for native batch commit
 function QueryBuilder:update(data, options)
     local sql, values = self:buildUpdateSql(data)
     return Database.update(sql, values, options)
@@ -717,7 +719,8 @@ end
 
 --- Delete records (sync)
 --- @param options table|nil Transaction options, including expectedAffectedRows
---- @return number affectedRows
+--- @return number|nil affectedRows, nil while a batch transaction is deferred
+--- @return string|nil 'deferred' when the write is queued for native batch commit
 function QueryBuilder:delete(options)
     local sql = self:buildDeleteSql()
     return Database.update(sql, self.params, options)

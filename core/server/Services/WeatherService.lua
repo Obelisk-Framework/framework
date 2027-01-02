@@ -1,7 +1,7 @@
 WeatherService = {}
 
 local WEATHER_GRAPH = {
-    CLEAR    = { CLEAR=0.4, CLOUDS=0.4, SMOG=0.1, FOGGY=0.1 },
+    CLEAR    = { CLEAR=0.4, CLOUDS=0.4, SMOG=0.1, FOGGY=0.1, SNOW=0.1 },
     CLOUDS   = { CLEAR=0.3, CLOUDS=0.2, OVERCAST=0.4, FOGGY=0.1 },
     OVERCAST = { CLOUDS=0.2, OVERCAST=0.2, RAIN=0.4, FOGGY=0.2 },
     RAIN     = { OVERCAST=0.3, RAIN=0.4, THUNDER=0.3 },

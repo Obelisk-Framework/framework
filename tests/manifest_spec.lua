@@ -73,9 +73,13 @@ end
 
 local moduleServer = assert(manifest:find("'modules/*?/server/**/*.lua'", 1, true))
 local pluginServer = assert(manifest:find("'plugins/*?/server/**/*.lua'", 1, true))
+local entityGroupService = assert(manifest:find("'core/server/Services/streaming/EntityGroupService.lua'", 1, true))
+local coreServices = assert(manifest:find("'core/server/Services/*.lua'", 1, true))
 local serverBootstrap = assert(manifest:find("'core/server/bootstrap.lua'", 1, true))
 assert(moduleServer < serverBootstrap and pluginServer < serverBootstrap,
     'module and plugin server scripts must load before bootstrap consumes their globals')
+assert(entityGroupService < coreServices,
+    'group entity service must load before the top-level service glob consumes its registry')
 
 local moduleClient = assert(manifest:find("'modules/*?/client/**/*.lua'", 1, true))
 local pluginClient = assert(manifest:find("'plugins/*?/client/**/*.lua'", 1, true))

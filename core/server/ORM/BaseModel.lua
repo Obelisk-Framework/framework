@@ -529,6 +529,9 @@ end
 --- @return BaseModel|nil self outside a transaction, nil inside until commit
 --- @return string|nil 'deferred' inside Database.transaction
 function BaseModel:update(attributes, options)
+    if not Database.inTransaction() and options and options.expectedAffectedRows ~= nil then
+        error('[ORM] expectedAffectedRows requires an active Database.transaction.', 2)
+    end
     if Database.inTransaction() then
         return deferInstanceUpdate(self, attributes, options)
     end
@@ -544,6 +547,9 @@ end
 --- @return boolean|nil True outside a transaction, nil inside until commit
 --- @return string|nil 'deferred' inside Database.transaction
 function BaseModel:delete(options)
+    if not Database.inTransaction() and options and options.expectedAffectedRows ~= nil then
+        error('[ORM] expectedAffectedRows requires an active Database.transaction.', 2)
+    end
     if not self.exists then
         return false
     end
@@ -755,12 +761,24 @@ local function collectRelationValues(instances, getValue)
     local values = {}
     for _, inst in ipairs(instances) do
         local value = getValue(inst)
-        if value ~= nil then
+        if value ~= nil and value ~= Database.NULL then
             table.insert(values, value)
         end
     end
     return values
 end
+
+--- Normalize numeric IDs from SQL drivers without conflating string keys with
+--- leading zeros. A driver may return 4 while the owner holds the bound string
+--- "4"; both identify the same integer key, but "004" remains distinct.
+local function relationIdentityKey(value)
+    if type(value) == 'number' then
+        return tostring(math.tointeger(value) or value)
+    end
+    return value
+end
+
+local PIVOT_OWNER_KEY = '__obelisk_pivot_owner_key'
 
 local function eagerLoadHasOneOrMany(segment, relation, related, instances, single)
     local localValues = collectRelationValues(instances, function(inst)
@@ -771,12 +789,12 @@ local function eagerLoadHasOneOrMany(segment, relation, related, instances, sing
         or {}
     local byForeign = {}
     for _, row in ipairs(rows) do
-        local fk = row.attributes[relation.foreignKey]
+        local fk = relationIdentityKey(row.attributes[relation.foreignKey])
         byForeign[fk] = byForeign[fk] or {}
         table.insert(byForeign[fk], row)
     end
     for _, inst in ipairs(instances) do
-        local matches = byForeign[inst.attributes[relation.localKey]] or {}
+        local matches = byForeign[relationIdentityKey(inst.attributes[relation.localKey])] or {}
         local value = matches
         if single then value = matches[1] end
         inst.relations[segment] = value
@@ -806,27 +824,22 @@ local function eagerLoadMorphOneOrMany(segment, relation, related, instances, si
     if single then
         local byOwnerId = {}
         for _, row in ipairs(rows) do
-            byOwnerId[row.attributes[relation.ownerIdKey]] = row
+            byOwnerId[relationIdentityKey(row.attributes[relation.ownerIdKey])] = row
         end
         for _, inst in ipairs(instances) do
-            inst.relations[segment] = byOwnerId[inst.attributes[relation.localKey]]
+            inst.relations[segment] = byOwnerId[relationIdentityKey(inst.attributes[relation.localKey])]
             inst.__loaded[segment] = true
         end
     else
         local byOwnerId = {}
-        for _, inst in ipairs(instances) do
-            inst.relations[segment] = {}
-            inst.__loaded[segment] = true
-            local localValue = inst.attributes[relation.localKey]
-            if localValue ~= nil then
-                byOwnerId[localValue] = inst
-            end
-        end
         for _, row in ipairs(rows) do
-            local owner = byOwnerId[row.attributes[relation.ownerIdKey]]
-            if owner then
-                table.insert(owner.relations[segment], row)
-            end
+            local ownerKey = relationIdentityKey(row.attributes[relation.ownerIdKey])
+            byOwnerId[ownerKey] = byOwnerId[ownerKey] or {}
+            table.insert(byOwnerId[ownerKey], row)
+        end
+        for _, inst in ipairs(instances) do
+            inst.relations[segment] = byOwnerId[relationIdentityKey(inst.attributes[relation.localKey])] or {}
+            inst.__loaded[segment] = true
         end
     end
 end
@@ -861,10 +874,10 @@ local EAGER_LOAD_STRATEGIES = {
                 or {}
             local byOwner = {}
             for _, row in ipairs(rows) do
-                byOwner[row.attributes[relation.ownerKey]] = row
+                byOwner[relationIdentityKey(row.attributes[relation.ownerKey])] = row
             end
             for _, inst in ipairs(instances) do
-                inst.relations[segment] = byOwner[inst.attributes[relation.foreignKey]]
+                inst.relations[segment] = byOwner[relationIdentityKey(inst.attributes[relation.foreignKey])]
                 inst.__loaded[segment] = true
             end
         end,
@@ -881,7 +894,9 @@ local EAGER_LOAD_STRATEGIES = {
             -- instead of being handed to every instance indiscriminately.
             local pivotFkColumn = relation.pivotTable .. '.' .. relation.foreignPivotKey
             local rows = #localIds > 0 and related:newQuery()
-                :select({related.table .. '.*', pivotFkColumn})
+                :selectRaw(QueryBuilder.quoteIdentifier(related.table .. '.*') .. ', '
+                    .. QueryBuilder.quoteIdentifier(pivotFkColumn) .. ' AS '
+                    .. QueryBuilder.quoteIdentifier(PIVOT_OWNER_KEY))
                 :join(relation.pivotTable,
                       related.table .. '.' .. related.primaryKey,
                       '=',
@@ -889,33 +904,28 @@ local EAGER_LOAD_STRATEGIES = {
                 :whereIn(pivotFkColumn, localIds)
                 :get() or {}
             local byOwner = {}
-            for _, inst in ipairs(instances) do
-                inst.relations[segment] = {}
-                inst.__loaded[segment] = true
-                local localId = inst.attributes[inst.primaryKey]
-                if localId ~= nil then
-                    byOwner[localId] = inst
-                end
-            end
-            -- Intern one shared model instance per unique related primary key.
-            -- Each joined pivot row otherwise produces its OWN distinct instance
-            -- even when it's the same related row shared by multiple owners
-            -- (e.g. one tag on two posts), which breaks the seenIds dedup in
-            -- eagerLoad's dot-path recursion below since it keys on primary
-            -- key expecting one shared object per row, like hasOne/hasMany/
-            -- belongsTo already provide via their byForeign/byOwner tables.
+            -- Reuse a hydrated related model when multiple pivot rows target it.
             local byRelatedId = {}
             for _, row in ipairs(rows) do
-                local owner = byOwner[row.attributes[relation.foreignPivotKey]]
-                if owner then
+                local ownerKey = relationIdentityKey(row.attributes[PIVOT_OWNER_KEY])
+                row.attributes[PIVOT_OWNER_KEY] = nil
+                row.original[PIVOT_OWNER_KEY] = nil
+
+                if ownerKey ~= nil then
                     local relatedId = row.attributes[row.primaryKey]
-                    local shared = byRelatedId[relatedId]
+                    local relatedKey = relationIdentityKey(relatedId)
+                    local shared = byRelatedId[relatedKey]
                     if not shared then
                         shared = row
-                        byRelatedId[relatedId] = shared
+                        byRelatedId[relatedKey] = shared
                     end
-                    table.insert(owner.relations[segment], shared)
+                    byOwner[ownerKey] = byOwner[ownerKey] or {}
+                    table.insert(byOwner[ownerKey], shared)
                 end
+            end
+            for _, inst in ipairs(instances) do
+                inst.relations[segment] = byOwner[relationIdentityKey(inst.attributes[inst.primaryKey])] or {}
+                inst.__loaded[segment] = true
             end
         end,
     },
@@ -956,13 +966,14 @@ local EAGER_LOAD_STRATEGIES = {
                     if #ids > 0 then
                         local rows = model:newQuery():whereIn(model.primaryKey, ids):get()
                         for _, row in ipairs(rows) do
-                            byId[row.attributes[model.primaryKey]] = row
+                            byId[relationIdentityKey(row.attributes[model.primaryKey])] = row
                         end
                     end
                 end
                 for _, inst in ipairs(group) do
                     local ownerId = inst.attributes[relation.ownerIdKey]
-                    inst.relations[segment] = model and ownerId ~= nil and byId[ownerId] or nil
+                    inst.relations[segment] = model and ownerId ~= nil and ownerId ~= Database.NULL
+                        and byId[relationIdentityKey(ownerId)] or nil
                     inst.__loaded[segment] = true
                 end
             end
@@ -1000,17 +1011,14 @@ function BaseModel:eagerLoad(instances, path)
 
     if rest ~= '' then
         local nextLevelInstances = {}
-        local seenIds = {}
+        local seenInstances = {}
         for _, inst in ipairs(instances) do
             local rel = inst.relations[segment]
             local relList = strategy.isList and rel or {rel}
             for _, relInst in ipairs(relList) do
-                if relInst then
-                    local id = relInst.attributes[relInst.primaryKey]
-                    if not seenIds[id] then
-                        seenIds[id] = true
-                        table.insert(nextLevelInstances, relInst)
-                    end
+                if relInst and not seenInstances[relInst] then
+                    seenInstances[relInst] = true
+                    table.insert(nextLevelInstances, relInst)
                 end
             end
         end

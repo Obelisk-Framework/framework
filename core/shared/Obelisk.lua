@@ -119,6 +119,21 @@ if isServer then
         end)
     end
 
+    --- Register a command for connected players. Console invocations and
+    --- sources without a Player are ignored. Native RegisterCommand remains
+    --- available for commands that also accept console execution.
+    --- @param name string
+    --- @param handler function(player, args, rawCommand)
+    --- @param restricted boolean|nil Passed through to native RegisterCommand
+    function Obelisk.registerCommand(name, handler, restricted)
+        RegisterCommand(name, function(source, args, rawCommand)
+            if source == 0 then return end
+            local player = PlayerService.get(source)
+            if not player then return end
+            handler(player, args, rawCommand)
+        end, restricted == true)
+    end
+
     function Obelisk.emitServer()
         error('Obelisk.emitServer can only be called from the client', 2)
     end
