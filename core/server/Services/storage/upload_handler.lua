@@ -116,7 +116,7 @@ SetHttpHandler(function(req, res)
       end
 
       local parts = parseMultipart(body, boundary)
-      local token = parts.token and parts.token.value
+      local token = req.headers['x-storage-token'] or (parts.token and parts.token.value)
       local pending = token and Storage.consumeUploadToken(token)
       if not pending then
         res:writeHead(403, {})

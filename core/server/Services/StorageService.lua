@@ -91,6 +91,21 @@ function Storage.url(key)
   return adapter.url(key)
 end
 
+--- @return string externally reachable URL for the resource-scoped upload handler
+function Storage.uploadUrl()
+  if not Storage.ready then
+    error('[Storage] not initialized — Storage.init() must succeed before use', 2)
+  end
+
+  local baseUrl = GetConvar('storage_public_url', '')
+  if baseUrl == '' then
+    baseUrl = 'http://127.0.0.1:' .. tostring(GetConvarInt('storage_http_port', 30120))
+  end
+  baseUrl = baseUrl:gsub('/+$', '')
+
+  return baseUrl .. '/' .. GetCurrentResourceName() .. '/storage/upload'
+end
+
 local PENDING_UPLOADS = {} -- token -> { key, contentType, expiresAt }
 local TOKEN_TTL_SECONDS = 60
 
