@@ -1,4 +1,5 @@
 --- Pure coordinate and numeric helpers shared by client and server code.
+--- Examples: Math.clamp(12, 0, 10) -> 10; Math.lerp(0, 10, 0.5) -> 5.
 Math = Math or {}
 
 --- Return the squared 3D distance between two vector3/table points.
@@ -27,6 +28,35 @@ end
 --- @return boolean
 function Math.isWithinDistance(a, b, maxDistance)
     return maxDistance >= 0 and Math.distanceSquared(a, b) <= maxDistance * maxDistance
+end
+
+--- Clamp to inclusive bounds; `min` must not exceed `max`.
+function Math.clamp(value, min, max)
+    if min > max then error('Math.clamp: min must be <= max', 2) end
+    return math.max(min, math.min(max, value))
+end
+
+--- Round to decimal places; midpoints go away from zero. `decimals` defaults to 0.
+function Math.round(value, decimals)
+    if decimals == nil then decimals = 0 end
+    if type(decimals) ~= 'number' or decimals < 0 or decimals % 1 ~= 0 then
+        error('Math.round: decimals must be a non-negative integer', 2)
+    end
+
+    local scale = 10 ^ decimals
+    local scaled = value * scale
+    local rounded = scaled >= 0 and math.floor(scaled + 0.5) or math.ceil(scaled - 0.5)
+    return rounded / scale
+end
+
+--- Linearly interpolate; `t` is not clamped.
+function Math.lerp(a, b, t)
+    return a + (b - a) * t
+end
+
+--- Normalize degrees to the half-open range [0, 360).
+function Math.normalizeHeading(degrees)
+    return degrees % 360.0
 end
 
 return Math
