@@ -4,7 +4,6 @@ local scriptDir = arg[0]:match('(.*/)') or './'
 local ROOT = scriptDir .. '..'
 
 dofile(scriptDir .. 'support/fivem_stubs.lua')
-local makeFakeQueryBuilderModule = dofile(scriptDir .. 'support/fake_query_builder.lua')
 
 _G.Obelisk = _G.Obelisk or {
     on = function(eventName, callback) AddEventHandler(eventName, callback) end,
@@ -22,14 +21,33 @@ local function eq(actual, expected, msg)
     end
 end
 
---- Fresh ActionService + PreferenceService + KeybindService against a fake
---- DB, with one pre-registered action carrying a default_key.
-local function freshServices(tables)
-    _G.QueryBuilder = makeFakeQueryBuilderModule(tables or {})
-    _G.Database = { isReady = function() return true end, now = function() return 0 end }
+--- Fresh ActionService + KeybindService with an optional in-memory preference
+--- adapter, and one pre-registered action carrying a default_key.
+local function freshServices(withAdapter)
+    _G.Database = { isReady = function() return false end }
     dofile(ROOT .. '/core/server/Services/ActionService.lua')
-    dofile(ROOT .. '/modules/oblsk_preferences/server/services/PreferenceService.lua')
     local KeybindService = dofile(ROOT .. '/core/server/Services/KeybindService.lua')
+
+    if withAdapter ~= false then
+        local preferences = {}
+        local function storageKey(scope, ownerId, key)
+            return scope .. ':' .. tostring(ownerId) .. ':' .. key
+        end
+        KeybindService.registerPreferenceAdapter({
+            resolveIds = function(player)
+                return player.accountId, player.characterId
+            end,
+            get = function(scope, ownerId, key)
+                return preferences[storageKey(scope, ownerId, key)]
+            end,
+            set = function(scope, ownerId, key, value)
+                preferences[storageKey(scope, ownerId, key)] = value
+            end,
+            clear = function(scope, ownerId, key)
+                preferences[storageKey(scope, ownerId, key)] = nil
+            end,
+        })
+    end
 
     ActionService.register('vehicle:seatbelt', function() end, {label = 'Seatbelt', default_key = 'B'})
     ActionService.register('interaction:point', function() end, {label = 'Point', default_key = 'B'})
@@ -39,41 +57,35 @@ local function freshServices(tables)
 end
 
 test('resolve: returns the action default when no override exists', function()
-    local tables = {}
-    local KeybindService = freshServices(tables)
+    local KeybindService = freshServices()
     eq(KeybindService.resolve('vehicle:seatbelt', nil, nil), 'B')
 end)
 
 test('resolve: returns nil for an action with no default and no override', function()
-    local tables = {}
-    local KeybindService = freshServices(tables)
+    local KeybindService = freshServices()
     eq(KeybindService.resolve('phone:toggle-dock', nil, nil), nil)
 end)
 
 test('resolve: account override beats the default', function()
-    local tables = {}
-    local KeybindService = freshServices(tables)
+    local KeybindService = freshServices()
     KeybindService.setOverride('account', 1, 'vehicle:seatbelt', 'J')
     eq(KeybindService.resolve('vehicle:seatbelt', 1, nil), 'J')
 end)
 
 test('resolve: character override beats account override', function()
-    local tables = {}
-    local KeybindService = freshServices(tables)
+    local KeybindService = freshServices()
     KeybindService.setOverride('account', 1, 'vehicle:seatbelt', 'J')
     KeybindService.setOverride('character', 5, 'vehicle:seatbelt', 'K')
     eq(KeybindService.resolve('vehicle:seatbelt', 1, 5), 'K')
 end)
 
-test('resolve: nil accountId/characterId still resolves the default (no optional modules installed)', function()
-    local tables = {}
-    local KeybindService = freshServices(tables)
-    eq(KeybindService.resolve('vehicle:seatbelt', nil, nil), 'B')
+test('resolve: no adapter still resolves the default with identity ids', function()
+    local KeybindService = freshServices(false)
+    eq(KeybindService.resolve('vehicle:seatbelt', 1, 5), 'B')
 end)
 
 test('clearOverride: falls resolution back to the tier below', function()
-    local tables = {}
-    local KeybindService = freshServices(tables)
+    local KeybindService = freshServices()
     KeybindService.setOverride('account', 1, 'vehicle:seatbelt', 'J')
     KeybindService.setOverride('character', 5, 'vehicle:seatbelt', 'K')
 
@@ -85,8 +97,7 @@ test('clearOverride: falls resolution back to the tier below', function()
 end)
 
 test('resolveAll: returns every registered action, sharing a key across two actions is not an error', function()
-    local tables = {}
-    local KeybindService = freshServices(tables)
+    local KeybindService = freshServices()
     local all = KeybindService.resolveAll(nil, nil)
     eq(all['vehicle:seatbelt'], 'B')
     eq(all['interaction:point'], 'B')
@@ -94,9 +105,72 @@ test('resolveAll: returns every registered action, sharing a key across two acti
 end)
 
 test('setOverride: rejects an unknown scope', function()
-    local tables = {}
-    local KeybindService = freshServices(tables)
+    local KeybindService = freshServices()
     local ok = pcall(KeybindService.setOverride, 'vehicle', 1, 'vehicle:seatbelt', 'J')
+    eq(ok, false)
+end)
+
+test('syncToClient: identity modules without a preference adapter still use defaults', function()
+    local KeybindService = freshServices(false)
+    AccountService = { getAccountId = function() error('core must not resolve identities') end }
+    CharacterService = { getActiveCharacterId = function() error('core must not resolve identities') end }
+    PreferenceService = nil
+
+    local sent
+    local player = {
+        getSource = function() return 42 end,
+        emit = function(_, eventName, payload)
+            eq(eventName, 'core:server:keybinds-sync')
+            sent = payload
+        end,
+    }
+    KeybindService.syncToClient(player)
+    eq(sent['vehicle:seatbelt'], 'B')
+end)
+
+test('setOverride and clearOverride report when persistence is unavailable', function()
+    local KeybindService = freshServices(false)
+    local ok, reason = KeybindService.setOverride('account', 1, 'vehicle:seatbelt', 'J')
+    eq(ok, false)
+    eq(reason, 'preference adapter is not registered')
+    ok, reason = KeybindService.clearOverride('account', 1, 'vehicle:seatbelt')
+    eq(ok, false)
+    eq(reason, 'preference adapter is not registered')
+end)
+
+test('setOverride and clearOverride forward adapter failures', function()
+    local KeybindService = freshServices(false)
+    KeybindService.registerPreferenceAdapter({
+        resolveIds = function() return nil, nil end,
+        get = function() return nil end,
+        set = function() return false, 'storage unavailable' end,
+        clear = function() return false, 'storage unavailable' end,
+    })
+    local ok, reason = KeybindService.setOverride('account', 1, 'vehicle:seatbelt', 'J')
+    eq(ok, false)
+    eq(reason, 'storage unavailable')
+    ok, reason = KeybindService.clearOverride('account', 1, 'vehicle:seatbelt')
+    eq(ok, false)
+    eq(reason, 'storage unavailable')
+end)
+
+test('registerPreferenceAdapter validates adapter functions and rejects duplicates', function()
+    local KeybindService = freshServices(false)
+    local ok = pcall(KeybindService.registerPreferenceAdapter, {})
+    eq(ok, false)
+
+    KeybindService.registerPreferenceAdapter({
+        resolveIds = function() end,
+        get = function() end,
+        set = function() end,
+        clear = function() end,
+    })
+    ok = pcall(KeybindService.registerPreferenceAdapter, {
+        resolveIds = function() end,
+        get = function() end,
+        set = function() end,
+        clear = function() end,
+    })
     eq(ok, false)
 end)
 

@@ -7,6 +7,7 @@ dofile(ROOT .. '/core/server/ORM/Dialects/Init.lua')
 dofile(ROOT .. '/core/server/ORM/Dialects/MySQL.lua')
 dofile(ROOT .. '/core/server/ORM/Dialects/Postgres.lua')
 dofile(ROOT .. '/core/server/ORM/Database.lua')
+dofile(ROOT .. '/core/server/ORM/Collection.lua')
 dofile(ROOT .. '/core/server/ORM/QueryBuilder.lua')
 dofile(ROOT .. '/core/server/ORM/BaseModel.lua')
 
@@ -179,6 +180,7 @@ test('getAsync waits for hydration and nested eager-load I/O before completion',
     end
     Parent:with('children.detail'):getAsync(function(models)
         completed = completed + 1
+        eq(type(models.map), 'function')
         eq(models[1].metadata.ready, true)
         eq(models[1].children[1].detail.id, 3)
     end)
@@ -210,7 +212,7 @@ for _, kind in ipairs({ 'hasOne', 'hasMany', 'belongsTo', 'belongsToMany', 'morp
             coroutine.yield('read')
             local row = { id = 9 }
             if kind == 'hasOne' or kind == 'hasMany' then row.related_id = 1 end
-            if kind == 'belongsToMany' then row.owner_id = 1 end
+            if kind == 'belongsToMany' then row.__obelisk_pivot_owner_key = 1 end
             if kind == 'morphOne' or kind == 'morphMany' then
                 row.owner_id = 1
                 row.owner_type = 'Owner'
@@ -246,6 +248,27 @@ test('nil relations are cached and unsaved deletion completes immediately', func
     owner:deleteAsync(function(value) eq(value, false); callbacks = callbacks + 1 end)
     eq(callbacks, 3)
     eq(#threads, 1)
+end)
+
+test('loadAsync belongsTo uses the configured owner key', function()
+    local Customer = BaseModel:extend('customers')
+    local Order = BaseModel:extend('orders')
+    function Order.relations:customer() return self:belongsTo(Customer, 'customer_code', 'code') end
+
+    Database.executeQuery = function(sql, params)
+        assert(sql:find('WHERE `code` IN (?)', 1, true), 'belongsTo queries the configured owner key')
+        eq(params[1], 'cust-1')
+        coroutine.yield('read')
+        return {{id = 10, code = 'cust-1'}}
+    end
+
+    local order = Order.new({customer_code = 'cust-1'})
+    local customer
+    order:loadAsync('customer', function(value) customer = value end)
+    eq(customer, nil)
+    eq(resume(threads[1]), 'read')
+    finish()
+    eq(customer.id, 10)
 end)
 
 test('writes work without callbacks and failed writes do not fire success hooks', function()
