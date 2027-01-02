@@ -943,19 +943,19 @@ test('BaseModel hydration uses custom receiver factories before syncing original
     Widget.hidden = { 'secret' }
     Widget.casts = { metadata = 'json' }
 
-    local childNew = Widget.new
     local factoryCalls, observed = 0, nil
     Widget.new = function(attributes)
         factoryCalls = factoryCalls + 1
-        local instance = childNew(attributes)
+        local instance = BaseModel.new(attributes)
+        setmetatable(instance, Widget)
         instance.syncOriginal = function(model)
             observed = {
-                model.table,
-                model.primaryKey,
-                model.timestamps,
-                model.fillable,
-                model.hidden,
-                model.casts,
+                rawget(model, 'table'),
+                rawget(model, 'primaryKey'),
+                rawget(model, 'timestamps'),
+                rawget(model, 'fillable'),
+                rawget(model, 'hidden'),
+                rawget(model, 'casts'),
             }
             return BaseModel.syncOriginal(model)
         end
