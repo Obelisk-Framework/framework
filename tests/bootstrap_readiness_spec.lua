@@ -49,7 +49,7 @@ local function boot(databaseAvailable, withItems)
     LoadResourceFile = function(_, path) return files[path] end
     Schema = {hasTable = function() return true end}
     MigrationService = {runPackages = function() return true end}
-    ActionService = {flushPendingRegistrations = function() end, register = function() end}
+    ActionService = {sync = function() return true end, register = function() end}
     EntityStreamerService = {init = function() end}
     InteractionService = {load = function() startupEvents[#startupEvents + 1] = 'interaction_load' end}
     SchedulerService = {startTickLoop = function() startupEvents[#startupEvents + 1] = 'scheduler_start' end}

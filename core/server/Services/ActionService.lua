@@ -2,26 +2,66 @@
 --- Actions are named operations that can be triggered from various sources
 --- (keybinds, interactions, UI, etc.)
 ActionService = {}
-ActionService.registry = {}
-ActionService.idToActionId = {}
-ActionService.pendingRegistrations = {}
+local definitions = InternalDefinitionRegistry
+local idToActionId = {}
+local pendingRegistrations = {}
+
+local function copy(value, seen)
+    if type(value) ~= 'table' then return value end
+    seen = seen or {}
+    if seen[value] then return seen[value] end
+
+    local result = {}
+    seen[value] = result
+    for key, item in pairs(value) do
+        result[copy(key, seen)] = copy(item, seen)
+    end
+    local metatable = getmetatable(value)
+    if type(metatable) == 'table' then setmetatable(result, metatable) end
+    return result
+end
+
+local function metadata(entry)
+    if not entry then return nil end
+    return {
+        id = entry.id,
+        identifier = entry.identifier,
+        dbId = entry.dbId,
+        options = copy(entry.options),
+    }
+end
 
 --- Register a new action
 --- @param actionId string Unique identifier for the action
 --- @param handler function Function to execute: function(player, data)
 --- @param options table Optional metadata (description, etc.)
 function ActionService.register(actionId, handler, options)
-    options = options or {}
-    if ActionService.registry[actionId] then
-        print('[ActionService] Warning: Overwriting existing action: ' .. actionId)
+    if type(actionId) ~= 'string' or actionId == '' then
+        error('ActionService.register: actionId must be a non-empty string', 2)
+    end
+    if type(handler) ~= 'function' then
+        error('ActionService.register: handler must be a function', 2)
+    end
+    if options ~= nil and type(options) ~= 'table' then
+        error('ActionService.register: options must be a table', 2)
     end
 
-    ActionService.registry[actionId] = { id = actionId, dbId = ActionService.registry[actionId] and ActionService.registry[actionId].dbId or nil, handler = handler, options = options }
-    table.insert(ActionService.pendingRegistrations, actionId)
+    local entry = {
+        id = actionId,
+        identifier = actionId,
+        dbId = nil,
+        handler = handler,
+        options = copy(options or {}),
+    }
+    if not definitions.register('action', actionId, entry) then
+        return false
+    end
 
+    table.insert(pendingRegistrations, actionId)
     if Database.isReady() then
         ActionService.flushPendingRegistrations()
     end
+    return true
 end
 
 --- Persists every queued registration into the `actions` table. Safe to
@@ -31,8 +71,8 @@ end
 --- flush anything that was registered earlier (before the DB existed).
 function ActionService.flushPendingRegistrations()
     local stillPending = {}
-    for _, actionId in ipairs(ActionService.pendingRegistrations) do
-        local entry = ActionService.registry[actionId]
+    for _, actionId in ipairs(pendingRegistrations) do
+        local entry = definitions.get('action', actionId)
         if entry and not entry.dbId then
             local options = entry.options
             local existing = Action:where('name', actionId):first()
@@ -50,51 +90,51 @@ function ActionService.flushPendingRegistrations()
                     description = options.description,
                     options = options,
                 })
-                dbId = action.id
+                dbId = action and action.id
             end
             if dbId then
                 entry.dbId = dbId
-                ActionService.idToActionId[dbId] = actionId
-                print('[ActionService] Registered action: ' .. actionId .. ' (db id ' .. dbId .. ')')
+                idToActionId[dbId] = actionId
+                print('[ActionService] Registered action: ' .. actionId .. ' (db id ' .. tostring(dbId) .. ')')
             else
                 print('[ActionService] ERROR: failed to persist action "' .. actionId .. '" to the actions table')
                 table.insert(stillPending, actionId)
             end
         end
     end
-    ActionService.pendingRegistrations = stillPending
+    pendingRegistrations = stillPending
+    if #stillPending > 0 then return false, 'persistence_failed' end
+    return true
+end
+
+--- Reconcile action registrations with the available database before
+--- allowing code-defined actions to execute through database-backed checks.
+--- @return boolean success
+--- @return string|nil reason
+function ActionService.sync()
+    if not Database.isReady() and not Database.connector then
+        return false, 'database_not_ready'
+    end
+
+    local ok, synced, reason = pcall(ActionService.flushPendingRegistrations)
+    if not ok then return false, tostring(synced) end
+    if not synced then return false, reason end
+
+    definitions.setSynchronized(true)
+    return true
 end
 
 --- @param actionId string
 --- @return number|nil
 function ActionService.getDbId(actionId)
-    local entry = ActionService.registry[actionId]
-    return entry and entry.dbId
+    local entry = definitions.get('action', actionId)
+    return entry and entry.dbId or nil
 end
 
 --- @param dbId number
 --- @return string|nil
 function ActionService.resolveDbId(dbId)
-    return ActionService.idToActionId[dbId]
-end
-
-local function copyActionData(value, copies)
-    if type(value) ~= 'table' then return value end
-
-    copies = copies or {}
-    if copies[value] then return copies[value] end
-
-    local copy = {}
-    copies[value] = copy
-    for key, nested in pairs(value) do
-        copy[copyActionData(key, copies)] = copyActionData(nested, copies)
-    end
-
-    local metatable = getmetatable(value)
-    if type(metatable) == 'table' then
-        setmetatable(copy, metatable)
-    end
-    return copy
+    return idToActionId[dbId]
 end
 
 --- Execute an action and return its final outcome, awaiting asynchronous work.
@@ -104,7 +144,11 @@ end
 --- @return boolean ok
 --- @return string reason
 function ActionService.execute(player, actionId, data)
-    local action = ActionService.registry[actionId]
+    if not definitions.isSynchronized() then
+        return false, 'not_synced'
+    end
+
+    local action = definitions.get('action', actionId)
 
     if not action then
         print('[ActionService] Error: Action not found: ' .. actionId)
@@ -123,11 +167,11 @@ function ActionService.execute(player, actionId, data)
     local function runAction()
         -- Hooks can inspect and mutate their copy without changing the
         -- parameters that the handler receives after the chain completes.
-        local handlerData = copyActionData(data)
+        local handlerData = copy(data)
         local beforeResults = Hooks.runHookAwaitable(
             'action:before:' .. actionId,
             player,
-            copyActionData(data)
+            copy(data)
         )
         for _, hookResult in ipairs(beforeResults) do
             if hookResult == false then
@@ -152,7 +196,7 @@ function ActionService.execute(player, actionId, data)
 
         -- After-hook errors/timeouts do not undo a handler that already ran
         -- successfully. Hooks logs those failures independently.
-        Hooks.runHookAwaitable('action:after:' .. actionId, player, copyActionData(handlerData))
+        Hooks.runHookAwaitable('action:after:' .. actionId, player, copy(handlerData))
         finish(true, 'ok')
     end
 
@@ -194,26 +238,32 @@ end
 --- @param actionId string
 --- @return table|nil
 function ActionService.get(actionId)
-    return ActionService.registry[actionId]
+    return metadata(definitions.get('action', actionId))
 end
 
 --- Get all registered actions
 --- @return table
 function ActionService.getAll()
-    return ActionService.registry
+    local result = {}
+    for actionId, entry in pairs(definitions.all('action')) do
+        result[actionId] = metadata(entry)
+    end
+    return result
 end
 
 --- Check if action exists
 --- @param actionId string
 --- @return boolean
 function ActionService.exists(actionId)
-    return ActionService.registry[actionId] ~= nil
+    return definitions.get('action', actionId) ~= nil
 end
 
 --- Unregister an action
 --- @param actionId string
 function ActionService.unregister(actionId)
-    ActionService.registry[actionId] = nil
+    local entry = definitions.get('action', actionId)
+    if entry and entry.dbId then idToActionId[entry.dbId] = nil end
+    definitions.unregister('action', actionId)
     print('[ActionService] Unregistered action: ' .. actionId)
 end
 

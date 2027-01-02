@@ -14,6 +14,7 @@ dofile(ROOT .. '/core/server/ORM/QueryBuilder.lua')
 dofile(ROOT .. '/core/server/ORM/BaseModel.lua')
 dofile(ROOT .. '/core/server/Models/Action.lua')
 dofile(ROOT .. '/core/server/Services/Hooks.lua')
+dofile(ROOT .. '/core/server/Services/internal/DefinitionRegistry.lua')
 
 -- ActionService.lua registers a net event handler via Obelisk.onClient at
 -- module load time. These tests don't exercise the event handler, so a
@@ -59,26 +60,12 @@ end
 
 --- Fakes the `actions` table as an in-memory list, so ActionService.register's
 --- upsert logic (SELECT-then-INSERT-or-UPDATE) can be tested without a real
---- database. Resets between tests.
----
---- Also resets ActionService's own registry/pendingRegistrations/idToActionId
---- for the duration of the test. ActionService.register now caches entry.dbId
---- once an actionId has been persisted, and skips talking to the DB again for
---- that actionId (see flushPendingRegistrations). Since these tables are
---- module-level globals shared across every test in this file, leaving them
---- in place would let a dbId cached by an earlier test hide the DB calls a
---- later test expects to observe against its own fresh fake table.
+--- database. Use a unique identifier for each fixture because definitions
+--- intentionally remain in the private registry for the process lifetime.
 local function withFakeActionsTable(fn)
     local rows = {}
     local nextId = 1
     local inserts, updates = 0, 0
-
-    local savedRegistry = ActionService.registry
-    local savedIdToActionId = ActionService.idToActionId
-    local savedPending = ActionService.pendingRegistrations
-    ActionService.registry = {}
-    ActionService.idToActionId = {}
-    ActionService.pendingRegistrations = {}
 
     local original = Database.executeQuery
     Database.executeQuery = function(query, params)
@@ -115,10 +102,20 @@ local function withFakeActionsTable(fn)
 
     local ok, err = pcall(fn, function() return {rows = rows, inserts = inserts, updates = updates} end)
     Database.executeQuery = original
-    ActionService.registry = savedRegistry
-    ActionService.idToActionId = savedIdToActionId
-    ActionService.pendingRegistrations = savedPending
     if not ok then error(err, 2) end
+end
+
+local nextActionTestId = 1000
+Database.executeQuery = function(query)
+    if query:find('SELECT', 1, true) and query:find('FROM `actions`', 1, true) then
+        return {}
+    elseif query:find('INSERT INTO', 1, true) then
+        nextActionTestId = nextActionTestId + 1
+        return {insertId = nextActionTestId}
+    elseif query:find('UPDATE', 1, true) then
+        return {affectedRows = 1}
+    end
+    return {}
 end
 
 test('register: a brand-new actionId inserts exactly one row', function()
@@ -132,10 +129,19 @@ end)
 
 test('register: registering the same actionId twice never inserts a second row', function()
     withFakeActionsTable(function(get)
-        ActionService.register('test:foo', function() end, {label = 'Foo'})
-        ActionService.register('test:foo', function() end, {label = 'Foo v2'})
+        local messages = {}
+        local originalPrint = print
+        print = function(message) messages[#messages + 1] = tostring(message) end
+        ActionService.register('test:foo-duplicate', function() end, {label = 'Foo'})
+        ActionService.register('test:foo-duplicate', function() end, {label = 'Foo v2'})
+        print = originalPrint
         local state = get()
         eq(#state.rows, 1)
+        eq(ActionService.get('test:foo-duplicate').options.label, 'Foo')
+        truthy(messages[2]:find('Duplicate action identifier "test:foo-duplicate"', 1, true))
+        truthy(messages[2]:find('Keeping the first definition.', 1, true))
+        local _, ownerCount = messages[2]:gsub('tests/action_service_spec.lua:', '')
+        eq(ownerCount, 2)
     end)
 end)
 
@@ -162,11 +168,31 @@ test('resolveDbId: returns nil for an unknown integer id', function()
     eq(ActionService.resolveDbId(999999), nil)
 end)
 
-test('execute: returns the final successful handler outcome', function()
-    ActionService.registry['test:execute-ok'] = {handler = function() return true end}
+test('execute: registered actions are visible immediately and gated until sync', function()
+    local handlerCalls = 0
+    ActionService.register('test:execute-ok', function() handlerCalls = handlerCalls + 1; return true end)
+    truthy(ActionService.exists('test:execute-ok'))
+    eq(ActionService.get('test:execute-ok').handler, nil)
+
+    local beforeSync, beforeReason = ActionService.execute(nil, 'test:execute-ok', {})
+    eq(beforeSync, false)
+    eq(beforeReason, 'not_synced')
+    eq(handlerCalls, 0)
+
+    local synced, syncReason = ActionService.sync()
+    eq(synced, true, syncReason)
     local ok, reason = ActionService.execute(nil, 'test:execute-ok', {})
     eq(ok, true)
     eq(reason, 'ok')
+    eq(handlerCalls, 1)
+end)
+
+test('get: metadata is a detached copy without handler access', function()
+    ActionService.register('test:metadata-copy', function() end, {key = {default = 'E'}})
+    local metadata = ActionService.get('test:metadata-copy')
+    eq(metadata.handler, nil)
+    metadata.options.key.default = 'F'
+    eq(ActionService.get('test:metadata-copy').options.key.default, 'E')
 end)
 
 test('execute: reports a missing action without awaiting a result', function()
@@ -179,7 +205,7 @@ test('execute: reports a missing action without awaiting a result', function()
 end)
 
 test('execute: reports explicit handler failure as an error outcome', function()
-    ActionService.registry['test:execute-false'] = {handler = function() return false, 'no funds' end}
+    ActionService.register('test:execute-false', function() return false, 'no funds' end)
     local ok, reason = ActionService.execute(nil, 'test:execute-false', {})
     eq(ok, false)
     eq(reason, 'error')
@@ -190,9 +216,7 @@ test('execute: reports a before-hook veto and skips the handler', function()
         PolicyService = nil
         local handlerCalls = 0
         Hooks.registerHook('action:before:test:execute-veto', function() return false end)
-        ActionService.registry['test:execute-veto'] = {
-            handler = function() handlerCalls = handlerCalls + 1; return true end
-        }
+        ActionService.register('test:execute-veto', function() handlerCalls = handlerCalls + 1; return true end)
 
         local ok, reason = ActionService.execute(nil, 'test:execute-veto', {})
         eq(ok, false)
@@ -223,9 +247,7 @@ test('execute: reports policy denial for player and system callers', function()
             notifiedPlayer = target
             eq(notification.description, 'restricted')
         end}
-        ActionService.registry['test:execute-denied'] = {
-            handler = function() handlerCalls = handlerCalls + 1; return true end
-        }
+        ActionService.register('test:execute-denied', function() handlerCalls = handlerCalls + 1; return true end)
 
         local ok, reason = ActionService.execute(player, 'test:execute-denied', {})
         eq(ok, false)
@@ -264,15 +286,12 @@ test('execute: reports policy denial for player and system callers', function()
 end)
 
 test('execute: localizes default denial and preserves custom reason', function()
-    local originalRegistry = ActionService.registry
     local originalPolicyService, originalNotificationService = PolicyService, NotificationService
     local denialReason, notifications, handlerCalls = nil, {}, 0
 
     PolicyService = { check = function(_, _, _, callback) callback(false, denialReason) end }
     NotificationService = { notify = function(_, notification) notifications[#notifications + 1] = notification end }
-    ActionService.registry = {
-        ['test:denied'] = { handler = function() handlerCalls = handlerCalls + 1 end },
-    }
+    ActionService.register('test:denied', function() handlerCalls = handlerCalls + 1 end)
 
     local player = translatedPlayer('de')
     ActionService.execute(player, 'test:denied', {})
@@ -284,7 +303,6 @@ test('execute: localizes default denial and preserves custom reason', function()
     eq(notifications[2].description, 'Membership required')
     eq(handlerCalls, 0, 'denied action handler must not run')
 
-    ActionService.registry = originalRegistry
     PolicyService, NotificationService = originalPolicyService, originalNotificationService
 end)
 
@@ -308,9 +326,7 @@ test('execute: before-hook errors veto and skip the action', function()
         for _, case in ipairs(cases) do
             local handlerCalls = 0
             Hooks.registerHook('action:before:' .. case.actionId, case.hook)
-            ActionService.registry[case.actionId] = {
-                handler = function() handlerCalls = handlerCalls + 1; return true end
-            }
+            ActionService.register(case.actionId, function() handlerCalls = handlerCalls + 1; return true end)
 
             local ok, reason = ActionService.execute(nil, case.actionId, {})
             eq(ok, false)
@@ -329,9 +345,7 @@ test('execute: after-hook error keeps the successful outcome', function()
             afterHookCalls = afterHookCalls + 1
             error('synchronous after-hook failure')
         end)
-        ActionService.registry['test:execute-after-hook-error'] = {
-            handler = function() handlerCalls = handlerCalls + 1; return true end
-        }
+        ActionService.register('test:execute-after-hook-error', function() handlerCalls = handlerCalls + 1; return true end)
 
         local ok, reason = ActionService.execute(nil, 'test:execute-after-hook-error', {})
         eq(ok, true)
@@ -396,12 +410,10 @@ test('execute: nested before-hook mutations do not change handler data', functio
             data.shop.options.currency = 'gold'
             data.extra = true
         end)
-        ActionService.registry[actionId] = {
-            handler = function(_, data)
-                receivedData = data
-                return true
-            end
-        }
+        ActionService.register(actionId, function(_, data)
+            receivedData = data
+            return true
+        end)
 
         local ok, reason = ActionService.execute(nil, actionId, originalData)
         eq(ok, true)
@@ -490,9 +502,7 @@ test('execute: awaits an async before-hook timeout and ignores its late callback
         Hooks.registerHook('action:before:test:public-timeout', function()
             return function(done) completeHook = done end
         end)
-        ActionService.registry['test:public-timeout'] = {
-            handler = function() handlerCalls = handlerCalls + 1; return true end
-        }
+        ActionService.register('test:public-timeout', function() handlerCalls = handlerCalls + 1; return true end)
 
         local ok, reason = ActionService.execute(nil, 'test:public-timeout', {})
         eq(awaitCalls, 1)
@@ -523,7 +533,7 @@ test('execute: after-hook timeout keeps the successful outcome after late callba
         Hooks.registerHook('action:after:test:public-after-timeout', function()
             return function(done) completeHook = done end
         end)
-        ActionService.registry['test:public-after-timeout'] = {handler = function() return true end}
+        ActionService.register('test:public-after-timeout', function() return true end)
 
         local ok, reason = ActionService.execute(nil, 'test:public-after-timeout', {})
         eq(awaitCalls, 1)

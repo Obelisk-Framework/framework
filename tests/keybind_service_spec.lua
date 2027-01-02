@@ -25,6 +25,7 @@ end
 --- adapter, and one pre-registered action carrying a default_key.
 local function freshServices(withAdapter)
     _G.Database = { isReady = function() return false end }
+    dofile(ROOT .. '/core/server/Services/internal/DefinitionRegistry.lua')
     dofile(ROOT .. '/core/server/Services/ActionService.lua')
     local KeybindService = dofile(ROOT .. '/core/server/Services/KeybindService.lua')
 

@@ -2,7 +2,29 @@
 --- Policies are functions that validate if a player can perform an action
 --- Uses database tables for policy attachments: action_policy, interaction_policy
 PolicyService = {}
-PolicyService.registry = {}
+local definitions = InternalDefinitionRegistry
+
+local function copy(value, seen)
+    if type(value) ~= 'table' then return value end
+    seen = seen or {}
+    if seen[value] then return seen[value] end
+
+    local result = {}
+    seen[value] = result
+    for key, item in pairs(value) do
+        result[copy(key, seen)] = copy(item, seen)
+    end
+    return result
+end
+
+local function metadata(entry)
+    if not entry then return nil end
+    return {
+        id = entry.id,
+        identifier = entry.identifier,
+        options = copy(entry.options),
+    }
+end
 
 --- Resource types with a backing "<type>_policy" pivot model. The resource
 --- type selects which model/column pair to query, so it must never be
@@ -30,17 +52,49 @@ end
 --- @param validator function function(player, resource, config) return boolean, reason
 --- @param options table Optional metadata
 function PolicyService.register(policyId, validator, options)
-    if PolicyService.registry[policyId] then
-        print('[PolicyService] Warning: Overwriting existing policy: ' .. policyId)
+    if type(policyId) ~= 'string' or policyId == '' then
+        error('PolicyService.register: policyId must be a non-empty string', 2)
     end
-    
-    PolicyService.registry[policyId] = {
+    if type(validator) ~= 'function' then
+        error('PolicyService.register: validator must be a function', 2)
+    end
+    if options ~= nil and type(options) ~= 'table' then
+        error('PolicyService.register: options must be a table', 2)
+    end
+
+    local entry = {
         id = policyId,
+        identifier = policyId,
         validator = validator,
-        options = options or {}
+        options = copy(options or {}),
     }
-    
+    if not definitions.register('policy', policyId, entry) then return false end
+
     print('[PolicyService] Registered policy: ' .. policyId)
+    return true
+end
+
+--- Return safe policy metadata without exposing its validator or mutable entry.
+--- @param policyId string
+--- @return table|nil
+function PolicyService.get(policyId)
+    return metadata(definitions.get('policy', policyId))
+end
+
+--- Return safe metadata for every registered policy.
+--- @return table
+function PolicyService.getAll()
+    local result = {}
+    for policyId, entry in pairs(definitions.all('policy')) do
+        result[policyId] = metadata(entry)
+    end
+    return result
+end
+
+--- @param policyId string
+--- @return boolean
+function PolicyService.exists(policyId)
+    return definitions.get('policy', policyId) ~= nil
 end
 
 --- Attach a policy to a resource (stores in database)
@@ -49,7 +103,7 @@ end
 --- @param policyId string Policy to attach
 --- @param config table Optional pivot data for policy configuration
 function PolicyService.attach(resourceType, resourceId, policyId, config)
-    if not PolicyService.registry[policyId] then
+    if not definitions.get('policy', policyId) then
         print('[PolicyService] Error: Policy not found: ' .. policyId)
         return false
     end
@@ -139,7 +193,7 @@ function PolicyService.check(player, resourceType, resourceId, callback)
         local attachment = policies[index]
         index = index + 1
 
-        local policy = PolicyService.registry[attachment.policyId]
+        local policy = definitions.get('policy', attachment.policyId)
 
         if not policy then
             print('[PolicyService] Warning: Policy not found: ' .. attachment.policyId)
@@ -188,7 +242,7 @@ function PolicyService.checkSync(player, resourceType, resourceId)
     end
 
     for _, attachment in ipairs(policies) do
-        local policy = PolicyService.registry[attachment.policyId]
+        local policy = definitions.get('policy', attachment.policyId)
 
         if policy then
             local success, allowed, reason = pcall(policy.validator, player, {

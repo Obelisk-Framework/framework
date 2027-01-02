@@ -163,11 +163,13 @@ local function registerCoreActions()
         print('[Action] use_interaction called by player ' .. player:getSource())
     end, { label = 'Interact', default_key = 'E' })
 
-    -- This action is registered after the initial migration-time flush while
-    -- Database.isReady() is still false. Persist it before plugins proceed.
-    ActionService.flushPendingRegistrations()
+    -- This action is registered after the module/plugin sync while startup is
+    -- still gated. Persist it before the database releases consumers.
+    local synced, reason = ActionService.sync()
+    if not synced then return false, reason end
 
     print('[Obelisk] Core actions registered')
+    return true
 end
 
 local function initializeServer()
@@ -200,12 +202,21 @@ local function initializeServer()
         return false, migrationError
     end
 
-    -- Flush module/plugin actions before seeders need their database ids.
-    ActionService.flushPendingRegistrations()
+    -- Register definitions after migrations and before seeders so they can
+    -- resolve their persisted action IDs without a database-ready callback.
+    local actionsSynced, actionSyncError = ActionService.sync()
+    if not actionsSynced then
+        print('[Obelisk] Startup aborted: action registry sync failed: ' .. tostring(actionSyncError))
+        return false, actionSyncError
+    end
 
     runSeeders()
 
-    registerCoreActions()
+    local coreActionsRegistered, coreActionsError = registerCoreActions()
+    if not coreActionsRegistered then
+        print('[Obelisk] Startup aborted: core action registry sync failed: ' .. tostring(coreActionsError))
+        return false, coreActionsError
+    end
 
     -- Restore persisted entities before Database.markReady releases consumers.
     local streamerReady, streamerError = pcall(EntityStreamerService.init)

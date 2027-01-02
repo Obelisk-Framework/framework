@@ -14,6 +14,7 @@ dofile(ROOT .. '/core/server/ORM/QueryBuilder.lua')
 dofile(ROOT .. '/core/server/ORM/BaseModel.lua')
 dofile(ROOT .. '/core/server/Models/ActionPolicy.lua')
 dofile(ROOT .. '/core/server/Models/InteractionPolicy.lua')
+dofile(ROOT .. '/core/server/Services/internal/DefinitionRegistry.lua')
 dofile(ROOT .. '/core/server/Services/PolicyService.lua')
 
 local makeFakeQueryBuilderModule = dofile(scriptDir .. 'support/fake_query_builder.lua')
@@ -43,15 +44,50 @@ local function withFakeDb(fn)
     local original = QueryBuilder
     QueryBuilder = makeFakeQueryBuilderModule(tables)
 
-    local originalRegistry = PolicyService.registry
-    PolicyService.registry = {}
-
     local ok, err = pcall(fn, tables)
 
     QueryBuilder = original
-    PolicyService.registry = originalRegistry
     if not ok then error(err, 2) end
 end
+
+test('register: policies are immediately discoverable and metadata hides validators', function()
+    local first = PolicyService.register('test:registry-lookup', function() return true end, {role = {level = 2}})
+    truthy(first)
+    truthy(PolicyService.exists('test:registry-lookup'))
+
+    local metadata = PolicyService.get('test:registry-lookup')
+    eq(metadata.validator, nil)
+    metadata.options.role.level = 9
+    eq(PolicyService.get('test:registry-lookup').options.role.level, 2)
+    truthy(PolicyService.getAll()['test:registry-lookup'])
+end)
+
+test('register: duplicate policies keep the first validator and report both sources', function()
+    local messages = {}
+    local originalPrint = print
+    print = function(message) messages[#messages + 1] = tostring(message) end
+
+    local first = PolicyService.register('test:duplicate-policy', function() return true end)
+    local duplicate = PolicyService.register('test:duplicate-policy', function() return false end)
+    print = originalPrint
+
+    truthy(first)
+    eq(duplicate, false)
+    eq(PolicyService.register('test:duplicate-policy', function() return true end), false)
+    truthy(messages[2]:find('Duplicate policy identifier "test:duplicate-policy"', 1, true))
+    truthy(messages[2]:find('Keeping the first definition.', 1, true))
+    local _, ownerCount = messages[2]:gsub('tests/policy_service_spec.lua:', '')
+    eq(ownerCount, 2)
+
+    local originalGetPolicies = PolicyService.getPolicies
+    PolicyService.getPolicies = function()
+        return {{policyId = 'test:duplicate-policy', config = {}}}
+    end
+    local allowed
+    PolicyService.check(nil, 'action', 'test:duplicate-policy', function(result) allowed = result end)
+    PolicyService.getPolicies = originalGetPolicies
+    eq(allowed, true, 'the first validator remains active')
+end)
 
 test('attach: fails when the policy was never registered', function()
     withFakeDb(function(tables)
@@ -206,16 +242,17 @@ test('check and checkSync: translate policy defaults and preserve custom reasons
         for _, scenario in ipairs(scenarios) do
             local actualAllowed, actualReason
             withFakeDb(function()
-                PolicyService.register('test_denial', scenario.validator)
-                PolicyService.attach('action', 'test_denial', 'test_denial', {})
+                local policyId = 'test_denial:' .. method .. ':' .. scenario.name
+                PolicyService.register(policyId, scenario.validator)
+                PolicyService.attach('action', policyId, policyId, {})
                 local player = translatedPlayer('de')
 
                 if method == 'check' then
-                    PolicyService.check(player, 'action', 'test_denial', function(allowed, reason)
+                    PolicyService.check(player, 'action', policyId, function(allowed, reason)
                         actualAllowed, actualReason = allowed, reason
                     end)
                 else
-                    actualAllowed, actualReason = PolicyService.checkSync(player, 'action', 'test_denial')
+                    actualAllowed, actualReason = PolicyService.checkSync(player, 'action', policyId)
                 end
             end)
 
