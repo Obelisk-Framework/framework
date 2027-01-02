@@ -37,6 +37,7 @@ test('defaults apply when no convars are set', function()
     eq(Settings.format.currencySymbol, '$')
     eq(Settings.format.currencyPosition, 'before')
     eq(Settings.format.timezoneOffsetMinutes, 0)
+    eq(Settings.actions.defaultCooldown, 1000)
 end)
 
 test('convars override defaults', function()
@@ -47,6 +48,7 @@ test('convars override defaults', function()
         currency_symbol = '\xe2\x82\xac',
         currency_position = 'after',
         timezone_offset_minutes = -300,
+        action_default_cooldown = 2500,
     }
     local Settings = loadSettings()
     Settings.init()
@@ -56,6 +58,7 @@ test('convars override defaults', function()
     eq(Settings.format.currencySymbol, '\xe2\x82\xac')
     eq(Settings.format.currencyPosition, 'after')
     eq(Settings.format.timezoneOffsetMinutes, -300)
+    eq(Settings.actions.defaultCooldown, 2500)
 end)
 
 test('formatDate renders YYYY-MM-DD by default', function()

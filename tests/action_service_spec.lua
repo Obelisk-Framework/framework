@@ -15,6 +15,8 @@ dofile(ROOT .. '/core/server/ORM/BaseModel.lua')
 dofile(ROOT .. '/core/server/Models/Action.lua')
 dofile(ROOT .. '/core/server/Services/Hooks.lua')
 dofile(ROOT .. '/core/shared/Utils/Math.lua')
+dofile(ROOT .. '/core/shared/Settings.lua')
+Settings.actions = { defaultCooldown = 0 }
 
 -- ActionService and InteractionService register client handlers at load time.
 _G.Obelisk = _G.Obelisk or {}
@@ -62,14 +64,34 @@ local function withRestoredExecutionGlobals(fn)
     local savedSetTimeout = SetTimeout
     local savedAwait, savedCreateThread = Citizen.Await, Citizen.CreateThread
     local savedRegistry = ActionService.registry
-    local savedRunHook = Hooks.runHook
+    local savedSettings, savedGetGameTimer = Settings, GetGameTimer
+    local savedCooldowns, savedRunHook = ActionService.cooldowns, Hooks.runHook
     local ok, err = pcall(fn)
     PolicyService, NotificationService = savedPolicyService, savedNotificationService
     SetTimeout = savedSetTimeout
     Citizen.Await, Citizen.CreateThread = savedAwait, savedCreateThread
     ActionService.registry = savedRegistry
-    Hooks.runHook = savedRunHook
+    Settings, GetGameTimer = savedSettings, savedGetGameTimer
+    ActionService.cooldowns, Hooks.runHook = savedCooldowns, savedRunHook
     if not ok then error(err, 2) end
+end
+
+local function withCooldownState(fn)
+    withRestoredExecutionGlobals(function()
+        local now = 1000
+        Settings = { actions = { defaultCooldown = 1000 } }
+        GetGameTimer = function() return now end
+        ActionService.cooldowns = {}
+        ActionService.registry = {}
+        PolicyService = nil
+        NotificationService = nil
+        Hooks.runHook = function(_, callback) callback({}) end
+        fn(function(value) now = value end)
+    end)
+end
+
+local function cooldownPlayer(source)
+    return { getSource = function() return source end }
 end
 
 --- Fakes the `actions` table as an in-memory list, so ActionService.register's
@@ -473,9 +495,95 @@ test('execute: after-hook timeout keeps the successful outcome after late callba
     end)
 end)
 
+test('execute: cooldown charges once per player and action after a successful invocation', function()
+    withCooldownState(function()
+        local calls = 0
+        ActionService.registry['test:cooldown-default'] = {
+            handler = function() calls = calls + 1; return true end,
+        }
+        local firstPlayer, secondPlayer = cooldownPlayer(101), cooldownPlayer(102)
+
+        local ok, reason = ActionService.execute(firstPlayer, 'test:cooldown-default', {})
+        eq(ok, true)
+        eq(reason, 'ok')
+        ok, reason = ActionService.execute(firstPlayer, 'test:cooldown-default', {})
+        eq(ok, false)
+        eq(reason, 'denied')
+        eq(calls, 1)
+
+        ok = ActionService.execute(secondPlayer, 'test:cooldown-default', {})
+        eq(ok, true, 'a different player has an independent cooldown')
+        ActionService.registry['test:other-action'] = {
+            handler = function() calls = calls + 1; return true end,
+        }
+        ok = ActionService.execute(firstPlayer, 'test:other-action', {})
+        eq(ok, true, 'a different action has an independent cooldown')
+        eq(calls, 3)
+    end)
+end)
+
+test('execute: action cooldown overrides the default and zero disables it', function()
+    withCooldownState(function(setNow)
+        local calls = 0
+        ActionService.registry['test:cooldown-override'] = {
+            handler = function() calls = calls + 1; return true end,
+            options = { cooldown = 250 },
+        }
+        ActionService.registry['test:cooldown-disabled'] = {
+            handler = function() calls = calls + 1; return true end,
+            options = { cooldown = 0 },
+        }
+        local player = cooldownPlayer(103)
+
+        eq(ActionService.execute(player, 'test:cooldown-override', {}), true)
+        eq(ActionService.execute(player, 'test:cooldown-override', {}), false)
+        eq(ActionService.execute(player, 'test:cooldown-disabled', {}), true)
+        eq(ActionService.execute(player, 'test:cooldown-disabled', {}), true)
+        setNow(1250)
+        eq(ActionService.execute(player, 'test:cooldown-override', {}), true)
+        eq(calls, 4)
+    end)
+end)
+
+test('execute: policy denial does not charge the action cooldown', function()
+    withCooldownState(function()
+        local calls = 0
+        local player = cooldownPlayer(105)
+        ActionService.registry['test:cooldown-access'] = {
+            handler = function() calls = calls + 1; return true end,
+        }
+        PolicyService = { check = function(_, _, _, callback) callback(false, 'restricted') end }
+        local ok, reason = ActionService.execute(player, 'test:cooldown-access', {})
+        eq(ok, false)
+        eq(reason, 'denied')
+        PolicyService = nil
+        ok = ActionService.execute(player, 'test:cooldown-access', {})
+        eq(ok, true)
+        eq(calls, 1)
+    end)
+end)
+
+test('playerDropped: clears that player cooldown state', function()
+    withCooldownState(function()
+        local player = cooldownPlayer(106)
+        ActionService.registry['test:cooldown-disconnect'] = {
+            handler = function() return true end,
+        }
+        eq(ActionService.execute(player, 'test:cooldown-disconnect', {}), true)
+        eq(ActionService.execute(player, 'test:cooldown-disconnect', {}), false)
+        _G.source = 106
+        eventHandlers.playerDropped()
+        _G.source = nil
+        eq(ActionService.execute(player, 'test:cooldown-disconnect', {}), true)
+    end)
+end)
+
 test('InteractionService selectors authorize access only and use real actions/hooks with stale-state guards', function()
     withRestoredExecutionGlobals(function()
         local source, currentPed = 120, 1120
+        Settings = { actions = { defaultCooldown = 1000 } }
+        GetGameTimer = function() return 1000 end
+        ActionService.cooldowns = {}
         InteractionService.registry, InteractionService.byDbId, InteractionService.nextId = {}, {}, 1
         InteractionService.setAccessContextResolver(nil)
         local player = {
@@ -497,6 +605,7 @@ test('InteractionService selectors authorize access only and use real actions/ho
                 handled[#handled + 1] = data.interactionId
                 return true
             end,
+            options = { cooldown = 0 },
         }
         Hooks.registerHook('action:before:' .. actionId, function() beforeCalls = beforeCalls + 1 end)
         Hooks.registerHook('action:after:' .. actionId, function() afterCalls = afterCalls + 1 end)
@@ -523,6 +632,7 @@ test('InteractionService selectors authorize access only and use real actions/ho
         eq(policyChecks[1][1], 'action')
         eq(policyChecks[2][1], 'interaction')
         eq(policyChecks[2][2], 1201)
+        eq(ActionService.cooldowns[source], nil, 'authorization does not reserve a cooldown')
         eq(#handled, 0)
         eq(beforeCalls, 0)
         eq(#usedIds, 0)
@@ -554,6 +664,7 @@ test('InteractionService selectors authorize access only and use real actions/ho
             Hooks.registerHook('action:after:' .. staleAction, function() afterCalls = afterCalls + 1 end)
             InteractionService.use(player, { id = staleId })
             eq(staleHandlerCalls, 0)
+            eq(ActionService.cooldowns[source], nil, 'a stale interaction does not reserve a cooldown')
             eq(afterCalls, 2)
             eq(#usedIds, 2)
         end
