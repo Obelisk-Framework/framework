@@ -13,14 +13,15 @@ dofile(ROOT .. '/core/server/ORM/Dialects/Init.lua')
 dofile(ROOT .. '/core/server/ORM/Dialects/MySQL.lua')
 dofile(ROOT .. '/core/server/ORM/Dialects/Postgres.lua')
 dofile(ROOT .. '/core/server/ORM/Database.lua')
+dofile(ROOT .. '/core/server/ORM/Collection.lua')
 dofile(ROOT .. '/core/server/ORM/QueryBuilder.lua')
 dofile(ROOT .. '/core/server/ORM/Schema.lua')
 
 local AuditMigrations = dofile(scriptDir .. 'support/audit_migrations.lua')
 
 -- These migration files are audited independently with no live catalog. Give
--- the two rename migrations the legacy shape they expect and make the core
--- medic time-column assertions structural no-ops here; exact column matching
+-- the two rename migrations the legacy shape they expect and make the health
+-- migration time-column assertions structural no-ops here; exact matching
 -- is covered separately by schema_safety_spec and the MariaDB integration.
 local originalHasColumn = Schema.hasColumn
 local originalAssertColumnDefinition = Schema.assertColumnDefinition

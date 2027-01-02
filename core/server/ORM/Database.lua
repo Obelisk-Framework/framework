@@ -91,20 +91,34 @@ Database.dialect = Dialects.resolve('mysql')
 --- MySQL connector resources, in order of preference.
 local CONNECTORS = { 'oblsk_connector', 'oxmysql', 'ghmattimysql', 'mysql-async' }
 
---- Parse MySQL connection string
+local function percentDecode(value)
+    return (value:gsub('%%(%x%x)', function(hex)
+        return string.char(tonumber(hex, 16))
+    end))
+end
+
+--- Parse a MySQL/Postgres connection string
 --- Format: mysql://user:password@host:port/database
 --- @param connectionString string
 --- @return table config
 function Database.parseConnectionString(connectionString)
     local config = {}
 
-    local scheme, userPass, hostPath = connectionString:match('^(%a+)://([^@]+)@(.+)$')
-    if scheme then
+    local scheme, remainder = connectionString:match('^([%a][%w+%.%-]*)://(.+)$')
+    local userPass, hostPath
+    if remainder then
+        userPass, hostPath = remainder:match('^([^@]+)@(.+)$')
+    end
+    if scheme and userPass and hostPath then
         config.driver = (scheme == 'postgres' or scheme == 'postgresql') and 'postgres' or 'mysql'
     end
 
     if userPass then
-        config.user, config.password = userPass:match('([^:]+):(.+)')
+        local user, password = userPass:match('^([^:]+):(.*)$')
+        if user then
+            config.user = percentDecode(user)
+            config.password = percentDecode(password)
+        end
     end
 
     if hostPath then
@@ -166,7 +180,7 @@ function Database.init()
             -- (e.g. core generates Postgres SQL while the connector's sidecar
             -- stays on a MySQL pool). So db_driver is the ONLY source of truth
             -- for Database.config.driver, matching the connector exactly.
-            if k ~= 'driver' and v and v ~= '' then
+            if k ~= 'driver' and (k == 'password' or (v and v ~= '')) then
                 Database.config[k] = v
             end
         end
