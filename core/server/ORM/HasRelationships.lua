@@ -804,8 +804,8 @@ end
 
 --- Detach one or more related IDs, or all rows when id is nil.
 --- @param id any|nil Related ID, dense array of IDs, or nil for all
---- @return number|nil affectedRows
---- @return string|nil status 'deferred' inside an outer transaction
+--- @return number|nil affectedRows; nil when the write is queued in batch mode
+--- @return string|nil 'deferred' for queued batch writes
 function Relation:detach(id)
     return performDetach(prepareDetach(self, id))
 end
