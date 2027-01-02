@@ -55,250 +55,46 @@ FiveM client                         FXServer
 
 ## Quick start
 
-### Requirements
+The [installation guide](https://obelisk-framework.github.io/docs/guide/installation.html) covers local server setup. For modules and generators, start with the [quick-start guide](https://obelisk-framework.github.io/docs/guide/quick-start.html) and the [CLI reference](https://obelisk-framework.github.io/docs/cli/).
 
-- [Git](https://git-scm.com/)
-- [Docker](https://docs.docker.com/get-docker/) with Compose
-- Node.js and npm for the connector
-- A [FiveM server license key](https://keymaster.fivem.net/)
+## Learn the framework
 
-### Run a local server
+For framework concepts, see the [ORM guide](https://obelisk-framework.github.io/docs/concepts/orm.html) and [modules and plugins guide](https://obelisk-framework.github.io/docs/concepts/modules-and-plugins.html).
 
-The runtime stack lives in the [`infrastructure`](https://github.com/Obelisk-Framework/infrastructure) repository. Clone it, then add the framework and connector resources at the paths expected by Docker Compose:
+## Database transactions
 
-```bash
-git clone https://github.com/Obelisk-Framework/infrastructure.git
-cd infrastructure
+`db_driver` selects the SQL dialect. Connector detection keeps the existing order unless `db_connector` explicitly names a started resource; an explicit choice does not fall back to another connector.
 
-git clone https://github.com/Obelisk-Framework/framework.git core
-git clone https://github.com/Obelisk-Framework/oblsk_connector.git oblsk_connector
-npm ci --prefix oblsk_connector
-
-cp server.cfg.example server.cfg
-```
-
-Add your `sv_licenseKey` to `server.cfg`, then start FXServer with MariaDB:
-
-```bash
-docker compose --profile mariadb up --build mariadb fxserver
-```
-
-To use PostgreSQL instead, set `db_driver "postgres"` and the PostgreSQL connection string in `server.cfg`, then run:
-
-```bash
-docker compose --profile postgres up --build postgres fxserver
-```
-
-For the current setup guidance, see the [installation guide](https://obelisk-framework.github.io/docs/guide/installation.html).
-
-## Build with the CLI
-
-Install the framework's development dependencies, then inspect the available generators:
-
-```bash
-npm install
-npm run cli -- --help
-```
-
-Create a module using the framework's standard layout:
-
-```bash
-npm run cli -- make:module MyFeature
-npm run cli -- registry:generate
-```
-
-Other generators include:
-
-```text
-make:plugin       make:model         make:migration
-make:seeder       make:action        make:interaction
-make:policy
-```
-
-Read the [quick-start guide](https://obelisk-framework.github.io/docs/guide/quick-start.html) for the generated structure and loading workflow.
-
-## Core concepts
-
-### Framework readiness
-
-Use `Obelisk.ready(callback)` to run code after startup on the current side. Pending callbacks run when startup settles; callbacks registered later run immediately. The callback receives `(ready, failureReason)`, where `ready` is false and `failureReason` is set if startup failed. `Obelisk.isReady()` reports whether startup succeeded. Callback errors are logged without blocking other readiness callbacks.
+`Database.transaction` uses one pinned `oblsk_connector` session at SERIALIZABLE isolation when all three session exports are available. Select it explicitly with `set db_connector "oblsk_connector"` when another connector is also installed:
 
 ```lua
-Obelisk.ready(function(ready, failureReason)
-    if not ready then
-        print('Framework startup failed: ' .. tostring(failureReason))
-        return
-    end
+local Wallet = BaseModel:extend('wallets')
 
-    -- Access framework services after startup has completed.
+local ok, outcome = Database.transaction(function()
+    local wallet = Wallet:find(ownerId)
+    if not wallet or wallet.balance < cost then return false end
+    wallet:update({ balance = wallet.balance - cost })
 end)
 ```
 
-On the server, `playerConnecting` is deferred until required startup work finishes. Success accepts the connection without a rejection reason; failure rejects it with a general message while detailed errors stay in server logs. The client settles readiness after its bootstrap setup. Application code should use `ready()` and `isReady()`; the bootstrap-only `_markReady()` and `_markFailed(reason)` hooks settle the internal state.
+With pinned sessions, synchronous QueryBuilder `:update()` and `:delete()` calls, reads, inserts, and raw `tx:add()` statements execute immediately on that session. QueryBuilder writes return their affected-row count, and a later read sees earlier writes from the same callback. Returning `false`, throwing from the callback, or catching a failed SQL operation still rolls back the session. `tx:add()` remains chainable and is scoped to the active callback; using it after the callback raises before any query can reach the pool. `Database.inTransaction()` reports whether the current coroutine is in the callback, and nested transactions abort the outer transaction.
 
-### Plugin descriptors
+When session exports are unavailable, `Database.transaction` uses a connector's native `transactionSync(batch)` API. In this batch mode, raw `tx:add()` statements and QueryBuilder `:update()`/`:delete()` writes are queued and committed atomically after the callback. Those writes return `nil, 'deferred'` because affected-row results are not available while building the batch. Reads and immediate inserts are rejected; even if the callback catches that error, the transaction is aborted before the batch is sent. Batch mode does not provide read-your-writes.
 
-`obelisk make:plugin` creates a `plugin.json` descriptor. `frameworkMajor` is read from the resource's `fxmanifest.lua`; hard dependencies must name installed modules or plugins, while missing optional dependencies are allowed. Installed plugin dependencies are validated for cycles and returned in dependency-first order. Existing plugins without a descriptor remain loadable.
+Existing instances found with `Item:find(id)` can call `:update(data, options)` and `:delete(options)` inside either transaction mode. Their in-memory attributes, `exists` flag, and lifecycle hooks change only after a successful commit. Empty instance updates execute no SQL and still run the existing after-save hook after the transaction succeeds. `BaseModel:save()` and model creation remain unsupported because their instance state and insert hooks cannot be exposed before commit. Async operations remain unsupported because they move work to another coroutine. The low-level `Database.insert()` and QueryBuilder `:insert()` return an insert ID in pinned-session mode and are rejected in batch mode.
 
-Core does not require the `oblsk_items` module to start. Plugins that need it should declare it in `dependencies.modules`; the items module gathers their binding requirements during its lifecycle register phase and checks assigned bindings after migrations.
+`Database.transaction` uses the pinned session when `oblsk_connector` exposes `beginTransactionSync()`, transaction-aware `executeSync(query, params, transactionId)`, and `finishTransactionSync(id, commitBoolean)`. Otherwise, it needs a native `transactionSync(batch)` export and returns `false, 'unsupported'` before the callback runs if neither mode is available. A failed or uncertain session start does not fall back to batch execution. You can also call `Database.commitTransaction(queries)` directly to use the native batch API on oxmysql, ghmattimysql, oblsk_connector, or a custom connector.
 
-```json
-{
-  "name": "ExamplePlugin",
-  "frameworkMajor": 1,
-  "dependencies": { "modules": ["oblsk_items"], "plugins": [] },
-  "optionalDependencies": { "modules": [], "plugins": ["oblsk_garage"] }
-}
-```
+`options.expectedAffectedRows` remains available for instance and QueryBuilder writes. The interactive transaction checks it on the pinned session and rolls back on mismatch. Batch transactions support the guard only on `oblsk_connector`; guarded batches on other adapters return `false, 'unsupported'` before dispatch. If commit or rollback transport status is unknown, `Database.transaction` throws and does not retry automatically.
 
-### Module and plugin lifecycle
+To select a custom MySQL resource, set `db_connector` to its resource name. It must export `executeSync(query, params)` and a native atomic `transactionSync(batch)` accepting `{ query, values }` entries for direct `Database.commitTransaction()` calls. `mysql-async` has no native batch adapter. PostgreSQL remains supported only through `oblsk_connector`.
 
-Server modules and plugins can register ordered lifecycle callbacks with `LifecycleService.register(kind, name, hooks)`. Registration callbacks run before migrations, boot callbacks after the database becomes ready, and start callbacks after core scheduler/weather startup. Resource stop callbacks run in reverse module/plugin dependency order. A startup hook that throws or returns `false, reason` fails framework startup and rejects new connections.
 
-```lua
-LifecycleService.register('plugin', 'ExamplePlugin', {
-    register = function(context) end,
-    boot = function(context) end,
-    start = function(context) end,
-    stop = function(context) end,
-})
-```
+## Client/server event migration
 
-Each hook receives a shared context with the ordered `modules` and `plugins` registry names, followed by its own component name and kind. Lifecycle hooks are separate from `Obelisk.ready(callback)`, which remains the consumer notification for completed startup.
+Secure wrappers now use stable event names instead of rotating HMAC names. Restart the bundled resource on the server and clients together; old rotating-name clients cannot communicate with the stable-name server. Plugins using wrapper signatures need no code changes, while plugins using derived names or the old handshake must migrate.
 
-### ORM
-
-Models, relationships, query building, schemas, migrations, and transactions share one Lua API. `db_driver` selects the SQL dialect. Connector detection keeps the existing order unless `db_connector` explicitly names a started resource; an explicit choice does not fall back to another connector.
-
-`Database.transaction` batches writes through the connector's native transaction API:
-
-The guarded item move example requires `oblsk_connector`. Select it explicitly with `set db_connector "oblsk_connector"` when another connector is also installed.
-
-```lua
-local function moveItem(childId, oldOwnerId, newOwnerId, removedItemId)
-    local ok, outcome = Database.transaction(function()
-        Item:where('id', childId):where('owner_id', oldOwnerId)
-            :update({ owner_id = newOwnerId }, { expectedAffectedRows = 1 })
-        Item:where('id', removedItemId):where('owner_id', oldOwnerId)
-            :delete({ expectedAffectedRows = 1 })
-    end)
-    return ok, outcome
-end
-```
-
-For an ordinary instance write, `find()` remains synchronous inside the callback:
-
-```lua
-Database.transaction(function()
-    local item = Item:find(itemId)
-    if item then
-        local result, status = item:update({ weight = 13 })
-        assert(result == nil and status == 'deferred')
-    end
-end)
-```
-
-Synchronous QueryBuilder `:update()` and `:delete()` calls made in the callback are staged in call order, alongside any `tx:add()` statements. They return `nil, 'deferred'`; only the outer transaction result reports commit status. Existing instances found with `Item:find(id)` can also call `:update(data, options)` and `:delete(options)` inside the callback. Their in-memory attributes, `exists` flag, and lifecycle hooks change only after a successful commit. Empty instance updates queue no SQL and still run the existing after-save hook after the transaction succeeds. `BaseModel:save()` and model creation remain unsupported in a transaction. Returning `false` from the callback aborts before dispatch. `Database.inTransaction()` reports whether the current coroutine is in the callback, and nested transactions abort the outer batch.
-
-Synchronous reads through `Database.query()`, `executeQuery()`, or QueryBuilder `:get()` / `:first()` are allowed while building the batch and run immediately. They do not see writes already staged by the callback, so there is no read-your-writes guarantee. Raw SQL writes through those immediate APIs also run outside the batch; use `tx:add()` for raw writes. `Database.insert()` is rejected because its generated ID is unavailable until commit. Async operations and BaseModel saves/creates are rejected because they move work to another coroutine, or need insert IDs, model state, and hooks before commit. Instance updates and deletes stage by primary key but do not add an affected-row guard by default, matching their existing behavior. You can pass `options.expectedAffectedRows` when a guard is required; only `oblsk_connector` supports it, and a same-value update may report zero affected rows depending on connector semantics. Keep explicit multi-column QueryBuilder predicates for stale-row checks that need them.
-
-The framework adapts native batch keys: `oxmysql` receives `{ query, values }`, `ghmattimysql` receives `{ query, parameters }`, and `oblsk_connector` receives `{ query, values, expectedAffectedRows }`. `expectedAffectedRows` is supported only by `oblsk_connector`; guarded batches on other connectors return `false, 'unsupported'` before dispatch. Omit the guard option for unguarded transactions on oxmysql, ghmattimysql, or a custom connector. A successful boolean-only native call maps to `committed`; a false result without a definitive rollback status throws because the transaction outcome may be unknown. Do not retry such an error automatically.
-
-To select a custom MySQL resource, set `db_connector` to its resource name. It must export `executeSync(query, params)` and a native atomic `transactionSync(batch)` accepting `{ query, values }` entries. A compatible custom transaction may return `(true, 'committed')` or `(false, 'rolled_back'|'not_started'|'unsupported')`; `true` without a status also means committed. A false result without a definitive status or a thrown error is treated as unknown. Custom connectors do not support `expectedAffectedRows` through this framework API. The built-in `mysql-async` adapter does not expose this native transaction contract, so `Database.transaction` returns unsupported for it. PostgreSQL remains supported only through `oblsk_connector`.
-
-### Actions and interactions
-
-An **action** can be invoked from UI, a keybind, or another script. An **interaction** associates behavior with a position or entity in the game world. Both use a small execution contract:
-
-```lua
-local function execute(player, subject, data)
-    -- Perform the action or interaction.
-end
-
-return execute
-```
-
-### Policies
-
-Policies are reusable checks evaluated before an action or interaction runs. They can enforce distance, permissions, cooldowns, inventory requirements, or project-specific rules.
-
-```lua
-local function check(player, data)
-    return true
-end
-
-return check
-```
-
-If any attached policy returns `false`, execution is cancelled.
-
-### Client/server events
-
-`Obelisk.onClientSecure`, `emitClientSecure`, `onServerSecure`, and `emitServerSecure`
-keep their plugin-facing signatures, but now use **stable names**, not rotating
-HMAC names. No handshake is required. The `Secure` suffix is a compatibility name,
-not a promise that a client or its payload can be trusted.
-
-Server receivers resolve the native sender to a `Player` and limit each
-player/event to **20 attempts per 1,000 ms** by default, including rejected
-payloads. An optional third argument to `onClientSecure` adds synchronous guards:
-
-```lua
-Obelisk.onClientSecure('garage:open', function(player, garageId)
-    GarageService.open(player, garageId)
-end, {
-    validate = function(player, garageId)
-        return type(garageId) == 'number' and garageId > 0
-            and garageId < math.huge and garageId % 1 == 0
-    end,
-    authorize = function(player, garageId)
-        return GarageService.canOpen(player, garageId) == true
-    end,
-    rateLimit = { max = 5, windowMs = 1000 },
-})
-```
-
-Guards must return literal `true`; false, nil, or errors reject the request.
-Validation runs before authorization, and both run before the handler. Existing
-two-argument registrations still work: their handlers **must** enforce payload
-shape, ownership, permissions, distance and other domain rules themselves. Client
-receivers accept only server-origin events, but clients remain untrusted.
-
-Replay-sensitive operations (purchases, rewards, etc.) must atomically consume a
-**server-issued, player-bound operation ID** or enforce an equivalent one-use
-state transition before side effects. Consume before yielding; use a database
-constraint/transaction when persistence is involved. Rate limits are not replay
-protection. Do not accept a fresh client-generated ID as proof of a new operation.
-
-**Rollout:** restart the bundled resource on server and clients together. Old
-rotating-name clients and new stable-name servers cannot communicate through
-these APIs. Plugins calling the four wrappers need no send/receive changes;
-plugins using raw derived names or the old handshake must migrate. Native names
-are `obelisk:secure:client_to_server:<logicalEvent>` and
-`obelisk:secure:server_to_client:<logicalEvent>`; ordinary event APIs are unchanged.
-`SecureEventService.startSession` remains a no-op, `endSession` clears rate buckets,
-and `EventNaming.deriveName` is retained only as a deprecated compatibility helper.
-Rollback by reverting this change and restarting server and clients together;
-there is no data migration.
-
-### Modules and plugins
-
-Modules contain first-party domain behavior maintained with the framework. Plugins provide optional, third-party, or server-specific functionality. Both follow the same conventions and load as part of the core resource.
-
-## Development
-
-```bash
-# Framework and Lua tests (requires Lua 5.4)
-npm test
-
-# Vue NUI
-cd web
-npm install
-npm run dev
-npm run build
-```
-
-Runtime behavior that depends on FiveM natives, network events, NUI, or real database I/O should also be verified on a running server.
+Server receivers resolve the sender to a `Player` and default to 20 attempts per player/event per 1,000 ms. Optional `onClientSecure` validation and authorization guards run before the handler and must return literal `true`; handlers still enforce domain rules. Replay-sensitive operations must consume a server-issued, player-bound operation ID or equivalent one-use state before side effects. Rate limits do not prevent replay.
 
 ## Contributing
 
