@@ -672,10 +672,12 @@ end
 
 --- Update data (sync)
 --- @param data table Key-value pairs
---- @return number affectedRows
-function QueryBuilder:update(data)
+--- @param options table|nil Transaction options, including expectedAffectedRows
+--- @return number|nil affectedRows, nil while a batch transaction is deferred
+--- @return string|nil 'deferred' when the write is queued for native batch commit
+function QueryBuilder:update(data, options)
     local sql, values = self:buildUpdateSql(data)
-    return Database.update(sql, values)
+    return Database.update(sql, values, options)
 end
 
 --- Update data (async)
@@ -689,6 +691,7 @@ end
 --- @param data table
 --- @return string sql, table values
 function QueryBuilder:buildUpdateSql(data)
+    self.params = {}
     local setClauses = {}
     local values = {}
 
@@ -715,10 +718,12 @@ function QueryBuilder:buildUpdateSql(data)
 end
 
 --- Delete records (sync)
---- @return number affectedRows
-function QueryBuilder:delete()
+--- @param options table|nil Transaction options, including expectedAffectedRows
+--- @return number|nil affectedRows, nil while a batch transaction is deferred
+--- @return string|nil 'deferred' when the write is queued for native batch commit
+function QueryBuilder:delete(options)
     local sql = self:buildDeleteSql()
-    return Database.update(sql, self.params)
+    return Database.update(sql, self.params, options)
 end
 
 --- Delete records (async)
@@ -730,6 +735,7 @@ end
 --- Build the DELETE SQL, shared by delete()/deleteAsync()
 --- @return string sql
 function QueryBuilder:buildDeleteSql()
+    self.params = {}
     local sql = 'DELETE FROM ' .. QueryBuilder.quoteIdentifier(self.tableName)
 
     local whereClause = self:buildWhereClause()
