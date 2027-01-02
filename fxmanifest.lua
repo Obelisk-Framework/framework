@@ -47,8 +47,8 @@ server_scripts {
     'core/server/ORM/BaseModel.lua',
     
     -- Core Services
+    'core/server/Services/internal/DefinitionRegistry.lua',
     'core/server/Services/Hooks.lua',
-    'core/server/Services/ActionService.lua',
     'core/server/Services/InteractionService.lua',
     'core/server/Services/PolicyService.lua',
     'core/server/Services/NotificationService.lua',
